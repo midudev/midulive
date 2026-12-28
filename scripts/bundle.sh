@@ -15,6 +15,8 @@
 #   ./scripts/bundle.sh              compila, firma e instala
 #   ./scripts/bundle.sh --no-install sólo genera dist/Midulive.app
 #   ./scripts/bundle.sh --intel      sólo genera dist/x86_64/Midulive.app, para Mac Intel (beta)
+#   ./scripts/bundle.sh --all        sólo genera las dos, compiladas a la vez con el perfil de
+#                                    publicación («dist» en Cargo.toml); lo usa package.sh
 #   ./scripts/bundle.sh --pending    instala ya lo pendiente, si Midulive está cerrada
 set -eu
 cd "$(dirname "$0")/.."
@@ -110,36 +112,30 @@ case "${1:-}" in
 	esac ;;
 esac
 
-INSTALL=1
-[ "${1:-}" = "--no-install" ] && INSTALL=0
-BINARY=target/release/midulive
+ARM=aarch64-apple-darwin
+INTEL=x86_64-apple-darwin
+PROFILE=release
+FLAGS=--locked
+INSTALL=0
+case "${1:-}" in
+--intel) TARGETS=$INTEL ;;
+--all) TARGETS="$ARM $INTEL" PROFILE=dist ;;
+*)
+	# La de este Mac, sin --target: comparte lo ya compilado con `cargo run --release`.
+	TARGETS=host FLAGS=
+	[ "${1:-}" = "--no-install" ] || INSTALL=1 ;;
+esac
 
 # El mínimo de los binarios es 14.0, no 15.0: en macOS 14 tienen que arrancar para
 # poder avisar (ver src/requirements.rs). Sin fijarlo, el de Intel saldría para 10.12.
 export MACOSX_DEPLOYMENT_TARGET=14.0
-if [ "${1:-}" = "--intel" ]; then
-	INSTALL=0
-	APP=dist/x86_64/Midulive.app
-	BINARY=target/x86_64-apple-darwin/release/midulive
-	cargo build --locked --release --target x86_64-apple-darwin
-else
-	cargo build --release
-fi
+# Una sola orden para todas: Cargo las compila a la vez en vez de una tras otra.
+for target in $TARGETS; do
+	[ "$target" = host ] || FLAGS="$FLAGS --target $target"
+done
+cargo build --profile $PROFILE $FLAGS
 
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-
-rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BINARY" "$APP/Contents/MacOS/midulive"
-cp resources/Info.plist "$APP/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP/Contents/Info.plist"
-[ -f resources/AppIcon.icns ] && cp resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-# Textos de los permisos de macOS en cada idioma.
-cp -R resources/en.lproj resources/es.lproj "$APP/Contents/Resources/"
-# Las licencias de terceros viajan con la app (MIT, Apache… lo piden también en binario).
-cp THIRD_PARTY_LICENSES.md "$APP/Contents/Resources/THIRD_PARTY_LICENSES.md"
-# La licencia y sus términos adicionales viajan también con la app (GPL-3.0, secciones 4 y 7).
-cp LICENSE NOTICE.md TRADEMARKS.md "$APP/Contents/Resources/"
 
 # Con varias identidades, Developer ID Application primero: es la de las versiones
 # publicadas, así una compilación local y una release comparten permisos.
@@ -150,8 +146,32 @@ if [ -z "$IDENTITY" ]; then
 	echo "Aviso: no hay certificado de firma; se usa firma ad-hoc y macOS volverá a pedir los permisos." >&2
 	IDENTITY=-
 fi
-codesign --force --sign "$IDENTITY" --entitlements resources/entitlements.plist "$APP"
-echo "Listo: $APP ($VERSION)"
+
+# Monta y firma en $1 la app con el binario $2.
+make_app() {
+	rm -rf "$1"
+	mkdir -p "$1/Contents/MacOS" "$1/Contents/Resources"
+	cp "$2" "$1/Contents/MacOS/midulive"
+	cp resources/Info.plist "$1/Contents/Info.plist"
+	/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$1/Contents/Info.plist"
+	[ ! -f resources/AppIcon.icns ] || cp resources/AppIcon.icns "$1/Contents/Resources/AppIcon.icns"
+	# Textos de los permisos de macOS en cada idioma.
+	cp -R resources/en.lproj resources/es.lproj "$1/Contents/Resources/"
+	# Las licencias de terceros viajan con la app (MIT, Apache… lo piden también en binario).
+	cp THIRD_PARTY_LICENSES.md "$1/Contents/Resources/THIRD_PARTY_LICENSES.md"
+	# La licencia y sus términos adicionales viajan también con la app (GPL-3.0, secciones 4 y 7).
+	cp LICENSE NOTICE.md TRADEMARKS.md "$1/Contents/Resources/"
+	codesign --force --sign "$IDENTITY" --entitlements resources/entitlements.plist "$1"
+	echo "Listo: $1 ($VERSION)"
+}
+
+for target in $TARGETS; do
+	case $target in
+	host) make_app "$APP" "target/$PROFILE/midulive" ;;
+	"$INTEL") make_app dist/x86_64/Midulive.app "target/$target/$PROFILE/midulive" ;;
+	*) make_app "$APP" "target/$target/$PROFILE/midulive" ;;
+	esac
+done
 
 if [ "$INSTALL" = 1 ]; then
 	locked stage_and_install

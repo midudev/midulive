@@ -58,11 +58,20 @@ opt-level = 2
 [profile.test]
 opt-level = 0
 
+# Para trabajar: ThinLTO compila la app en menos de la mitad de tiempo que "fat". A cambio,
+# el binario ocupa un 8 % más y la interfaz tarda un 2-3 % más en repintarse; el motor
+# gasta lo mismo (medido el 2026-12-28).
 [profile.release]
 opt-level = 3
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 strip = true
+
+# Lo que se publica (scripts/package.sh). Tiene su propia carpeta en target/, así que
+# alternar con `release` no obliga a recompilar las dependencias.
+[profile.dist]
+inherits = "release"
+lto = "fat"
 
 [dev-dependencies]
 gpui-pre-apple = { version = "=0.3.12", features = ["test-support"] }

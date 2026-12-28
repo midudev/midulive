@@ -26,8 +26,7 @@ if [ -z "${MIDULIVE_TWITCH_CLIENT_ID:-}" ] && ! grep -Eq '^MIDULIVE_TWITCH_CLIEN
 	exit 1
 fi
 
-./scripts/bundle.sh --no-install
-./scripts/bundle.sh --intel
+./scripts/bundle.sh --all
 
 app_of() { [ "$1" = arm64 ] && echo dist/Midulive.app || echo "dist/$1/Midulive.app"; }
 zip_of() { echo "dist/Midulive-$VERSION-macos-$1.zip"; }
@@ -40,21 +39,22 @@ done
 DEVID=$(security find-identity -v -p codesigning | sed -n 's/^ *[0-9]*) \([0-9A-F]\{40\}\) "Developer ID Application.*/\1/p' | head -1)
 PROFILE=${MIDULIVE_NOTARY_PROFILE:-midulive}
 
-# Firma y envía a notarizar la app de una arquitectura; deja el id del envío en dist/.
-submit() {
-	app=$(app_of "$1") zip=$(zip_of "$1")
-	codesign --force --options runtime --timestamp --sign "$DEVID" --entitlements resources/entitlements.plist "$app"
-	codesign --verify --strict --deep "$app"
-	ditto -c -k --keepParent "$app" "$zip"
-	id=$(xcrun notarytool submit "$zip" --keychain-profile "$PROFILE" --output-format json | plutil -extract id raw -o - -)
-	[ -n "$id" ] || { echo "Error: no se ha podido enviar a notarizar la app de $1" >&2; exit 1; }
-	echo "$id" >"dist/notary-$1.id"
-	echo "Notarizando $1 ($id)…"
-}
-
-# Espera a que Apple acepte un envío y grapa el resultado a la app.
-staple() {
-	app=$(app_of "$1") id=$(cat "dist/notary-$1.id")
+# Firma las apps, las notariza en un solo envío (una subida y una espera; Apple da un
+# ticket a cada una) y se lo grapa.
+notarize() {
+	bundle=dist/notary/Midulive-$VERSION
+	rm -rf dist/notary
+	for arch in $ARCHS; do
+		app=$(app_of "$arch")
+		codesign --force --options runtime --timestamp --sign "$DEVID" --entitlements resources/entitlements.plist "$app"
+		codesign --verify --strict --deep "$app"
+		mkdir -p "$bundle/$arch"
+		ditto "$app" "$bundle/$arch/Midulive.app"
+	done
+	ditto -c -k --keepParent "$bundle" "$bundle.zip"
+	id=$(xcrun notarytool submit "$bundle.zip" --keychain-profile "$PROFILE" --output-format json | plutil -extract id raw -o - -)
+	[ -n "$id" ] || { echo "Error: no se han podido enviar las apps a notarizar" >&2; exit 1; }
+	echo "Notarizando ($id)…"
 	# Apple tarda minutos; un corte de red mientras se espera no pierde el envío.
 	attempt=1
 	while :; do
@@ -66,19 +66,20 @@ staple() {
 		sleep 30
 	done
 	if [ "$status" != Accepted ]; then
-		echo "Error: Apple no ha aceptado la notarización de $1 ($status). Su informe:" >&2
+		echo "Error: Apple no ha aceptado la notarización ($status). Su informe:" >&2
 		xcrun notarytool log "$id" --keychain-profile "$PROFILE" >&2 || true
 		exit 1
 	fi
-	xcrun stapler staple "$app"
-	spctl --assess --type execute --verbose "$app"
-	rm -f "$(zip_of "$1")" "dist/notary-$1.id"
+	for arch in $ARCHS; do
+		app=$(app_of "$arch")
+		xcrun stapler staple "$app"
+		spctl --assess --type execute --verbose "$app"
+	done
+	rm -rf dist/notary
 }
 
 if [ -n "$DEVID" ] && xcrun notarytool history --keychain-profile "$PROFILE" >/dev/null 2>&1; then
-	# Se envían todas antes de esperar: Apple las procesa a la vez.
-	for arch in $ARCHS; do submit "$arch"; done
-	for arch in $ARCHS; do staple "$arch"; done
+	notarize
 else
 	echo "Aviso: sin Developer ID o sin credenciales en el perfil «$PROFILE» de notarytool la app no va notarizada." >&2
 fi
