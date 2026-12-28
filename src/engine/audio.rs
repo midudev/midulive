@@ -18,6 +18,13 @@ const PRIME_LEVEL: usize = BLOCK_FRAMES * 2;
 /// Desfase máximo absorbido como flujo continuo (25 ms = 1200 muestras):
 /// evita insertar ceros o recortar muestras por el jitter de los relojes de captura.
 const JITTER_TOLERANCE: usize = SAMPLE_RATE as usize / 40;
+/// Holgura (10 ms) que gana una captura cada vez que llega tarde, para que la
+/// siguiente variación en la entrega no vuelva a cortarla.
+const LATE_MARGIN: Duration = Duration::from_millis(10);
+/// Bloques de la mezcla a los que una captura debe llegar tarde, en este tiempo,
+/// para retrasarla: un tirón aislado o el primer paquete al abrirla no cuentan.
+const LATE_BLOCKS: u32 = 3;
+const LATE_WINDOW: Duration = Duration::from_secs(1);
 /// Desfase sostenido (≈4 ms) a partir del cual se corrige la deriva del reloj
 /// del dispositivo con una muestra de más o de menos por paquete: muy por
 /// encima del jitter de entrega y muy por debajo de `JITTER_TOLERANCE`. Sin
@@ -74,6 +81,10 @@ pub struct AudioInput {
     voice_processing: AtomicBool,
     /// Micrófono: vigila si la señal ya llega recortada del dispositivo.
     detect_clips: bool,
+    /// Captura en vivo: si llega más tarde de lo previsto se retrasa, no se
+    /// recorta (ver `InputBuffer::delay`). El audio de un vídeo no: debe
+    /// seguir a su imagen.
+    capture: bool,
     /// Marca de tiempo (ns) del último recorte en la entrada.
     last_clip_ns: AtomicU64,
     /// Último aviso en el registro y recortes contados desde entonces.
@@ -94,11 +105,46 @@ struct InputBuffer {
     /// Lo siguiente que llegue debe entrar con fundido (el último paquete se
     /// descartó entero tras un fundido de salida).
     fade_next: bool,
+    /// Hasta dónde ha mezclado ya el mezclador: lo anterior llega tarde.
+    mixed_until: Option<Instant>,
+    /// Retraso añadido a una captura cuyos paquetes llegan ya empezados a
+    /// mezclar (ver `AudioInput::delay_late_capture`).
+    delay: Duration,
+    late: LateBlocks,
     one_sided: OneSided,
     voice: VoiceChain,
     /// Si el último bloque pasó por `voice` (al reactivarlo se parte de cero).
     voice_active: bool,
     clips: ClipDetector,
+}
+
+/// Bloques a los que una captura ha llegado tarde (ver `LATE_BLOCKS`).
+#[derive(Default)]
+struct LateBlocks {
+    first: Option<Instant>,
+    last: Option<Instant>,
+    count: u32,
+}
+
+impl LateBlocks {
+    /// Anota un paquete tarde para el bloque que acaba en `block`. Devuelve true
+    /// si ya se repite. Varios paquetes que llegan de golpe cuentan una vez.
+    fn repeats(&mut self, block: Instant) -> bool {
+        if self.last == Some(block) {
+            return false;
+        }
+        self.last = Some(block);
+        if self.first.is_none_or(|first| block.saturating_duration_since(first) > LATE_WINDOW) {
+            self.first = Some(block);
+            self.count = 0;
+        }
+        self.count += 1;
+        if self.count < LATE_BLOCKS {
+            return false;
+        }
+        *self = Self::default();
+        true
+    }
 }
 
 /// Detecta un micro que sólo entrega por un canal (una interfaz de dos entradas
@@ -210,6 +256,7 @@ impl Default for AudioInput {
             fix_one_sided: false,
             voice_processing: AtomicBool::new(false),
             detect_clips: false,
+            capture: false,
             last_clip_ns: AtomicU64::new(0),
             clip_log: Mutex::new((0, 0)),
         }
@@ -224,7 +271,12 @@ fn sanitize_stereo([l, r]: [f32; 2]) -> [f32; 2] {
 impl AudioInput {
     /// Entrada del micrófono (ver `OneSided`).
     pub fn microphone() -> Self {
-        Self { fix_one_sided: true, detect_clips: true, ..Self::default() }
+        Self { fix_one_sided: true, detect_clips: true, ..Self::capture() }
+    }
+
+    /// Entrada de un dispositivo o del sonido del ordenador.
+    pub fn capture() -> Self {
+        Self { capture: true, ..Self::default() }
     }
 
     /// Paso alto y compresor de voz (ver `voice`).
@@ -307,16 +359,48 @@ impl AudioInput {
         buf.samples.clear();
         buf.anchor = None;
         buf.fade_next = false;
+        buf.delay = Duration::ZERO;
+        buf.late = LateBlocks::default();
         buf.one_sided = OneSided::default();
         buf.voice.reset();
         buf.clips.reset();
         self.primed.store(false, Ordering::Relaxed);
     }
 
+    /// Cuándo debe sonar un paquete capturado en `at`, contando el retraso de la
+    /// entrada. El mezclador ya ha pasado por el principio de un paquete que llega
+    /// tarde y lo tiraría: si llegan todos así (en los Mac Intel el sonido del
+    /// ordenador tarda más que `CAPTURE_PLAYOUT`), cada uno perdería un trozo y se
+    /// oiría entrecortado. En su lugar se retrasa la entrada lo justo, una vez.
+    /// `capture_deadline` nunca pide que suene antes de `llegada - duración`,
+    /// así que el retraso no pasa de un paquete más `LATE_MARGIN`.
+    fn delay_late_capture(&self, buf: &mut InputBuffer, at: Instant) -> Instant {
+        let mut at = at + buf.delay;
+        let Some(mixed) = buf.mixed_until else { return at };
+        if buf.end().unwrap_or(at) >= mixed {
+            return at;
+        }
+        if at < mixed {
+            if !buf.late.repeats(mixed) {
+                return at;
+            }
+            let missing = mixed - at + LATE_MARGIN;
+            buf.delay += missing;
+            at += missing;
+            log::info!("Una captura de audio llega tarde: se retrasa {} ms", buf.delay.as_millis());
+        }
+        // Lo que quede en cola ya no se puede mezclar: se sigue desde aquí.
+        buf.samples.clear();
+        buf.anchor = None;
+        buf.fade_next = true;
+        at
+    }
+
     // Si se supera la latencia máxima, sólo se conserva la mitad más reciente.
     // Descarta antes de copiar para que ni un bloque grande haga crecer el anillo.
     fn append(&self, frames: usize, at: Option<Instant>, write: impl FnOnce(&mut VecDeque<[f32; CHANNELS]>, std::ops::Range<usize>)) {
         let mut buf = self.buf.lock();
+        let at = at.map(|at| if self.capture { self.delay_late_capture(&mut buf, at) } else { at });
         let mut first = 0;
         let mut fade_in = std::mem::take(&mut buf.fade_next);
         // Corrección de deriva: +1 inserta una muestra, -1 la quita.
@@ -468,6 +552,7 @@ impl AudioInput {
         let (mix, remainder) = mix.as_chunks_mut::<CHANNELS>();
         debug_assert!(remainder.is_empty());
         let mut buf = self.buf.lock();
+        buf.mixed_until = Some(block_time + sample_duration_u64(mix.len() as u64));
         let offset = if let Some(start) = buf.start() {
             let late = sample_distance(block_time, start).min(buf.samples.len());
             buf.samples.drain(..late);
@@ -719,7 +804,7 @@ impl Mixer {
     pub fn start() -> Arc<Self> {
         let mixer = Arc::new(Self {
             mic: Arc::new(AudioInput::microphone()),
-            system: Arc::new(AudioInput::default()),
+            system: Arc::new(AudioInput::capture()),
             media: Mutex::new(Vec::new()),
             encodings: Mutex::default(),
             limiter: Mutex::default(),
@@ -1066,6 +1151,68 @@ mod tests {
             let buffered = input.buf.lock().samples.len();
             assert!(buffered < JITTER_TOLERANCE * 3, "deriva {drift}: {buffered} muestras en cola");
         }
+    }
+
+    /// Mezcla en tiempo simulado paquetes de 20 ms (los de ScreenCaptureKit) que
+    /// llegan `age(segundos)` ms después de capturarse, y devuelve en qué bloques
+    /// hubo huecos y el retraso final.
+    fn mix_late_capture(age: impl Fn(f64) -> f64) -> (Vec<usize>, Duration) {
+        const PACKET: usize = 960;
+        let input = AudioInput::capture();
+        let origin = Instant::now() + Duration::from_secs(1);
+        let mut packet = 0;
+        let mut holes = Vec::new();
+        for block in 0..30 * SAMPLE_RATE as usize / BLOCK_FRAMES {
+            let block_time = origin + sample_duration(block * BLOCK_FRAMES);
+            let mixed_at = block_time + sample_duration(BLOCK_FRAMES);
+            loop {
+                let captured = origin + sample_duration(packet * PACKET);
+                let seconds = (packet * PACKET) as f64 / f64::from(SAMPLE_RATE);
+                let received = captured + Duration::from_secs_f64(age(seconds) / 1000.0);
+                if received > mixed_at {
+                    break;
+                }
+                // Igual que `devices::capture_deadline`.
+                let at = (captured + Duration::from_millis(50)).max(received - sample_duration(PACKET));
+                input.push_interleaved(&[0.5; PACKET], 1, Some(at));
+                packet += 1;
+            }
+            let mut mix = vec![0.; BLOCK_FRAMES * CHANNELS];
+            input.mix_into(&mut mix, block_time);
+            // Los primeros bloques van vacíos: aún no ha llegado nada.
+            if block > 10 && mix.iter().any(|&v| (v - 0.5).abs() > 1e-6) {
+                holes.push(block);
+            }
+        }
+        let delay = input.buf.lock().delay;
+        (holes, delay)
+    }
+
+    #[test]
+    fn capture_that_arrives_late_is_delayed_instead_of_cut() {
+        // A tiempo: ni un hueco ni un milisegundo de retraso añadido.
+        let (holes, delay) = mix_late_capture(|_| 40.0);
+        assert!(holes.is_empty(), "a tiempo: {holes:?}");
+        assert_eq!(delay, Duration::ZERO);
+        // Medido en un iMac Intel: el sonido del ordenador llega entre 50 y 64 ms
+        // tarde, en ciclos de 8 s. Sin retrasarlo, un hueco en casi cada paquete.
+        let (holes, delay) = mix_late_capture(|t| 50.0 + 14.0 * (t % 8.0) / 8.0);
+        assert!(holes.len() <= 8, "Intel: {} bloques con huecos: {holes:?}", holes.len());
+        assert!(delay < Duration::from_millis(30), "Intel: {delay:?}");
+        // Siempre tarde, y muy tarde (auriculares Bluetooth): se ajusta al arrancar.
+        for age in [64.0, 180.0] {
+            let (holes, delay) = mix_late_capture(|_| age);
+            assert!(holes.len() <= 8 && holes.iter().all(|&b| b < 60), "{age} ms: {holes:?}");
+            assert!(delay <= Duration::from_millis(31), "{age} ms: {delay:?}");
+        }
+        // Un tirón aislado no deja el audio desfasado de la imagen.
+        let (holes, delay) = mix_late_capture(|t| if (10.0..10.3).contains(&t) { 10_400.0 - t * 1000.0 } else { 40.0 });
+        assert!(holes.iter().all(|b| (460..500).contains(b)), "tirón: {holes:?}");
+        assert_eq!(delay, Duration::ZERO, "tirón");
+        // Ni el primer paquete, que macOS suele entregar tarde al abrir la captura.
+        let (holes, delay) = mix_late_capture(|t| if t < 0.02 { 90.0 } else { 40.0 });
+        assert!(holes.is_empty(), "arranque: {holes:?}");
+        assert_eq!(delay, Duration::ZERO, "arranque");
     }
 
     #[test]
