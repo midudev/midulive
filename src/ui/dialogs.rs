@@ -19,7 +19,7 @@ use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -46,6 +46,8 @@ pub enum NewSource {
 /// Una opción del selector: título, detalle y la fuente que crearía.
 #[derive(Clone)]
 struct Choice {
+    /// Ventana que ahora no se ve: va en su propio apartado.
+    hidden: bool,
     title: String,
     detail: String,
     name: String,
@@ -225,7 +227,7 @@ fn label_screens(displays: &[DisplayInfo], names: &HashMap<u32, String>, main: u
         .collect()
 }
 
-fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut Window, cx: &mut Context<MainView>) {
+pub(super) fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut Window, cx: &mut Context<MainView>) {
     let (title, empty, choices): (&'static str, &'static str, Vec<Choice>) = match kind {
         NewSource::Display => (
             tr("Captura de pantalla", "Screen capture"),
@@ -233,6 +235,7 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
             screen_options(&found.shareable.displays)
                 .into_iter()
                 .map(|d| Choice {
+                    hidden: false,
                     name: d.title.clone(),
                     title: d.title,
                     detail: d.detail,
@@ -248,6 +251,7 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
                 .windows
                 .iter()
                 .map(|w| Choice {
+                    hidden: !w.on_screen,
                     title: if w.title.is_empty() { w.app.clone() } else { w.title.clone() },
                     detail: format!("{} · {}×{}", w.app, w.width, w.height),
                     name: if w.title.is_empty() { w.app.clone() } else { format!("{} — {}", w.app, w.title) },
@@ -262,6 +266,7 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
                 .cameras
                 .iter()
                 .map(|c| Choice {
+                    hidden: false,
                     title: c.name.clone(),
                     detail: tr("Dispositivo de vídeo", "Video device").into(),
                     name: c.name.clone(),
@@ -280,10 +285,12 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
     let main = cx.entity().downgrade();
     window.open_dialog(cx, move |dialog, _, cx| {
         let theme = cx.theme();
+        let first_hidden = choices.iter().position(|choice| choice.hidden);
         let rows = choices.iter().enumerate().map(|(ix, choice)| {
             let (main, choice2) = (main.clone(), choice.clone());
-            v_flex()
+            let row = v_flex()
                 .id(("choice", ix))
+                .debug_selector(move || format!("choice-{ix}"))
                 .px_3()
                 .py_2()
                 .rounded(theme.radius)
@@ -302,7 +309,26 @@ fn pick_device(m: &mut MainView, kind: NewSource, found: Devices, window: &mut W
                     window.close_dialog(cx);
                 })
                 .child(div().text_sm().truncate().child(choice.title.clone()))
-                .child(div().text_xs().truncate().text_color(theme.muted_foreground).child(choice.detail.clone()))
+                .child(div().text_xs().truncate().text_color(theme.muted_foreground).child(choice.detail.clone()));
+            v_flex()
+                .when(first_hidden == Some(ix), |el| {
+                    el.child(
+                        v_flex()
+                            .debug_selector(|| "hidden-windows".into())
+                            .px_3()
+                            .pt_3()
+                            .pb_1()
+                            .child(div().text_sm().font_semibold().child(tr("A pantalla completa u ocultas", "Fullscreen and hidden")))
+                            .child(hint(
+                                tr(
+                                    "Están en otro escritorio o minimizadas. Las minimizadas no dan imagen hasta que las abras.",
+                                    "On another desktop or minimized. Minimized ones show nothing until you open them.",
+                                ),
+                                cx,
+                            )),
+                    )
+                })
+                .child(row)
         });
         dialog.title(title).w(px(520.)).child(
             v_flex()

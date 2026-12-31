@@ -1,7 +1,7 @@
 //! Captura nativa: ScreenCaptureKit (pantalla, ventanas, audio del sistema) y
 //! AVFoundation (cámaras y micrófonos), con un receptor de muestras seguro.
 
-use crate::cf::{nsdict, ns};
+use crate::cf::{ns, nsdict, string_keyed};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::{Retained, Weak, autoreleasepool};
@@ -16,6 +16,7 @@ use objc2_av_foundation::{
     AVCaptureSessionPreset1280x720, AVCaptureVideoDataOutput, AVCaptureVideoDataOutputSampleBufferDelegate,
     AVMediaType, AVMediaTypeAudio, AVMediaTypeVideo,
 };
+use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFString, CFType};
 use objc2_core_media::{CMAudioFormatDescriptionGetStreamBasicDescription, CMClock, CMSampleBuffer, CMTime, CMTimeFlags, CMVideoFormatDescriptionGetDimensions};
 use objc2_core_video::{
     kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
@@ -23,8 +24,8 @@ use objc2_core_video::{
 };
 use objc2_foundation::{NSArray, NSError, NSNumber, NSString};
 use objc2_screen_capture_kit::{
-    SCCaptureResolutionType, SCContentFilter, SCDisplay, SCRunningApplication, SCShareableContent, SCStream,
-    SCStreamConfiguration, SCStreamDelegate, SCStreamOutput, SCStreamOutputType, SCWindow,
+    SCCaptureResolutionType, SCContentFilter, SCDisplay, SCFrameStatus, SCRunningApplication, SCShareableContent, SCStream,
+    SCStreamConfiguration, SCStreamDelegate, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 use objc2_app_kit::NSRunningApplication;
 use std::cell::Cell;
@@ -141,6 +142,9 @@ pub struct Window {
     pub layer: isize,
     pub width: f64,
     pub height: f64,
+    /// Se ve ahora. No lo está si es de otro escritorio (también a pantalla
+    /// completa), está minimizada o su app la tiene cerrada u oculta.
+    pub on_screen: bool,
 }
 
 /// Contenido capturable (respuesta de ScreenCaptureKit).
@@ -181,6 +185,7 @@ impl Shareable {
                             layer: w.windowLayer(),
                             width: frame.size.width,
                             height: frame.size.height,
+                            on_screen: w.isOnScreen(),
                         }
                     })
                     .collect()
@@ -192,7 +197,8 @@ impl Shareable {
 /// Pide a ScreenCaptureKit el contenido capturable; `then` se llama una vez
 /// (en una cola del sistema) con el resultado, o `None` si falla. Con
 /// `on_screen_only`, sólo las ventanas visibles y las apps que tienen alguna;
-/// sin él, también las demás (el Centro de notificaciones, para ocultarlo).
+/// sin él, también las demás (las de otros escritorios, las minimizadas y el
+/// Centro de notificaciones, para ocultarlo).
 pub fn fetch_shareable(on_screen_only: bool, then: impl Fn(Option<&Shareable>) + Send + 'static) {
     let block = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
         crate::from_system(|| {
@@ -216,6 +222,22 @@ pub fn fetch_shareable(on_screen_only: bool, then: impl Fn(Option<&Shareable>) +
             &block,
         );
     });
+}
+
+/// ¿Avisa la muestra de que el origen está suspendido? Es lo que manda macOS, una
+/// sola vez y sin imagen, cuando la ventana se minimiza, se oculta o se cierra; al
+/// volver a verse, la misma captura sigue sola.
+pub fn is_suspended(sample: &CMSampleBuffer) -> bool {
+    // SAFETY: muestra válida; no crea el array si no existe.
+    let Some(array) = (unsafe { sample.sample_attachments_array(false) }) else { return false };
+    // SAFETY: misma representación; `CFType` admite cualquier elemento y se
+    // comprueba su tipo con `downcast`.
+    let array = unsafe { &*(&*array as *const CFArray as *const CFArray<CFType>) };
+    let Some(Ok(attachments)) = array.get(0).map(|first| first.downcast::<CFDictionary>()) else { return false };
+    // SAFETY: constante del framework; NSString y CFString son toll-free bridged.
+    let key = unsafe { &*(SCStreamFrameInfoStatus as *const NSString as *const CFString) };
+    let status = string_keyed(&attachments).get(key).and_then(|status| status.downcast_ref::<CFNumber>()?.as_i64());
+    status == Some(SCFrameStatus::Suspended.0 as i64)
 }
 
 /// App que dibuja los avisos de macOS (banners, alertas y el propio Centro de notificaciones).
@@ -378,9 +400,9 @@ impl ScreenStream {
                     }
                     StreamTarget::Window(id) => {
                         let windows = content.windows();
-                        // Como con `fetch_shareable(true, …)`: una ventana minimizada o
-                        // en otro escritorio no se captura (se espera a que vuelva).
-                        let window = windows.iter().find(|w| w.windowID() == *id && w.isOnScreen())?;
+                        // También en otro escritorio (un juego a pantalla completa tiene
+                        // el suyo) o minimizada: macOS la suspende hasta que vuelve.
+                        let window = windows.iter().find(|w| w.windowID() == *id)?;
                         config.setShowsCursor(false);
                         SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window)
                     }

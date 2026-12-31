@@ -137,6 +137,8 @@ struct ScreenHealth {
     heard: AtomicU64,
     /// El sonido llega roto (ver `PeriodicGaps`).
     torn: AtomicBool,
+    /// La ventana está minimizada u oculta: el silencio es normal.
+    suspended: AtomicBool,
     gaps: Mutex<PeriodicGaps>,
 }
 
@@ -199,6 +201,9 @@ impl SampleHandler for Sink {
         let image = sample.image();
         if debug_capture() {
             eprintln!("[captura] muestra de vídeo, con imagen: {}", image.is_some());
+        }
+        if let Some(health) = &self.health {
+            health.suspended.store(image.is_none() && platform::capture::is_suspended(sample), Ordering::Relaxed);
         }
         if let Some(image) = image {
             if let Some(seen) = &self.seen {
@@ -319,6 +324,8 @@ pub struct WindowInfo {
     pub app: String,
     pub width: u32,
     pub height: u32,
+    /// Se ve ahora (si no, a pantalla completa en otro escritorio, minimizada…).
+    pub on_screen: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -330,13 +337,29 @@ pub struct DeviceInfo {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ShareableContent {
     pub displays: Vec<DisplayInfo>,
+    /// Primero las que se ven.
     pub windows: Vec<WindowInfo>,
+}
+
+/// ¿Es una ventana que alguien querría capturar?
+fn is_capturable(window: &platform::capture::Window, displays: &[DisplayInfo]) -> bool {
+    if window.layer != 0 || window.width < 120.0 || window.height < 80.0 {
+        return false;
+    }
+    // A la vista no se filtra por título: hay ventanas normales sin él (el cliente
+    // de League of Legends, otras apps CEF); el selector usa el nombre de la app.
+    // Entre las ocultas, casi todas las que no lo tienen son internas de cada app:
+    // sólo valen las que llenan una pantalla (un juego a pantalla completa; sin la
+    // franja de la cámara en los MacBook que la tienen).
+    window.on_screen
+        || !window.title.trim().is_empty()
+        || displays.iter().any(|d| window.width >= d.width as f64 && window.height >= d.height as f64 * 0.9)
 }
 
 /// Lista pantallas y ventanas capturables. Bloquea como mucho ~3 s; llamar fuera del hilo de UI.
 pub fn list_shareable() -> ShareableContent {
     let (tx, rx) = crossbeam_channel::bounded(1);
-    platform::capture::fetch_shareable(true, move |content| {
+    platform::capture::fetch_shareable(false, move |content| {
         let mut out = ShareableContent::default();
         if let Some(content) = content {
             for display in content.displays() {
@@ -349,28 +372,33 @@ pub fn list_shareable() -> ShareableContent {
             }
             let own_pid = std::process::id() as i32;
             for window in content.windows() {
-                let Some((app, pid)) = window.app else { continue };
-                // Sin filtrar por título: hay ventanas normales sin él (el cliente de
-                // League of Legends, otras apps CEF); el selector usa el nombre de la app.
-                if window.layer != 0
-                    || window.width < 120.0
-                    || window.height < 80.0
-                    || pid == own_pid
-                {
+                if !is_capturable(&window, &out.displays) {
                     continue;
                 }
+                let Some((app, _)) = window.app.filter(|(_, pid)| *pid != own_pid) else { continue };
                 out.windows.push(WindowInfo {
                     id: window.id,
                     title: window.title,
                     app,
                     width: window.width as u32,
                     height: window.height as u32,
+                    on_screen: window.on_screen,
                 });
             }
+            out.windows.sort_by_key(|w| !w.on_screen);
         }
         let _ = tx.try_send(out);
     });
     rx.recv_timeout(Duration::from_secs(3)).unwrap_or_default()
+}
+
+/// ¿Se ve ahora la ventana `id`? Bloquea como mucho ~3 s.
+fn window_on_screen(id: u32) -> bool {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    platform::capture::fetch_shareable(true, move |content| {
+        let _ = tx.try_send(content.is_some_and(|content| content.windows().iter().any(|w| w.id == id)));
+    });
+    rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false)
 }
 
 /// Nombre que macOS da a cada pantalla («Pantalla integrada», «DELL U2723QE»…) por
@@ -667,7 +695,10 @@ impl ScreenCapture {
                     // antes de pedir el contenido: si se reinicia entre medias, se nota.
                     let hide = !matches!(target, ScreenTarget::Window(_)) && HIDE_NOTIFICATIONS.load(Ordering::Relaxed);
                     let notification_pids = if hide { platform::capture::notification_center_pids() } else { Vec::new() };
-                    platform::capture::fetch_shareable(!hide, move |content| {
+                    // Las ventanas, aunque no se vean: un juego a pantalla completa está
+                    // en otro escritorio mientras se mira Midulive.
+                    let on_screen_only = !hide && !matches!(target, ScreenTarget::Window(_));
+                    platform::capture::fetch_shareable(on_screen_only, move |content| {
                         let stream = content.and_then(|content| {
                             build_stream(content, &target2, slot2.clone(), audio2.clone(), (canvas_w, canvas_h), (interval, fps), cancelled3.clone(), health2.clone(), stall_at, hide)
                         });
@@ -725,6 +756,15 @@ impl ScreenCapture {
                             // frames; parada a propósito por el usuario, no cuenta.
                             let silent_ns = super::sys::now_ns().saturating_sub(health.alive.load(Ordering::Relaxed));
                             if current_fps > 1 && !user_stopped && silent_ns > SCREEN_SILENCE.as_nanos() as u64 {
+                                // Minimizada u oculta no entrega nada y, al volver, sigue sola:
+                                // sólo está colgada si ya se ve.
+                                if let ScreenTarget::Window(id) = &target
+                                    && health.suspended.load(Ordering::Relaxed)
+                                    && !window_on_screen(*id)
+                                {
+                                    health.alive.fetch_max(super::sys::now_ns(), Ordering::Relaxed);
+                                    continue;
+                                }
                                 if failed_reopens == 0 || failed_reopens.is_power_of_two() {
                                     log::warn!(
                                         "La captura de {target:?} no entrega nada desde hace {:.1} s; se vuelve a abrir",
@@ -1102,6 +1142,24 @@ mod tests {
         let late = capture + Duration::from_millis(150);
         let first_sample = late - Duration::from_millis(21);
         assert_eq!(capture_deadline(late, 0.15, first_sample), first_sample);
+    }
+
+    #[test]
+    fn hidden_windows_are_offered_without_the_internal_ones() {
+        let displays = [DisplayInfo { id: 1, uuid: String::new(), width: 1512, height: 982 }];
+        let window = |title: &str, width, height, on_screen| platform::capture::Window {
+            id: 1, title: title.into(), app: Some(("App".into(), 1)), layer: 0, width, height, on_screen,
+        };
+        let offered = |w| is_capturable(&w, &displays);
+        assert!(offered(window("", 800.0, 600.0, true)), "a la vista, también sin título");
+        assert!(offered(window("Juego", 800.0, 600.0, false)));
+        assert!(offered(window("", 1512.0, 982.0, false)), "juego sin título a pantalla completa");
+        assert!(offered(window("", 1512.0, 945.0, false)), "debajo de la cámara del MacBook");
+        // Las que tiene casi cualquier app sin enseñarlas nunca.
+        assert!(!offered(window("", 500.0, 500.0, false)));
+        assert!(!offered(window("", 1512.0, 33.0, false)));
+        assert!(!offered(window("Barra", 1512.0, 33.0, true)));
+        assert!(!offered(platform::capture::Window { layer: 25, ..window("Menú", 300.0, 300.0, true) }));
     }
 
     #[test]

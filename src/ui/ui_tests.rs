@@ -933,6 +933,36 @@ fn chat_source_styles(cx: &mut TestAppContext) {
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 
+/// Las ventanas que no se ven van en su apartado, detrás de las demás.
+#[gpui_kit::test]
+fn window_picker_offers_hidden_windows_apart(cx: &mut TestAppContext) {
+    use crate::engine::devices::{ShareableContent, WindowInfo};
+    let (handle, main) = open(cx);
+    let window_info = |id, title: &str, on_screen| WindowInfo {
+        id, title: title.into(), app: "App".into(), width: 1920, height: 1080, on_screen,
+    };
+    let windows = vec![window_info(7, "A la vista", true), window_info(8, "Juego", false), window_info(9, "Otra", false)];
+    cx.update_window(handle, |_, window, cx| {
+        let found = super::main_view::Devices { shareable: ShareableContent { displays: Vec::new(), windows }, cameras: Vec::new() };
+        main.update(cx, |m, cx| dialogs::pick_device(m, dialogs::NewSource::Window, found, window, cx));
+        frame(window, cx);
+    })
+    .unwrap();
+    let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let bounds = |cx: &mut gpui_kit::VisualTestContext, name: &'static str| cx.debug_bounds(name).expect(name);
+    let header = bounds(&mut cx, "hidden-windows");
+    assert!(bounds(&mut cx, "choice-0").bottom() <= header.top());
+    let game = bounds(&mut cx, "choice-1");
+    assert!(header.bottom() <= game.top() && game.bottom() <= bounds(&mut cx, "choice-2").top());
+    cx.simulate_click(game.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    main.update(&mut cx, |m, _| {
+        let kinds: Vec<_> = m.config.active_scene().sources.iter().map(|s| s.kind.clone()).collect();
+        assert_eq!(kinds, [SourceKind::Window { window_id: 8, title: "Juego".into() }]);
+        m.engine.shutdown();
+    });
+}
+
 /// El botón «Actualizar» sólo sale con una versión nueva, y se pinta en cada fase.
 #[gpui_kit::test]
 fn update_button_follows_the_updater(cx: &mut TestAppContext) {
