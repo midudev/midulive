@@ -140,8 +140,9 @@ pub struct MainView {
     pub engine: Engine,
     pub selected: Option<u64>,
     pub stats: Stats,
-    /// Micrófonos conectados y el predeterminado del sistema (se refrescan cada segundo).
-    pub mics: Vec<DeviceInfo>,
+    /// Micrófonos conectados (`None` hasta que llega la primera lectura) y el
+    /// predeterminado del sistema. Se refrescan cada segundo.
+    pub mics: Option<Vec<DeviceInfo>>,
     pub default_mic: Option<DeviceInfo>,
     drag: Option<Drag>,
     dirty: bool,
@@ -150,7 +151,7 @@ pub struct MainView {
     saving: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Micros y predeterminado leídos en segundo plano (ver `tick`), y si hay
     /// una lectura en curso.
-    device_probe: std::sync::Arc<parking_lot::Mutex<Option<(Vec<DeviceInfo>, Option<DeviceInfo>)>>>,
+    device_probe: std::sync::Arc<parking_lot::Mutex<Option<Microphones>>>,
     probing: std::sync::Arc<std::sync::atomic::AtomicBool>,
     save_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(super) enumerating_devices: bool,
@@ -200,6 +201,9 @@ pub struct MainView {
     scene_before: Option<u64>,
     _subs: Vec<Subscription>,
 }
+
+/// Micrófonos conectados y el predeterminado del sistema.
+type Microphones = (Vec<DeviceInfo>, Option<DeviceInfo>);
 
 /// Señal sin estado: de un segundo para la barra de estado o de arrastre para el preview.
 pub struct Ticker;
@@ -263,6 +267,20 @@ impl MainView {
         })
         .detach();
 
+        // La primera lectura carga AVFoundation (cientos de milisegundos): la
+        // ventana se abre sin esperarla.
+        let microphones = cx.background_spawn(async { read_microphones() });
+        cx.spawn(async move |this, cx| {
+            let microphones = microphones.await;
+            this.update(cx, |this, cx| {
+                if this.mics.is_none() && this.set_microphones(microphones) {
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+
         let active_scene = config.active_scene;
         let history = History::new(&config.scenes, config.active_scene);
         let countdowns_shown = countdowns_shown(&config);
@@ -280,8 +298,8 @@ impl MainView {
             engine,
             selected: None,
             stats: Stats::default(),
-            mics: devices::list_microphones(),
-            default_mic: devices::default_microphone(),
+            mics: None,
+            default_mic: None,
             drag: None,
             dirty: false,
             saving: Default::default(),
@@ -319,6 +337,14 @@ impl MainView {
         this
     }
 
+    /// Guarda los micrófonos leídos en segundo plano. `true` si han cambiado.
+    fn set_microphones(&mut self, (mics, default_mic): Microphones) -> bool {
+        let changed = self.mics.as_ref() != Some(&mics) || self.default_mic != default_mic;
+        self.mics = Some(mics);
+        self.default_mic = default_mic;
+        changed
+    }
+
     pub(super) fn tick(&mut self, cx: &mut Context<Self>) {
         self.sync_displays(cx);
         let stats = self.engine.stats();
@@ -326,15 +352,13 @@ impl MainView {
         // tardar mientras se conecta uno (Bluetooth, USB) y aquí congelaría la
         // ventana. Lo leído llega en el siguiente tick.
         let probed = self.device_probe.lock().take();
-        let (mics, default_mic) = probed.unwrap_or_else(|| (self.mics.clone(), self.default_mic.clone()));
+        let devices_changed = probed.is_some_and(|microphones| self.set_microphones(microphones));
         if !self.probing.swap(true, std::sync::atomic::Ordering::AcqRel) {
             let (engine, slot, probing) = (self.engine.clone(), self.device_probe.clone(), self.probing.clone());
             cx.background_spawn(async move {
-                objc2::rc::autoreleasepool(|_| {
-                    // Sigue al micro elegido cuando se enchufa y vuelve al predeterminado si se desenchufa.
-                    engine.check_audio_devices();
-                    *slot.lock() = Some((devices::list_microphones(), devices::default_microphone()));
-                });
+                // Sigue al micro elegido cuando se enchufa y vuelve al predeterminado si se desenchufa.
+                objc2::rc::autoreleasepool(|_| engine.check_audio_devices());
+                *slot.lock() = Some(read_microphones());
                 probing.store(false, std::sync::atomic::Ordering::Release);
             })
             .detach();
@@ -348,12 +372,9 @@ impl MainView {
         let changed = stats.streaming != self.stats.streaming
             || stats.recording != self.stats.recording
             || stats.frames_failed != self.stats.frames_failed
-            || mics != self.mics
-            || default_mic != self.default_mic
+            || devices_changed
             || running != self.running_countdowns;
         self.stats = stats;
-        self.mics = mics;
-        self.default_mic = default_mic;
         self.running_countdowns = running;
         if self.save_failed.swap(false, std::sync::atomic::Ordering::AcqRel) {
             self.dirty = true;
@@ -3138,6 +3159,12 @@ pub fn format_count(n: u64) -> String {
     out
 }
 
+/// Siempre en segundo plano: AVFoundation puede tardar mientras se conecta un
+/// dispositivo (Bluetooth, USB).
+fn read_microphones() -> Microphones {
+    objc2::rc::autoreleasepool(|_| (devices::list_microphones(), devices::default_microphone()))
+}
+
 /// Cada cuenta atrás de todas las escenas y si se ve (visible en la escena activa).
 fn countdowns_shown(config: &Config) -> HashMap<u64, bool> {
     config
@@ -3460,7 +3487,7 @@ impl Dock {
     /// abrirlo, así aparece lo que se acabe de enchufar.
     fn mic_device_menu(&self, m: &MainView) -> impl IntoElement {
         let current = m.config.audio.mic_device.clone();
-        let label = settings::mic_choices(&m.mics, m.default_mic.as_ref(), &current)
+        let label = settings::mic_choices(m.mics.as_deref(), m.default_mic.as_ref(), &current)
             .into_iter()
             .find(|(_, id)| *id == current)
             .map(|(label, _)| label)
@@ -3480,7 +3507,7 @@ impl Dock {
                 let (mics, default, current) = weak
                     .read_with(cx, |m, _| (m.mics.clone(), m.default_mic.clone(), m.config.audio.mic_device.clone()))
                     .unwrap_or_default();
-                for (label, id) in settings::mic_choices(&mics, default.as_ref(), &current) {
+                for (label, id) in settings::mic_choices(mics.as_deref(), default.as_ref(), &current) {
                     let weak = weak.clone();
                     let checked = id == current;
                     menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(move |_, _, cx| {

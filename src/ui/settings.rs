@@ -432,9 +432,10 @@ fn youtube_client_placeholders() -> [&'static str; 2] {
 
 /// Opciones del selector de micrófono: el predeterminado del sistema (con el
 /// nombre del que es ahora), los conectados y, si el elegido no está conectado,
-/// ese mismo marcado como tal para que se vea cuál era.
+/// ese mismo marcado como tal para que se vea cuál era. Con `mics` a `None`
+/// aún no se sabe cuáles hay (acaba de abrirse la app).
 pub fn mic_choices(
-    mics: &[DeviceInfo],
+    mics: Option<&[DeviceInfo]>,
     default: Option<&DeviceInfo>,
     current: &Option<String>,
 ) -> Vec<(String, Option<String>)> {
@@ -443,13 +444,14 @@ pub fn mic_choices(
         None => tr("Predeterminado del sistema", "System default").into(),
     };
     let mut out = vec![(default, None)];
-    out.extend(mics.iter().map(|d| (d.name.clone(), Some(d.id.clone()))));
+    out.extend(mics.unwrap_or_default().iter().map(|d| (d.name.clone(), Some(d.id.clone()))));
     if !out.iter().any(|(_, id)| id == current) {
         let name = current
             .as_deref()
             .and_then(devices::name_from_unique_id)
             .unwrap_or_else(|| tr("Micrófono", "Microphone").into());
-        out.push((trf!("{name} (no conectado)", "{name} (not connected)"), current.clone()));
+        let label = if mics.is_some() { trf!("{name} (no conectado)", "{name} (not connected)") } else { name };
+        out.push((label, current.clone()));
     }
     out
 }
@@ -1205,7 +1207,7 @@ impl SettingsView {
         let main = &self.main;
         let audio = main.read(cx).config.audio.clone();
         let m = main.read(cx);
-        let mics = mic_choices(&m.mics, m.default_mic.as_ref(), &audio.mic_device);
+        let mics = mic_choices(m.mics.as_deref(), m.default_mic.as_ref(), &audio.mic_device);
         let cx: &App = cx;
         v_flex()
             .gap_6()

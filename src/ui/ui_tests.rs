@@ -28,6 +28,32 @@ fn open_shell(cx: &mut TestAppContext, config: Config) -> (AnyWindowHandle, Enti
     (handle, shell)
 }
 
+/// AVFoundation tarda la primera vez: la ventana no espera a la lista de micros,
+/// y mientras tanto no da por desconectado al elegido.
+#[gpui_kit::test]
+fn the_window_opens_before_the_microphones_are_known(cx: &mut TestAppContext) {
+    let chosen = Some("AppleUSBAudioEngine:Acme:Micro de prueba:0000:1".to_string());
+    let mut config = test_config();
+    config.audio.mic_device = chosen.clone();
+    let (_, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    let label = |cx: &mut TestAppContext| {
+        main.read_with(cx, |m, _| {
+            let choices = settings::mic_choices(m.mics.as_deref(), m.default_mic.as_ref(), &chosen);
+            choices.into_iter().find(|(_, id)| *id == chosen).unwrap().0
+        })
+    };
+    main.read_with(cx, |m, _| assert!(m.mics.is_none()));
+    assert_eq!(label(cx), "Micro de prueba");
+    cx.run_until_parked();
+    main.read_with(cx, |m, _| {
+        assert_eq!(m.mics, Some(crate::engine::devices::list_microphones()));
+        assert_eq!(m.default_mic, crate::engine::devices::default_microphone());
+    });
+    assert_eq!(label(cx), "Micro de prueba (no conectado)");
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
 #[gpui_kit::test]
 fn quit_can_be_cancelled_during_a_stream_and_recording(cx: &mut TestAppContext) {
     let mut config = test_config();
