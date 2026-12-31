@@ -5,7 +5,7 @@ use super::flv::{AAC_LC_48K_STEREO_ASC, MediaPacket, PacketKind, StreamInfo};
 use super::output::{Headers, OutputWorkers, PendingHeaders};
 use crate::i18n::tr;
 use anyhow::{Context, Result};
-use crossbeam_channel::{Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use parking_lot::Mutex;
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
@@ -17,6 +17,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// que no es keyframe se descarta antes de llenar del todo el canal.
 const RECORD_QUEUE_CAPACITY: usize = 4096;
 const RECORD_VIDEO_HEADROOM: usize = 32;
+/// Paquetes que se juntan antes de escribirlos (unos 150 ms a 60 fps): el hilo
+/// despierta unas siete veces por segundo y no con cada frame y cada bloque de
+/// audio, más de cien.
+const BATCH: usize = 16;
 
 #[derive(Default)]
 struct RecorderDelivery {
@@ -33,8 +37,28 @@ impl RecorderDelivery {
     }
 }
 
+/// Pasa los paquetes a `write` cada vez que llega un aviso por `wake`. Al
+/// cerrarse, escribe los que queden y acaba.
+fn write_batches(
+    rx: &Receiver<MediaPacket>,
+    wake: &Receiver<()>,
+    mut write: impl FnMut(MediaPacket) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    loop {
+        let closed = wake.recv().is_err();
+        for pkt in rx.try_iter() {
+            write(pkt)?;
+        }
+        if closed {
+            return Ok(());
+        }
+    }
+}
+
 pub struct Recorder {
     tx: Sender<MediaPacket>,
+    /// Hay una tanda que escribir. Al soltarlo, la grabación se cierra.
+    wake: Sender<()>,
     pub path: PathBuf,
     pub bytes: Arc<AtomicU64>,
     pub error: Arc<Mutex<Option<String>>>,
@@ -58,6 +82,7 @@ impl Recorder {
         let writer = BufWriter::with_capacity(1 << 20, file);
         let mut container = Mp4Writer::new(writer, &info)?;
         let (tx, rx) = bounded::<MediaPacket>(RECORD_QUEUE_CAPACITY);
+        let (wake, woken) = bounded::<()>(1);
         let bytes = Arc::new(AtomicU64::new(0));
         let error = Arc::new(Mutex::new(None));
         let delivery = Arc::new(Mutex::new(RecorderDelivery::default()));
@@ -73,7 +98,7 @@ impl Recorder {
                     for pkt in headers.video.iter().filter(|p| p.track == 0).chain(&headers.audio) {
                         state.feed(pkt, &mut container)?;
                     }
-                    while let Ok(pkt) = rx.recv() {
+                    write_batches(&rx, &woken, |pkt| {
                         state.feed(&pkt, &mut container)?;
                         bytes2.store(container.bytes_written(), Ordering::Relaxed);
                         let now = std::time::Instant::now();
@@ -104,8 +129,8 @@ impl Recorder {
                             last_checkpoint = now;
                             container.checkpoint()?;
                         }
-                    }
-                    Ok(())
+                        Ok(())
+                    })
                 };
                 // Aunque falle la escritura, se intenta cerrar el MP4: sin el índice
                 // final (moov) no se podría abrir nada de lo grabado.
@@ -118,10 +143,18 @@ impl Recorder {
             })
             .context(tr("No se pudo iniciar el hilo de grabación", "Could not start the recording thread"))?;
         workers.track(worker);
-        Ok(Self { tx, path, bytes, error, dropped: AtomicU64::new(0), delivery })
+        Ok(Self { tx, wake, path, bytes, error, dropped: AtomicU64::new(0), delivery })
     }
 
     pub fn push(&self, pkt: &MediaPacket) {
+        self.enqueue(pkt);
+        if self.tx.len() >= BATCH {
+            // Si ya había un aviso pendiente, basta con ese.
+            let _ = self.wake.try_send(());
+        }
+    }
+
+    fn enqueue(&self, pkt: &MediaPacket) {
         if pkt.track != 0 || pkt.kind == PacketKind::Script {
             return;
         }
@@ -1154,7 +1187,7 @@ mod tests {
     fn after_a_full_queue_video_waits_for_the_next_keyframe() {
         let (tx, rx) = bounded(1);
         let recorder = Recorder {
-            tx, path: PathBuf::new(), bytes: Arc::default(), error: Arc::default(),
+            tx, wake: bounded(1).0, path: PathBuf::new(), bytes: Arc::default(), error: Arc::default(),
             dropped: AtomicU64::new(0), delivery: Arc::default(),
         };
         let frame = |key: bool, ts: u32| flv::video_frame(&[1; 10], key, ts, 0, false);
@@ -1173,6 +1206,50 @@ mod tests {
         recorder.push(&frame(false, 132));
         assert_eq!(rx.try_recv().unwrap().ts_ms, 132);
         assert_eq!(recorder.dropped.load(Ordering::Relaxed), 3);
+    }
+
+    /// Sólo se avisa con una tanda completa, y al cerrar se escribe también la que
+    /// quedaba a medias, en orden.
+    #[test]
+    fn packets_are_written_in_batches_and_closing_leaves_none_behind() {
+        let (tx, rx) = bounded(64);
+        let (wake, woken) = bounded(1);
+        let recorder = Recorder {
+            tx, wake, path: PathBuf::new(), bytes: Arc::default(), error: Arc::default(),
+            dropped: AtomicU64::new(0), delivery: Arc::default(),
+        };
+        let push = |ts: usize| recorder.push(&flv::audio_frame(&[3; 8], ts as u32));
+        (0..BATCH - 1).for_each(push);
+        assert!(woken.is_empty());
+        (BATCH - 1..BATCH + 5).for_each(push);
+        assert_eq!(woken.len(), 1, "un aviso, aunque haya más paquetes");
+        let mut written = Vec::new();
+        drop(recorder);
+        write_batches(&rx, &woken, |pkt| {
+            written.push(pkt.ts_ms);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(written, (0..BATCH as u32 + 5).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn batches_keep_coming_and_an_error_stops_them() {
+        let (tx, rx) = bounded(64);
+        let (wake, woken) = bounded(1);
+        let (seen, written) = bounded(64);
+        let worker = std::thread::spawn(move || {
+            write_batches(&rx, &woken, |pkt| {
+                seen.send(pkt.ts_ms).unwrap();
+                if pkt.ts_ms == 2 { Err(std::io::Error::other("disco lleno")) } else { Ok(()) }
+            })
+        });
+        for ts in 0..3 {
+            tx.send(flv::audio_frame(&[3; 8], ts)).unwrap();
+            wake.send(()).unwrap();
+            assert_eq!(written.recv().unwrap(), ts);
+        }
+        assert_eq!(worker.join().unwrap().unwrap_err().to_string(), "disco lleno");
     }
 
     #[test]
