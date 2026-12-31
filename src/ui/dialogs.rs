@@ -5,7 +5,7 @@ use super::{AppIcon, dropdown, palette, parse_hex_color, pick_path};
 use crate::config::{
     BROWSER_FPS, BrowserSource, COUNTDOWN_MAX_SECS, ChatBackground, ChatFeed, ChatPlatforms, ChatPreset, Countdown,
     CountdownFont, CountdownFormat, CountdownState, CountdownWeight, Crop, Effects, Mask, Platform, Source, SourceKind,
-    TwitchAlertStyle, now_ms,
+    Ticker, TwitchAlertStyle, now_ms,
 };
 use crate::engine::devices::{self, CameraModes, DeviceInfo, DisplayInfo};
 use crate::i18n::tr;
@@ -35,6 +35,7 @@ pub enum NewSource {
     Image,
     Video,
     Text,
+    Ticker,
     Color,
     Countdown,
     ChatFeed,
@@ -59,6 +60,11 @@ pub fn add_source(m: &mut MainView, kind: NewSource, window: &mut Window, cx: &m
         NewSource::Text => {
             let text = SourceKind::Text { text: tr("Texto", "Text").into(), size: 96., rgb: 0xFFFFFF };
             let id = m.add_source(tr("Texto", "Text").into(), text, cx);
+            edit_source(m, id, window, cx);
+        }
+        NewSource::Ticker => {
+            let name = tr("Texto en movimiento", "Scrolling text");
+            let id = m.add_source(name.into(), SourceKind::Ticker(Ticker { text: name.into(), ..Ticker::default() }), cx);
             edit_source(m, id, window, cx);
         }
         NewSource::Color => {
@@ -377,6 +383,8 @@ struct SourceEditor {
     text: Option<Entity<InputState>>,
     font_size: Option<Entity<InputState>>,
     color: Option<Entity<InputState>>,
+    /// Del texto en movimiento.
+    speed: Option<Entity<InputState>>,
     path: Option<Entity<InputState>>,
     rect: [Entity<InputState>; 4],
     /// Izquierda, arriba, derecha, abajo (píxeles de la imagen original).
@@ -579,7 +587,7 @@ impl SourceEditor {
             state
         };
         let name = field(source.name.clone(), tr("Nombre", "Name"), cx);
-        let (mut text, mut font_size, mut color, mut path) = (None, None, None, None);
+        let (mut text, mut font_size, mut color, mut speed, mut path) = (None, None, None, None, None);
         let (mut countdown, mut chat, mut alerts) = (None, None, None);
         let effects = source.kind.supports_effects().then(|| {
             let fx = &source.effects;
@@ -594,6 +602,12 @@ impl SourceEditor {
                 text = Some(field(t.clone(), tr("Texto", "Text"), cx));
                 font_size = Some(field(format!("{size:.0}"), tr("Tamaño", "Size"), cx));
                 color = Some(field(format!("#{rgb:06X}"), "#RRGGBB", cx));
+            }
+            SourceKind::Ticker(ticker) => {
+                text = Some(field(ticker.text.clone(), tr("Texto", "Text"), cx));
+                font_size = Some(field(format!("{:.0}", ticker.size), tr("Tamaño", "Size"), cx));
+                color = Some(field(format!("#{:06X}", ticker.rgb), "#RRGGBB", cx));
+                speed = Some(field(format!("{:.0}", ticker.speed), "120", cx));
             }
             SourceKind::Color { rgb } => color = Some(field(format!("#{rgb:06X}"), "#RRGGBB", cx)),
             SourceKind::Image { path: p } | SourceKind::Video { path: p, .. } => {
@@ -717,6 +731,7 @@ impl SourceEditor {
             text,
             font_size,
             color,
+            speed,
             path,
             rect,
             crop,
@@ -748,6 +763,7 @@ impl SourceEditor {
         let text = self.text.as_ref().map(|s| read(s, cx));
         let font_size = self.font_size.as_ref().and_then(|s| number(s, cx));
         let color = self.color.as_ref().and_then(|s| parse_hex_color(&read(s, cx)));
+        let speed = self.speed.as_ref().and_then(|s| number(s, cx));
         let path = self.path.as_ref().map(|s| read(s, cx));
         let rect: Vec<Option<f32>> = self.rect.iter().map(|s| number(s, cx)).collect();
         let crop: Option<Vec<Option<f32>>> = self.crop.as_ref().map(|fields| {
@@ -789,6 +805,20 @@ impl SourceEditor {
                             }
                             if let Some(c) = color {
                                 *rgb = c;
+                            }
+                        }
+                        SourceKind::Ticker(ticker) => {
+                            if let Some(text) = text {
+                                ticker.text = text;
+                            }
+                            if let Some(v) = font_size.filter(|v| (4.0..=2000.0).contains(v)) {
+                                ticker.size = v;
+                            }
+                            if let Some(c) = color {
+                                ticker.rgb = c;
+                            }
+                            if let Some(v) = speed.filter(|v| Ticker::SPEEDS.contains(v)) {
+                                ticker.speed = v;
                             }
                         }
                         SourceKind::Color { rgb } => {
@@ -936,6 +966,29 @@ impl SourceEditor {
             edit(style);
             true
         });
+    }
+
+    /// Velocidad y sentido del texto en movimiento (lo demás usa los campos comunes).
+    fn ticker_row(&self, rightward: bool, cx: &Context<Self>) -> Option<Div> {
+        let speed = self.speed.as_ref()?;
+        let app: &App = cx;
+        let direction = TabBar::new("ticker-direction")
+            .segmented()
+            .small()
+            .selected_index(rightward as usize)
+            .children([tr("← Izquierda", "← Left"), tr("Derecha →", "Right →")].map(|label| Tab::new().label(label)))
+            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                let rightward = *ix == 1;
+                this.change(cx, |source| {
+                    let SourceKind::Ticker(ticker) = &mut source.kind else { return false };
+                    std::mem::replace(&mut ticker.rightward, rightward) != rightward
+                });
+            }));
+        Some(row(
+            tr("Velocidad", "Speed"),
+            h_flex().gap_2().child(div().w(px(130.)).flex_none().child(Input::new(speed).suffix(hint("px/s", app)))).child(div().debug_selector(|| "ticker-direction".into()).child(direction)),
+            app,
+        ))
     }
 
     fn alert_rows(&self, style: &TwitchAlertStyle, cx: &Context<Self>) -> Vec<Div> {
@@ -1815,6 +1868,10 @@ impl Render for SourceEditor {
             Some(SourceKind::TwitchAlerts(style)) => self.alert_rows(style, cx),
             _ => Vec::new(),
         };
+        let ticker_row = match kind {
+            Some(SourceKind::Ticker(ticker)) => self.ticker_row(ticker.rightward, cx),
+            _ => None,
+        };
         let effect_rows = current.as_ref().map(|s| self.effect_rows(&s.kind, &s.effects, cx)).unwrap_or_default();
         // Formatos de la cámara elegida: se vuelven a leer si cambia (también al deshacer).
         if let Some(SourceKind::Camera { device_id }) = kind
@@ -1848,6 +1905,7 @@ impl Render for SourceEditor {
                 el.when_some(self.font_size.as_ref(), |el, size| el.child(row(tr("Tamaño (px)", "Size (px)"), Input::new(size), app)))
                     .when_some(self.color.as_ref(), |el, color| el.child(color_row("Color", color, app)))
             })
+            .children(ticker_row)
             .when_some(self.path.as_ref(), |el, path| el.child(row(tr("Archivo", "File"), Input::new(path), app)))
             .children(browser_rows)
             .when_some(video, |el, (looping, muted)| {

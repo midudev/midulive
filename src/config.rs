@@ -882,6 +882,8 @@ pub enum SourceKind {
     },
     Color { rgb: u32 },
     Text { text: String, size: f32, rgb: u32 },
+    /// «Texto en movimiento», de un lado a otro de su caja.
+    Ticker(Ticker),
     Countdown(Countdown),
     /// «Chat individual»: el mensaje elegido en el panel de chat para mostrarlo en el directo.
     Chat(ChatOverlayStyle),
@@ -1169,6 +1171,37 @@ impl ChatFeed {
     }
 }
 
+/// Fuente «Texto en movimiento»: una línea que recorre su caja sin parar. Las
+/// medidas van en píxeles de lienzo.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ticker {
+    pub text: String,
+    /// Tamaño de letra.
+    pub size: f32,
+    pub rgb: u32,
+    /// Píxeles por segundo.
+    pub speed: f32,
+    /// Hacia la derecha (los idiomas que se leen en ese sentido); si no, hacia la izquierda.
+    pub rightward: bool,
+}
+
+impl Default for Ticker {
+    fn default() -> Self {
+        // A 120 px/s avanza píxeles enteros a 30 y a 60 fps: el texto se ve nítido.
+        Self { text: String::new(), size: 48.0, rgb: 0xFFFFFF, speed: 120.0, rightward: false }
+    }
+}
+
+impl Ticker {
+    pub const SPEEDS: std::ops::RangeInclusive<f32> = 5.0..=4000.0;
+
+    /// Sin texto no hay nada que mover.
+    pub fn is_moving(&self) -> bool {
+        !self.text.trim().is_empty()
+    }
+}
+
 /// Mensaje para las fuentes «Chat». Es estado de la sesión: no se guarda.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChatMessage {
@@ -1282,11 +1315,13 @@ impl SourceKind {
     }
 
     /// Las fuentes con contenido propio admiten recorte. El color sólido no tiene
-    /// imagen y la cuenta atrás cambia de tamaño según el texto que muestra.
+    /// imagen, la cuenta atrás cambia de tamaño según el texto que muestra y el
+    /// texto en movimiento ya se recorta a su caja.
     pub fn supports_crop(&self) -> bool {
         !matches!(
             self,
             SourceKind::Color { .. }
+                | SourceKind::Ticker(_)
                 | SourceKind::Countdown(_)
                 | SourceKind::Chat(_)
                 | SourceKind::ChatFeed(_)
@@ -1321,6 +1356,7 @@ impl SourceKind {
             SourceKind::Video { .. } => tr("Vídeo", "Video"),
             SourceKind::Color { .. } => "Color",
             SourceKind::Text { .. } => tr("Texto", "Text"),
+            SourceKind::Ticker(_) => tr("Texto en movimiento", "Scrolling text"),
             SourceKind::Countdown(_) => tr("Cuenta atrás", "Countdown"),
             SourceKind::Chat(_) => tr("Chat individual", "Chat message"),
             SourceKind::ChatFeed(_) => "Chat",
@@ -1381,6 +1417,12 @@ fn chat_feed_rect(cw: f32, ch: f32) -> Rect {
         let w = (cw * 0.28).round();
         (cw - w - 32.0, 32.0, w, (ch * 0.6).round())
     }
+}
+
+/// Caja por defecto del texto en movimiento: una banda de lado a lado, abajo.
+fn ticker_rect(size: f32, cw: f32, ch: f32) -> Rect {
+    let h = (size * 1.5).round();
+    (0.0, (ch - h - ch * 0.04).round(), cw, h)
 }
 
 /// Caja por defecto de la fuente «Alertas de Twitch»: arriba, centrada.
@@ -1616,6 +1658,7 @@ impl Source {
                 let (w, h) = ((chars as f32 * style.size * 0.62).max(64.0) + pad, style.size * 1.25 + pad);
                 (((cw - w) / 2.0).round(), ((ch - h) / 2.0).round(), w.round(), h.round())
             }
+            SourceKind::Ticker(ticker) => ticker_rect(ticker.size, cw, ch),
             SourceKind::Chat(_) => chat_rect(cw, ch),
             SourceKind::ChatFeed(_) => chat_feed_rect(cw, ch),
             SourceKind::TwitchAlerts(_) => twitch_alerts_rect(cw, ch),
@@ -2011,6 +2054,11 @@ impl Config {
                 source.effects.border_width = finite_clamp(source.effects.border_width, effects.border_width, 0.0, 512.0);
                 match &mut source.kind {
                     SourceKind::Text { size, .. } => *size = finite_clamp(*size, 48.0, 4.0, 2000.0),
+                    SourceKind::Ticker(ticker) => {
+                        let (default, speeds) = (Ticker::default(), Ticker::SPEEDS);
+                        ticker.size = finite_clamp(ticker.size, default.size, 4.0, 2000.0);
+                        ticker.speed = finite_clamp(ticker.speed, default.speed, *speeds.start(), *speeds.end());
+                    }
                     SourceKind::Chat(style) => style.size = finite_clamp(style.size, ChatOverlayStyle::SIZE, 8.0, 500.0),
                     SourceKind::ChatFeed(feed) => {
                         let default = ChatFeed::default();
@@ -2683,6 +2731,26 @@ mod countdown_tests {
         assert_eq!(shown(true, false), CountdownState::Running { ends_at_ms: 5_000 }, "reanuda");
         assert_eq!(shown(false, true), CountdownState::Stopped);
         assert_eq!(shown(false, false), paused);
+    }
+
+    #[core::prelude::v1::test]
+    fn tickers_span_each_canvas_and_are_sanitized() {
+        let mut config = Config::default();
+        config.vertical.enabled = true;
+        let ticker = Ticker { text: "Hola".into(), size: f32::NAN, speed: 1.0e9, ..Ticker::default() };
+        let mut source = config.new_source("Texto", SourceKind::Ticker(Ticker { text: "Hola".into(), ..Ticker::default() }));
+        for canvas in Canvas::ALL {
+            let (layout, (w, h)) = (source.layout(canvas), config.canvas_size(canvas));
+            assert_eq!((layout.x, layout.w), (0.0, w as f32), "{canvas:?}");
+            assert!(layout.y > h as f32 / 2.0 && layout.y + layout.h <= h as f32, "{canvas:?}");
+        }
+        source.kind = SourceKind::Ticker(ticker);
+        config.scenes[0].sources.push(source);
+        config.normalize();
+        let SourceKind::Ticker(ticker) = &config.scenes[0].sources[0].kind else { panic!() };
+        assert_eq!((ticker.size, ticker.speed), (Ticker::default().size, *Ticker::SPEEDS.end()));
+        let saved = serde_json::to_string(&config.scenes[0].sources[0].kind).unwrap();
+        assert_eq!(serde_json::from_str::<SourceKind>(&saved).unwrap(), config.scenes[0].sources[0].kind);
     }
 
     #[core::prelude::v1::test]

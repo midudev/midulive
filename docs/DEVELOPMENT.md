@@ -107,7 +107,7 @@ For repeatable comparisons use the same local files, output settings and preview
 
 The headless test requests a full-size preview. Direct previews add zero to `previews`. Metal timings exclude GPUI and WindowServer. Run `cargo test --locked gpui_displays_program` to check color bars and one-pixel lines through GPUI itself. Use `--reveal` to remove an opaque cover halfway through a recording and verify that the video resumes in sync with its audio.
 
-Other selftest options include `--hevc`, `--software`, `--flv`, `--camera`, `--mic`, `--display`, `--window <id>`, `--video <path>`, `--browser <url>`, `--effects`, `--remove-bg`, `--vertical`, `--late-vertical`, `--preview-vertical`, `--transition`, `--chat <interval-ms>`, `--snapshot <file.png>`.
+Other selftest options include `--hevc`, `--software`, `--flv`, `--camera`, `--mic`, `--display`, `--window <id>`, `--video <path>`, `--browser <url>`, `--ticker <text>`, `--effects`, `--remove-bg`, `--vertical`, `--late-vertical`, `--preview-vertical`, `--transition`, `--chat <interval-ms>`, `--snapshot <file.png>`.
 
 Long-running tests:
 

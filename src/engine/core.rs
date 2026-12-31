@@ -1653,6 +1653,8 @@ struct RenderScene {
     frames: HashMap<usize, RenderInput>,
     /// Final (ms UNIX) y segundos visibles en la última comprobación.
     clocks: Vec<(u64, u64)>,
+    /// Se ve un texto en movimiento: cambia en cada frame.
+    moving: bool,
 }
 
 impl RenderScene {
@@ -1668,15 +1670,17 @@ impl RenderScene {
         });
         let mut frames = HashMap::new();
         let mut clocks = Vec::new();
+        let mut moving = false;
         for (i, source) in layout.sources.iter().enumerate() {
             if !source.visible || source.w < 1.0 || source.h < 1.0 || source.opacity <= 0.001 {
                 continue;
             }
+            let covered = background.is_some_and(|bg| i < bg);
+            let outside = source.x >= w || source.y >= h || source.x + source.w <= 0.0 || source.y + source.h <= 0.0;
             if let Some(key) = CaptureKey::for_source(&source.kind)
                 && let Some(mut slot) = slots.get(&key).cloned()
             {
-                let outside = source.x >= w || source.y >= h || source.x + source.w <= 0.0 || source.y + source.h <= 0.0;
-                let size_only = background.is_some_and(|bg| i < bg) || (outside && !source.effects.shadow);
+                let size_only = covered || (outside && !source.effects.shadow);
                 if !size_only {
                     slot.raw.video_users.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1692,12 +1696,13 @@ impl RenderScene {
             {
                 clocks.push((ends_at_ms, u64::MAX));
             }
+            moving |= !covered && !outside && matches!(&source.kind, SourceKind::Ticker(ticker) if ticker.is_moving());
         }
-        Self { original: original.clone(), layout, size, frames, clocks }
+        Self { original: original.clone(), layout, size, frames, clocks, moving }
     }
 
     fn changed(&mut self, now_ms: u64) -> bool {
-        let mut changed = false;
+        let mut changed = self.moving;
         for input in self.frames.values_mut() {
             changed |= input.changed();
         }
@@ -1983,7 +1988,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
             let sources = scene.sources.iter().chain(transition.iter().flat_map(|(from, _, _)| from.sources.iter()));
             for source in sources {
                 let rasterized = matches!(source.kind, SourceKind::Image { .. } | SourceKind::Text { .. }
-                    | SourceKind::Chat(_) | SourceKind::ChatFeed(_) | SourceKind::Countdown(_)
+                    | SourceKind::Chat(_) | SourceKind::ChatFeed(_) | SourceKind::Countdown(_) | SourceKind::Ticker(_)
                     | SourceKind::TwitchAlerts(_));
                 let visible = ((is_live[0] || preview_target[0]) && drawable(source, Canvas::Main))
                     || ((is_live[1] || preview_target[1]) && drawable(source, Canvas::Vertical));
@@ -2420,6 +2425,31 @@ fn masks_sleep_only_when_all_views_are_covered() {
     drop(revealed);
     assert!(!mask.needed());
     drop(covered);
+}
+
+#[cfg(test)]
+#[test]
+fn a_visible_ticker_changes_every_frame() {
+    let size = (128, 72);
+    let ticker = |text: &str| SourceKind::Ticker(crate::config::Ticker { text: text.into(), ..Default::default() });
+    let mut scene = Scene::new("Texto");
+    scene.sources.push(Source::new("Texto", ticker("Hola"), size));
+    let changes = |scene: &Scene| {
+        let mut render = RenderScene::resolve(&Arc::new(scene.clone()), Canvas::Main, size, &CaptureSlots::default());
+        render.changed(0) && render.changed(0)
+    };
+    assert!(changes(&scene));
+    let mut covered = scene.clone();
+    covered.sources.push(Source::new("Fondo", SourceKind::Color { rgb: 0 }, size));
+    assert!(!changes(&covered), "tapado del todo");
+    let mut hidden = scene.clone();
+    hidden.sources[0].visible = false;
+    assert!(!changes(&hidden));
+    let mut outside = scene.clone();
+    outside.sources[0].y = 500.0;
+    assert!(!changes(&outside));
+    scene.sources[0].kind = ticker(" ");
+    assert!(!changes(&scene), "sin texto");
 }
 
 #[cfg(test)]

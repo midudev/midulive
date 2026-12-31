@@ -8,6 +8,7 @@
 //! CoreImage sólo se usa para rasterizar texto e imágenes una vez (al cambiar).
 
 mod chat_feed;
+mod ticker;
 mod twitch_alerts;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -662,6 +663,8 @@ pub struct Compositor {
     feed_messages: std::sync::Arc<Vec<ChatMessage>>,
     /// En directo no se enseñan los mensajes de ejemplo.
     feed_live: bool,
+    /// Fuentes «Texto en movimiento» que se ven en este lienzo.
+    tickers: HashMap<u64, ticker::Marquee>,
     /// Alerta que pintan las fuentes «Alertas de Twitch».
     alert: twitch_alerts::Shown,
     /// Capas de esas fuentes del último `compose`: no entran en la salida común
@@ -788,6 +791,7 @@ impl Compositor {
             feeds: HashMap::new(),
             feed_messages: Default::default(),
             feed_live: false,
+            tickers: HashMap::new(),
             alert: Default::default(),
             twitch_layers: Vec::new(),
             twitch_preview_only: false,
@@ -816,6 +820,7 @@ impl Compositor {
         if !program && !preview {
             self.card_pool = None;
             self.feeds.clear();
+            self.tickers.clear();
             self.reduced_pool.borrow_mut().clear();
             self.in_flight_textures.clear();
             if let Some(cache) = &self.tex_cache {
@@ -860,6 +865,7 @@ impl Compositor {
     /// Sólo los ids con valor true siguen mostrando una imagen en algún lienzo.
     pub fn retain_sources(&mut self, keep: &HashMap<u64, bool>, chat: Option<std::sync::Arc<ChatHighlight>>) {
         self.feeds.retain(|id, _| keep.get(id) == Some(&true));
+        self.tickers.retain(|id, _| keep.get(id) == Some(&true));
         let chat_changed = self.chat != chat;
         let now = std::time::Instant::now();
         let same_message = matches!((&self.chat, &chat), (Some(old), Some(new)) if old.key == new.key);
@@ -926,6 +932,7 @@ impl Compositor {
             if !source.visible || source.w < 1.0 || source.h < 1.0 || source.opacity <= 0.001 {
                 // Puede seguir viéndose en el otro lienzo: aquí ya no hay que prepararla.
                 self.feeds.remove(&source.id);
+                self.tickers.remove(&source.id);
                 continue;
             }
             let frame = match &source.kind {
@@ -937,6 +944,11 @@ impl Compositor {
                     self.note_size(source.id, (source.w, source.h));
                     let feed = self.feeds.entry(source.id).or_insert_with(|| chat_feed::Feed::new(style));
                     feed.draw(source, style, self.feed_live, &mut layers);
+                    continue;
+                }
+                SourceKind::Ticker(style) => {
+                    self.note_size(source.id, (source.w, source.h));
+                    self.tickers.entry(source.id).or_default().draw(source, style, self.clock, &mut layers);
                     continue;
                 }
                 SourceKind::Color { rgb } => {

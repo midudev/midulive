@@ -137,6 +137,10 @@ pub fn run(args: &[String]) -> i32 {
         (src.x, src.y, src.w, src.h) = (640.0, 360.0, 640.0, 360.0);
         scene.sources.push(src);
     }
+    if let Some(text) = arg_value(args, "--ticker") {
+        let ticker = crate::config::Ticker { text, ..Default::default() };
+        scene.sources.push(Source::new("Texto en movimiento", SourceKind::Ticker(ticker), canvas));
+    }
     if let Some(path) = arg_value(args, "--image") {
         let mut src = Source::new("Logo", SourceKind::Image { path }, canvas);
         src.set_rect((30., 30., 320., 320.));

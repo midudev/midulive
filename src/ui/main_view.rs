@@ -3187,6 +3187,7 @@ fn source_icon(kind: &SourceKind) -> Icon {
         SourceKind::Video { .. } => AppIcon::Film.icon(),
         SourceKind::Color { .. } => Icon::new(IconName::Palette),
         SourceKind::Text { .. } => AppIcon::Type.icon(),
+        SourceKind::Ticker(_) => lucide("chevrons-left-right-ellipsis"),
         SourceKind::Countdown(_) => AppIcon::Timer.icon(),
         SourceKind::Chat(_) => AppIcon::MessageSquare.icon(),
         SourceKind::ChatFeed(_) => AppIcon::MessagesSquare.icon(),
@@ -3274,6 +3275,7 @@ impl Dock {
                     .item(item(tr("Imagen", "Image"), AppIcon::Image.icon(), dialogs::NewSource::Image))
                     .item(item(tr("Vídeo", "Video"), AppIcon::Film.icon(), dialogs::NewSource::Video))
                     .item(item(tr("Texto", "Text"), AppIcon::Type.icon(), dialogs::NewSource::Text))
+                    .item(item(tr("Texto en movimiento", "Scrolling text"), lucide("chevrons-left-right-ellipsis"), dialogs::NewSource::Ticker))
                     .item(item("Color", Icon::new(IconName::Palette), dialogs::NewSource::Color))
                     .item(item(tr("Cuenta atrás", "Countdown"), AppIcon::Timer.icon(), dialogs::NewSource::Countdown))
                     .item(item("Chat", AppIcon::MessagesSquare.icon(), dialogs::NewSource::ChatFeed))

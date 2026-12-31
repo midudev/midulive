@@ -933,6 +933,34 @@ fn chat_source_styles(cx: &mut TestAppContext) {
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 
+#[gpui_kit::test]
+fn ticker_source_editing(cx: &mut TestAppContext) {
+    use crate::config::Ticker;
+    let (handle, main) = open(cx);
+    let id = cx
+        .update_window(handle, |_, window, cx| {
+            main.update(cx, |m, cx| dialogs::add_source(m, dialogs::NewSource::Ticker, window, cx));
+            frame(window, cx);
+            assert!(window.has_active_dialog(cx));
+            main.read(cx).selected.expect("queda seleccionada")
+        })
+        .unwrap();
+    let ticker = |cx: &gpui_kit::VisualTestContext| {
+        main.read_with(cx, |m, _| match &m.source(id).unwrap().kind {
+            SourceKind::Ticker(ticker) => ticker.clone(),
+            kind => panic!("{kind:?}"),
+        })
+    };
+    let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let added = ticker(&cx);
+    assert!(added.is_moving(), "se ve nada más añadirlo");
+    let direction = cx.debug_bounds("ticker-direction").expect("sentido");
+    cx.simulate_click(gpui_kit::point(direction.right() - gpui_kit::px(12.), direction.center().y), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(ticker(&cx), Ticker { rightward: true, ..added });
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
 /// Las ventanas que no se ven van en su apartado, detrás de las demás.
 #[gpui_kit::test]
 fn window_picker_offers_hidden_windows_apart(cx: &mut TestAppContext) {
