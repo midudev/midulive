@@ -11,6 +11,7 @@ use crate::twitch::chat::{ChatEvent, ChatMessage, ChatStatus, NoticeKind};
 use crate::twitch::commands::{self, Command};
 use crate::twitch::{self, api, chat};
 use anyhow::{anyhow, bail};
+use crossbeam_channel::RecvTimeoutError;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::notification::Notification;
@@ -52,8 +53,8 @@ pub(super) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Resu
     accounts::blocking_named("twitch-api", f).await
 }
 
-/// Cola compartida con 2 hilos dedicados para descargar insignias y emojis sin abrir
-/// decenas de hilos del SO durante una raid.
+/// Cola compartida con 2 hilos dedicados para descargar insignias, emojis y fotos sin
+/// abrir decenas de hilos del SO durante una raid. Cada uno reutiliza sus conexiones.
 pub(super) async fn download_image(url: String) -> anyhow::Result<Vec<u8>> {
     type Job = (String, async_channel::Sender<anyhow::Result<Vec<u8>>>);
     static POOL: std::sync::LazyLock<crossbeam_channel::Sender<Job>> = std::sync::LazyLock::new(|| {
@@ -61,8 +62,17 @@ pub(super) async fn download_image(url: String) -> anyhow::Result<Vec<u8>> {
         for n in 0..2 {
             let rx = rx.clone();
             let _ = std::thread::Builder::new().name(format!("twitch-badge-{n}")).spawn(move || {
-                while let Ok((url, reply)) = rx.recv() {
-                    let _ = reply.send_blocking(twitch::http::download(&url));
+                let mut downloads = twitch::http::Downloads::new();
+                loop {
+                    let job = match downloads.deadline() {
+                        Some(at) => rx.recv_deadline(at),
+                        None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                    };
+                    match job {
+                        Ok((url, reply)) => drop(reply.send_blocking(downloads.download(&url))),
+                        Err(RecvTimeoutError::Timeout) => downloads.expire(),
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
                 }
             });
         }

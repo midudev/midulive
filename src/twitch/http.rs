@@ -1,11 +1,13 @@
-//! Cliente HTTPS mínimo (HTTP/1.1, una petición por conexión) sobre el mismo
-//! rustls que usa RTMPS. Suficiente para la API de Twitch, sin dependencias nuevas.
+//! Cliente HTTPS mínimo (HTTP/1.1) sobre el mismo rustls que usa RTMPS. Suficiente
+//! para la API de Twitch, sin dependencias nuevas. Abre una conexión por petición,
+//! salvo en las descargas seguidas de imágenes (`Downloads`).
 
 use crate::i18n::tr;
 use anyhow::{Context, Result, anyhow, bail};
 use std::io::{Read, Write};
+use std::sync::Arc;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 /// Las respuestas de la API de Twitch ocupan unos pocos KB.
@@ -37,30 +39,152 @@ impl Response {
     }
 }
 
-/// Descarga un recurso (p. ej. la imagen de una insignia).
+/// Descarga un recurso pequeño.
 pub fn download(url: &str) -> Result<Vec<u8>> {
-    let resp = request("GET", url, &[], Body::None)?;
+    downloaded(url, request("GET", url, &[], Body::None)?)
+}
+
+fn downloaded(url: &str, resp: Response) -> Result<Vec<u8>> {
     if !resp.ok() {
         bail!("{}", trf!("Descarga fallida ({}): {url}", "Download failed ({}): {url}", resp.status));
     }
     Ok(resp.body)
 }
 
-/// Abre una conexión TLS con timeouts de lectura y escritura.
-pub fn tls_connect(
-    host: &str,
+/// Lo que se guarda una conexión sin usar. Los servidores la mantienen más.
+const KEEP: Duration = Duration::from_secs(30);
+/// Servidores con conexión guardada: las imágenes de Twitch y las de YouTube.
+const KEPT_SERVERS: usize = 2;
+/// Una conexión guardada que no responde en este tiempo (cambió la red) se da
+/// por perdida y se repite con una nueva.
+const REUSED_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Descargas seguidas (insignias, emojis y fotos del chat) que reutilizan la
+/// conexión con cada servidor. Abrirla, con su TLS, son varios viajes de ida y
+/// vuelta: más que la propia imagen.
+pub struct Downloads<L = Tls> {
+    connect: fn(&str, u16) -> Result<L>,
+    kept: Vec<Kept<L>>,
+}
+
+struct Kept<L> {
+    host: String,
     port: u16,
-    timeout: Duration,
-) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
+    link: L,
+    expires: Instant,
+}
+
+impl Downloads {
+    pub fn new() -> Self {
+        Self { connect: |host, port| tls_connect(host, port, TIMEOUT), kept: Vec::new() }
+    }
+}
+
+impl<L: Link> Downloads<L> {
+    pub fn download(&mut self, url: &str) -> Result<Vec<u8>> {
+        downloaded(url, fetch(Some(self), "GET", url, &[], Body::None, MAX_RESPONSE, &mut |_, _| {})?)
+    }
+
+    /// Cuándo caduca la primera conexión guardada, si hay alguna.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.kept.iter().map(|k| k.expires).min()
+    }
+
+    /// Cierra las conexiones caducadas.
+    pub fn expire(&mut self) {
+        let now = Instant::now();
+        self.kept.retain(|k| k.expires > now);
+    }
+
+    fn get(&mut self, host: &str, port: u16, head: &str, max: usize) -> Result<Received> {
+        self.expire();
+        let kept = self.kept.iter().position(|k| k.port == port && k.host.eq_ignore_ascii_case(host));
+        let reused = kept.map(|ix| self.kept.swap_remove(ix).link).and_then(|mut link| {
+            let start = ask_again(&mut link, head)?;
+            Some((link, start))
+        });
+        let (mut link, start) = match reused {
+            Some(reused) => reused,
+            None => {
+                let mut link = (self.connect)(host, port)?;
+                link.write_all(head.as_bytes())?;
+                link.flush()?;
+                (link, Vec::with_capacity(8 * 1024))
+            }
+        };
+        let received = receive(&mut link, start, host, max, &mut |_, _| {})?;
+        if received.reusable {
+            self.kept.truncate(KEPT_SERVERS - 1);
+            self.kept.insert(0, Kept { host: host.to_string(), port, link, expires: Instant::now() + KEEP });
+        }
+        Ok(received)
+    }
+}
+
+/// Pide por una conexión ya usada y devuelve el principio de la respuesta.
+/// `None` si el servidor la había cerrado o no contesta: como no ha llegado ni
+/// un byte, se puede repetir con una nueva.
+fn ask_again(link: &mut impl Link, head: &str) -> Option<Vec<u8>> {
+    if !link.idle() {
+        return None;
+    }
+    link.set_timeout(REUSED_TIMEOUT).ok()?;
+    link.write_all(head.as_bytes()).and_then(|()| link.flush()).ok()?;
+    let mut start = vec![0; 16 * 1024];
+    let len = link.read(&mut start).ok().filter(|&len| len > 0)?;
+    start.truncate(len);
+    link.set_timeout(TIMEOUT).ok()?;
+    Some(start)
+}
+
+/// Conexión que se puede guardar para otra petición (en los tests, sin TLS).
+pub trait Link: Read + Write {
+    /// Sigue abierta y no queda nada por leer de la respuesta anterior.
+    fn idle(&mut self) -> bool;
+    fn set_timeout(&self, timeout: Duration) -> std::io::Result<()>;
+}
+
+pub type Tls = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+
+impl Link for Tls {
+    fn idle(&mut self) -> bool {
+        let quiet = |conn: &mut rustls::ClientConnection| {
+            conn.process_new_packets().is_ok_and(|s| s.plaintext_bytes_to_read() == 0 && !s.peer_has_closed())
+        };
+        if !quiet(&mut self.conn) || self.sock.set_nonblocking(true).is_err() {
+            return false;
+        }
+        // Puede haber llegado algo de TLS que no es respuesta (claves de sesión).
+        let open = loop {
+            match self.conn.read_tls(&mut self.sock) {
+                Ok(len) if len > 0 && quiet(&mut self.conn) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break true,
+                _ => break false,
+            }
+        };
+        self.sock.set_nonblocking(false).is_ok() && open
+    }
+
+    fn set_timeout(&self, timeout: Duration) -> std::io::Result<()> {
+        self.sock.set_read_timeout(Some(timeout))
+    }
+}
+
+/// Abre una conexión TLS con timeouts de lectura y escritura.
+pub fn tls_connect(host: &str, port: u16, timeout: Duration) -> Result<Tls> {
+    tls_connect_with(crate::engine::rtmp::tls_config(), host, port, timeout)
+}
+
+fn tls_connect_with(config: Arc<rustls::ClientConfig>, host: &str, port: u16, timeout: Duration) -> Result<Tls> {
     let addrs: Vec<_> =
         (host, port).to_socket_addrs().with_context(|| trf!("No se pudo resolver {host}", "Could not resolve {host}"))?.collect();
     let mut last_err = None;
     let per_addr = if addrs.len() > 1 { timeout.min(Duration::from_secs(4)) } else { timeout };
-    let deadline = std::time::Instant::now() + timeout;
+    let deadline = Instant::now() + timeout;
     let sock = addrs
         .iter()
         .find_map(|addr| {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return None;
             }
@@ -75,7 +199,7 @@ pub fn tls_connect(
     sock.set_write_timeout(Some(timeout))?;
     let name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|_| anyhow!(tr("Nombre de servidor inválido para TLS", "Invalid server name for TLS")))?;
-    let conn = rustls::ClientConnection::new(crate::engine::rtmp::tls_config(), name)?;
+    let conn = rustls::ClientConnection::new(config, name)?;
     Ok(rustls::StreamOwned::new(conn, sock))
 }
 
@@ -158,21 +282,19 @@ pub enum Body<'a> {
 }
 
 pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Body) -> Result<Response> {
-    fetch(method, url, headers, body, MAX_RESPONSE, &mut |_, _| {})
+    fetch(None::<&mut Downloads>, method, url, headers, body, MAX_RESPONSE, &mut |_, _| {})
 }
 
 /// Descarga grande (p. ej. una versión nueva de la app) de hasta `max` bytes.
 /// `progress(recibido, total)` se llama tras cada lectura del cuerpo final (el
 /// de después de las redirecciones); `total` es `None` si el servidor no lo dice.
 pub fn download_with_progress(url: &str, max: usize, progress: &mut dyn FnMut(usize, Option<usize>)) -> Result<Vec<u8>> {
-    let resp = fetch("GET", url, &[], Body::None, max, progress)?;
-    if !resp.ok() {
-        bail!("{}", trf!("Descarga fallida ({}): {url}", "Download failed ({}): {url}", resp.status));
-    }
-    Ok(resp.body)
+    downloaded(url, fetch(None::<&mut Downloads>, "GET", url, &[], Body::None, max, progress)?)
 }
 
-fn fetch(
+/// Con `reuse`, la petición (un `GET` sin cuerpo) va por las conexiones guardadas.
+fn fetch<L: Link>(
+    mut reuse: Option<&mut Downloads<L>>,
     method: &str,
     url: &str,
     headers: &[(&str, &str)],
@@ -191,8 +313,9 @@ fn fetch(
         let (host, port, path) = split_url(&current_url)?;
         let same_host = host.eq_ignore_ascii_case(&origin_host);
         let mut head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Midulive/{}\r\nAccept: application/json\r\nConnection: close\r\n",
-            env!("CARGO_PKG_VERSION")
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Midulive/{}\r\nAccept: application/json\r\nConnection: {}\r\n",
+            env!("CARGO_PKG_VERSION"),
+            if reuse.is_some() { "keep-alive" } else { "close" }
         );
         for (name, value) in headers {
             if !same_host && name.eq_ignore_ascii_case("authorization") {
@@ -210,50 +333,18 @@ fn fetch(
         }
         head.push_str("\r\n");
 
-        let mut stream = tls_connect(host, port, TIMEOUT)?;
-        stream.write_all(head.as_bytes())?;
-        stream.write_all(&payload)?;
-        stream.flush()?;
-
-        let mut buf = Vec::with_capacity(8 * 1024);
-        let mut chunk = [0u8; 16 * 1024];
-        let mut parsed_head: Option<Head> = None;
-        let (resp, location) = loop {
-            if parsed_head.is_none() {
-                if let Some(h) = parse_head(&buf)? {
-                    if h.content_length.is_some_and(|len| len > max) {
-                        bail!("{}", tr("Respuesta demasiado grande", "Response too large"));
-                    }
-                    parsed_head = Some(h);
-                } else if buf.len() > 64 * 1024 {
-                    bail!("{}", tr("Cabeceras HTTP demasiado grandes", "HTTP headers too large"));
-                }
-            }
-            if let Some(h) = &parsed_head {
-                if h.location.is_none() {
-                    let got = buf.len() - h.body_start;
-                    progress(h.content_length.map_or(got, |total| got.min(total)), h.content_length);
-                }
-                if let Some(response) = finish_response(h, &buf, max)? {
-                    break (response, h.location.clone());
-                }
-            }
-            if buf.len() > max + 64 * 1024 {
-                bail!("{}", tr("Respuesta demasiado grande", "Response too large"));
-            }
-            match stream.read(&mut chunk) {
-                Ok(0) => break (parse_response_eof(&buf, max)?, parsed_head.and_then(|h| h.location)),
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                // Muchos servidores cierran sin close_notify: es el fin del cuerpo.
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    break (parse_response_eof(&buf, max)?, parsed_head.and_then(|h| h.location));
-                }
-                Err(e) => return Err(e).with_context(|| trf!("Error leyendo de {host}", "Error reading from {host}")),
-            }
+        let received = if let Some(downloads) = reuse.as_deref_mut() {
+            downloads.get(host, port, &head, max)?
+        } else {
+            let mut stream = tls_connect(host, port, TIMEOUT)?;
+            stream.write_all(head.as_bytes())?;
+            stream.write_all(&payload)?;
+            stream.flush()?;
+            receive(&mut stream, Vec::with_capacity(8 * 1024), host, max, progress)?
         };
         if method == "GET"
-            && matches!(resp.status, 301 | 302 | 303 | 307 | 308)
-            && let Some(loc) = location
+            && matches!(received.response.status, 301 | 302 | 303 | 307 | 308)
+            && let Some(loc) = received.location
         {
             current_url = if loc.starts_with('/') {
                 if port == 443 { format!("https://{host}{loc}") } else { format!("https://{host}:{port}{loc}") }
@@ -262,9 +353,64 @@ fn fetch(
             };
             continue;
         }
-        return Ok(resp);
+        return Ok(received.response);
     }
     bail!("{}", tr("Demasiadas redirecciones HTTP", "Too many HTTP redirects"))
+}
+
+struct Received {
+    response: Response,
+    location: Option<String>,
+    /// La conexión queda lista para otra petición.
+    reusable: bool,
+}
+
+/// Lee una respuesta entera; `buf` es lo que ya se hubiera leído de ella.
+fn receive(
+    stream: &mut impl Read,
+    mut buf: Vec<u8>,
+    host: &str,
+    max: usize,
+    progress: &mut dyn FnMut(usize, Option<usize>),
+) -> Result<Received> {
+    let mut chunk = [0u8; 16 * 1024];
+    let mut parsed_head: Option<Head> = None;
+    loop {
+        if parsed_head.is_none() {
+            if let Some(h) = parse_head(&buf)? {
+                if h.content_length.is_some_and(|len| len > max) {
+                    bail!("{}", tr("Respuesta demasiado grande", "Response too large"));
+                }
+                parsed_head = Some(h);
+            } else if buf.len() > 64 * 1024 {
+                bail!("{}", tr("Cabeceras HTTP demasiado grandes", "HTTP headers too large"));
+            }
+        }
+        if let Some(h) = &parsed_head {
+            if h.location.is_none() {
+                let got = buf.len() - h.body_start;
+                progress(h.content_length.map_or(got, |total| got.min(total)), h.content_length);
+            }
+            if let Some(response) = finish_response(h, &buf, max)? {
+                let reusable = h.keep_alive && ends_exactly(h, &buf, max);
+                return Ok(Received { response, location: h.location.clone(), reusable });
+            }
+        }
+        if buf.len() > max + 64 * 1024 {
+            bail!("{}", tr("Respuesta demasiado grande", "Response too large"));
+        }
+        match stream.read(&mut chunk) {
+            Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+            // Muchos servidores cierran sin close_notify: es el fin del cuerpo.
+            Err(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => {
+                return Err(e).with_context(|| trf!("Error leyendo de {host}", "Error reading from {host}"));
+            }
+            _ => {
+                let response = parse_response_eof(&buf, max)?;
+                return Ok(Received { response, location: parsed_head.and_then(|h| h.location), reusable: false });
+            }
+        }
+    }
 }
 
 struct Head {
@@ -273,6 +419,8 @@ struct Head {
     content_length: Option<usize>,
     chunked: bool,
     location: Option<String>,
+    /// El servidor no cierra la conexión tras la respuesta.
+    keep_alive: bool,
 }
 
 fn parse_head(buf: &[u8]) -> Result<Option<Head>> {
@@ -286,6 +434,7 @@ fn parse_head(buf: &[u8]) -> Result<Option<Head>> {
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| anyhow!(trf!("Respuesta HTTP no válida: {status_line}", "Invalid HTTP response: {status_line}")))?;
     let (mut content_length, mut chunked, mut location) = (None, false, None);
+    let mut keep_alive = status_line.starts_with("HTTP/1.1 ");
     for line in lines {
         let Some((name, value)) = line.split_once(':') else { continue };
         let value = value.trim();
@@ -295,9 +444,11 @@ fn parse_head(buf: &[u8]) -> Result<Option<Head>> {
             chunked = value.to_ascii_lowercase().contains("chunked");
         } else if name.eq_ignore_ascii_case("location") && !value.is_empty() {
             location = Some(value.to_string());
+        } else if name.eq_ignore_ascii_case("connection") && value.to_ascii_lowercase().contains("close") {
+            keep_alive = false;
         }
     }
-    Ok(Some(Head { status, body_start: end + 4, content_length, chunked, location }))
+    Ok(Some(Head { status, body_start: end + 4, content_length, chunked, location, keep_alive }))
 }
 
 fn finish_response(head: &Head, buf: &[u8], max: usize) -> Result<Option<Response>> {
@@ -312,6 +463,18 @@ fn finish_response(head: &Head, buf: &[u8], max: usize) -> Result<Option<Respons
     match head.content_length {
         Some(len) if rest.len() >= len => Ok(Some(Response { status: head.status, body: rest[..len].to_vec() })),
         _ => Ok(None),
+    }
+}
+
+/// Con la respuesta ya completa: no se ha leído nada más allá de su final (se
+/// confundiría con la siguiente).
+fn ends_exactly(head: &Head, buf: &[u8], max: usize) -> bool {
+    let rest = &buf[head.body_start..];
+    match head.status {
+        ..200 => false,
+        204 | 304 => rest.is_empty(),
+        _ if head.chunked => matches!(chunked_body(rest, max, None), Ok(Some((_, b"\r\n")))),
+        _ => head.content_length == Some(rest.len()),
     }
 }
 
@@ -339,14 +502,15 @@ fn parse_response_eof(buf: &[u8], max: usize) -> Result<Response> {
 /// Decodifica `Transfer-Encoding: chunked`; `Ok(None)` si falta el último trozo.
 /// Se llama tras cada lectura: sólo copia el cuerpo cuando ya está completo.
 fn decode_chunked(data: &[u8], max: usize) -> Result<Option<Vec<u8>>> {
-    let Some(len) = chunked_body(data, max, None)? else { return Ok(None) };
+    let Some((len, _)) = chunked_body(data, max, None)? else { return Ok(None) };
     let mut body = Vec::with_capacity(len);
     chunked_body(data, max, Some(&mut body))?;
     Ok(Some(body))
 }
 
-/// Recorre los trozos; con `out`, copia su contenido. Devuelve la longitud del cuerpo.
-fn chunked_body(mut data: &[u8], max: usize, mut out: Option<&mut Vec<u8>>) -> Result<Option<usize>> {
+/// Recorre los trozos; con `out`, copia su contenido. Devuelve la longitud del
+/// cuerpo y lo que sigue al último trozo (un salto de línea, si no hay nada más).
+fn chunked_body<'a>(mut data: &'a [u8], max: usize, mut out: Option<&mut Vec<u8>>) -> Result<Option<(usize, &'a [u8])>> {
     let mut total = 0usize;
     loop {
         let Some(line_end) = data.windows(2).position(|w| w == b"\r\n") else { return Ok(None) };
@@ -355,7 +519,7 @@ fn chunked_body(mut data: &[u8], max: usize, mut out: Option<&mut Vec<u8>>) -> R
         let size = usize::from_str_radix(size_text, 16).with_context(|| trf!("Tamaño de trozo inválido: {line}", "Invalid chunk size: {line}"))?;
         data = &data[line_end + 2..];
         if size == 0 {
-            return if data.len() >= 2 { Ok(Some(total)) } else { Ok(None) };
+            return if data.len() >= 2 { Ok(Some((total, data))) } else { Ok(None) };
         }
         // Un tamaño absurdo no puede desbordar la suma (y abortar la app).
         let Some(needed) = size.checked_add(2) else { anyhow::bail!("{}", trf!("Tamaño de trozo inválido: {line}", "Invalid chunk size: {line}")) };
@@ -433,6 +597,201 @@ mod tests {
     fn error_messages() {
         let r = Response { status: 400, body: br#"{"status":400,"message":"authorization_pending"}"#.to_vec() };
         assert_eq!(r.error_message(), "authorization_pending");
+    }
+}
+
+#[cfg(test)]
+mod reuse_tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+
+    impl Link for TcpStream {
+        fn idle(&mut self) -> bool {
+            self.set_nonblocking(true).unwrap();
+            let idle = self.peek(&mut [0]).is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock);
+            self.set_nonblocking(false).unwrap();
+            idle
+        }
+
+        fn set_timeout(&self, timeout: Duration) -> std::io::Result<()> {
+            self.set_read_timeout(Some(timeout))
+        }
+    }
+
+    const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nfoto";
+
+    /// Lee una petición y devuelve su ruta; `None` si el cliente cerró.
+    fn read_request(stream: &mut impl Read) -> Option<String> {
+        let mut head = Vec::new();
+        let mut byte = [0];
+        while !head.ends_with(b"\r\n\r\n") {
+            if stream.read(&mut byte).ok()? == 0 {
+                return None;
+            }
+            head.push(byte[0]);
+        }
+        Some(String::from_utf8(head).unwrap().split(' ').nth(1).unwrap().to_string())
+    }
+
+    /// Servidor que en cada conexión da sus respuestas, una por petición, y cierra.
+    /// Una vacía cierra al recibir la petición. Anota (conexión, ruta).
+    fn serve(connections: &'static [&'static [&'static str]]) -> (u16, Arc<Mutex<Vec<(usize, String)>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for (n, responses) in connections.iter().enumerate() {
+                let (mut stream, _) = listener.accept().unwrap();
+                for response in *responses {
+                    let Some(path) = read_request(&mut stream) else { break };
+                    log.lock().unwrap().push((n, path));
+                    stream.write_all(response.as_bytes()).unwrap();
+                }
+            }
+        });
+        (port, seen)
+    }
+
+    fn plain() -> Downloads<TcpStream> {
+        Downloads { connect: |_, port| Ok(TcpStream::connect(("127.0.0.1", port))?), kept: Vec::new() }
+    }
+
+    fn requests(seen: &Mutex<Vec<(usize, String)>>) -> Vec<(usize, String)> {
+        seen.lock().unwrap().clone()
+    }
+
+    fn paths(expected: &[(usize, &str)]) -> Vec<(usize, String)> {
+        expected.iter().map(|(n, path)| (*n, path.to_string())).collect()
+    }
+
+    #[test]
+    fn downloads_from_the_same_server_share_the_connection() {
+        const CHUNKED: &str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nfoto\r\n0\r\n\r\n";
+        const MOVED: &str = "HTTP/1.1 302 Found\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n";
+        const MISSING: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\nno";
+        let (port, seen) = serve(&[&[OK, CHUNKED, MOVED, OK, MISSING, OK]]);
+        let mut downloads = plain();
+        let url = |path: &str| format!("https://localhost:{port}{path}");
+        for path in ["/1", "/2", "/a"] {
+            assert_eq!(downloads.download(&url(path)).unwrap(), b"foto", "{path}");
+        }
+        assert!(downloads.download(&url("/x")).is_err());
+        assert_eq!(downloads.download(&url("/3")).unwrap(), b"foto");
+        assert_eq!(requests(&seen), paths(&[(0, "/1"), (0, "/2"), (0, "/a"), (0, "/b"), (0, "/x"), (0, "/3")]));
+    }
+
+    /// Cualquier duda sobre la conexión guardada acaba en una nueva, nunca en
+    /// una descarga fallida ni en la imagen de otra petición.
+    #[test]
+    fn an_unusable_connection_is_replaced() {
+        for first in [
+            // El servidor avisa de que cierra, o cierra sin avisar.
+            &["HTTP/1.1 200 OK\r\nConnection: Close\r\nContent-Length: 4\r\n\r\nfoto", OK] as &'static [&'static str],
+            &[OK],
+            // Cierra justo al recibir la siguiente petición.
+            &[OK, ""],
+            // No se sabe dónde acaba, o llega algo de más.
+            &["HTTP/1.0 200 OK\r\nContent-Length: 4\r\n\r\nfoto", OK],
+            &["HTTP/1.1 200 OK\r\n\r\nfoto"],
+            &["HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nfotoHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nmala", OK],
+            &["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nfoto\r\n0\r\n\r\nmala", OK],
+        ] {
+            let (port, seen) = serve(Box::leak(Box::new([first, &[OK]])));
+            let mut downloads = plain();
+            assert_eq!(downloads.download(&format!("https://localhost:{port}/1")).unwrap(), b"foto", "{first:?}");
+            assert_eq!(downloads.download(&format!("https://localhost:{port}/2")).unwrap(), b"foto", "{first:?}");
+            assert_eq!(requests(&seen).last(), Some(&(1, "/2".to_string())), "{first:?}");
+        }
+    }
+
+    #[test]
+    fn unused_connections_expire_and_servers_do_not_mix() {
+        let mut downloads = plain();
+        assert_eq!(downloads.deadline(), None);
+        let (a, seen_a) = serve(&[&[OK, OK], &[OK]]);
+        let (b, seen_b) = serve(&[&[OK, OK]]);
+        for port in [a, b, a, b] {
+            downloads.download(&format!("https://localhost:{port}/")).unwrap();
+        }
+        assert_eq!((requests(&seen_a), requests(&seen_b)), (paths(&[(0, "/"), (0, "/")]), paths(&[(0, "/"), (0, "/")])));
+        assert_eq!(downloads.kept.len(), KEPT_SERVERS);
+        // Con un tercero se suelta la que lleva más sin usarse.
+        let (c, _) = serve(&[&[OK]]);
+        downloads.download(&format!("https://localhost:{c}/")).unwrap();
+        assert_eq!(downloads.kept.iter().map(|k| k.port).collect::<Vec<_>>(), [c, b]);
+
+        let deadline = downloads.deadline().unwrap();
+        assert!(deadline > Instant::now() + KEEP / 2 && deadline <= Instant::now() + KEEP);
+        downloads.kept[1].expires = Instant::now();
+        downloads.expire();
+        assert_eq!(downloads.kept.iter().map(|k| k.port).collect::<Vec<_>>(), [c]);
+    }
+
+    /// Certificado de usar y tirar para «localhost».
+    fn certificate() -> (rustls::pki_types::CertificateDer<'static>, rustls::pki_types::PrivateKeyDer<'static>) {
+        use rustls::pki_types::pem::PemObject;
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        std::fs::write(file("conf"), "[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n[ext]\nsubjectAltName=DNS:localhost\n").unwrap();
+        let made = std::process::Command::new("/usr/bin/openssl")
+            .args(["req", "-x509", "-nodes", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-pkeyopt", "ec_param_enc:named_curve", "-days", "2", "-subj", "/CN=localhost"])
+            .arg("-config").arg(file("conf")).arg("-keyout").arg(file("key")).arg("-out").arg(file("cert"))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        (PemObject::from_pem_file(file("cert")).unwrap(), PemObject::from_pem_file(file("key")).unwrap())
+    }
+
+    /// Con TLS de verdad: las claves de sesión que manda el servidor no estorban,
+    /// y se nota que cierra (con aviso de TLS o sin él).
+    #[test]
+    fn tls_connections_are_reused_until_the_server_closes_them() {
+        static CLIENT: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+        let (cert, key) = certificate();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.clone()).unwrap();
+        CLIENT.set(Arc::new(rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth())).unwrap();
+        let config = Arc::new(rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(vec![cert], key).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (closed_tx, closed) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut served = Vec::new();
+            for polite in [true, false, true] {
+                let (sock, _) = listener.accept().unwrap();
+                let mut stream = rustls::StreamOwned::new(rustls::ServerConnection::new(config.clone()).unwrap(), sock);
+                let mut count = 0;
+                while count < 3 && read_request(&mut stream).is_some() {
+                    // El cuerpo ocupa varios registros de TLS.
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 50000\r\n\r\n").unwrap();
+                    stream.write_all(&[b'x'; 50_000]).unwrap();
+                    stream.flush().unwrap();
+                    count += 1;
+                }
+                served.push(count);
+                if polite {
+                    stream.conn.send_close_notify();
+                    let _ = stream.flush();
+                }
+                drop(stream);
+                let _ = closed_tx.send(());
+            }
+            served
+        });
+        let mut downloads = Downloads {
+            connect: |_, port| tls_connect_with(CLIENT.get().unwrap().clone(), "localhost", port, TIMEOUT),
+            kept: Vec::new(),
+        };
+        for n in 0..7 {
+            assert_eq!(downloads.download(&format!("https://localhost:{port}/{n}")).unwrap(), [b'x'; 50_000], "{n}");
+            if n % 3 == 2 {
+                closed.recv().unwrap();
+            }
+        }
+        drop(downloads);
+        assert_eq!(server.join().unwrap(), [3, 3, 1]);
     }
 }
 
