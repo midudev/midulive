@@ -2,8 +2,9 @@
 // segundos emite una onda hacia los lados, como sus arcos, y cada destino se
 // pone en directo cuando le llega la primera.
 //
-// Va a 30 fps como mucho, sólo mientras la portada se ve y la pestaña está
-// activa. Con «reducir movimiento» se dibuja un único fotograma.
+// Va a 30 fps como mucho, sólo mientras el panel se ve y la pestaña está activa,
+// y en cada fotograma repinta sólo los LEDs que cambian. Con «reducir movimiento»
+// se dibuja un único fotograma.
 
 (() => {
   const hero = document.querySelector("[data-signal]");
@@ -36,8 +37,11 @@
     "..M...........M..",
   ];
   const INK = { L: "#ededed", M: "#a3a3a8", B: "#57a8ff" };
-  const UNLIT = "#0b0b0d";
-  const WAVE = "#ededed";
+  // Un LED del panel, de apagado (#0b0b0d) a encendido (#ededed).
+  const LED = Array.from({ length: 256 }, (_, v) => {
+    const mix = (off) => Math.round(off + ((237 - off) * v) / 255);
+    return `rgb(${mix(11)}, ${mix(11)}, ${mix(13)})`;
+  });
 
   const R0 = 11.5; // las ondas nacen a dos celdas de los arcos grandes
   const EVERY = 2.6; // segundos entre ondas
@@ -56,8 +60,13 @@
   let speed = 8;
   let dot = 16; // lado de cada LED en píxeles del dispositivo
   let xs, ys, ds, amps; // celdas del panel (sin las del icono ni las de los destinos)
+  let shown; // brillo con el que está pintada cada celda (0-255)
+  let nearIcon; // celdas que tocan el recuadro del icono
   let icon = [];
+  let iconBox = null; // recuadro del icono y su halo, en píxeles del dispositivo
   let glow = null;
+  let paintedWave; // onda en la que se pintó entero el panel (undefined: falta pintarlo)
+  let placedFor = ""; // medidas con las que se hizo el último reparto
   const unlit = document.createElement("canvas");
 
   const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -66,17 +75,27 @@
     return t * t * (3 - 2 * t);
   };
 
+  const density = () => Math.min(window.devicePixelRatio || 1, 2);
+  // Todo lo que decide el reparto: si no cambia, rehacerlo daría lo mismo.
+  const measures = () => {
+    const labels = receivers.flatMap(({ el }) => [el.offsetWidth, el.offsetHeight]);
+    return [hero.clientWidth, hero.clientHeight, copy.offsetTop, density(), ...labels].join();
+  };
+
   function layout() {
     const W = hero.clientWidth;
-    const H = hero.clientHeight;
-    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const copyTop = copy.offsetTop;
+    // Hasta donde lo deja ver la máscara de styles.css. El alto se pone aquí y no
+    // allí: se cachean por separado y mezclar dos versiones deformaría el panel.
+    const H = Math.min(hero.clientHeight, copyTop + 90);
+    canvas.style.height = `${H}px`;
+    dpr = density();
     canvas.width = Math.round(W * dpr);
     canvas.height = Math.round(H * dpr);
     unlit.width = canvas.width;
     unlit.height = canvas.height;
 
     // El icono va centrado en el hueco entre la cabecera y el texto.
-    const copyTop = copy.offsetTop;
     const bandTop = HEADER + 8;
     const bandBottom = copyTop - 28;
     const band = Math.max(bandBottom - bandTop, 120);
@@ -90,6 +109,7 @@
     const tile = Math.max(28, Math.round(pitch * 2.2));
     hero.style.setProperty("--tile", `${tile}px`);
     hero.style.setProperty("--fade", `${copyTop}px`);
+    placedFor = measures();
 
     // Los destinos, en una celda del panel y sin pisar el icono ni el texto.
     const half = W / 2 / pitch;
@@ -138,7 +158,7 @@
     const A = [];
     const base = unlit.getContext("2d");
     base.clearRect(0, 0, unlit.width, unlit.height);
-    base.fillStyle = UNLIT;
+    base.fillStyle = LED[0];
     const iMax = Math.ceil(cx / pitch) + 1;
     const jMin = -Math.floor((cy - HEADER + pitch) / pitch);
     const jMax = Math.ceil((copyTop + 100 - cy) / pitch);
@@ -182,6 +202,15 @@
     gradient.addColorStop(0, "rgba(87, 168, 255, 0.55)");
     gradient.addColorStop(1, "rgba(87, 168, 255, 0)");
     glow = { gradient, x: gx - gr, y: gy - gr, size: gr * 2 };
+
+    const left = Math.floor((cx - 8.5 * pitch) * dpr);
+    const top = Math.floor((cy - 4.5 * pitch) * dpr);
+    const right = Math.ceil((cx + 8.5 * pitch) * dpr);
+    const bottom = Math.ceil((cy + 4.5 * pitch) * dpr);
+    iconBox = [left, top, right - left, bottom - top];
+    nearIcon = xs.map((x, n) => x + dot > left && x < right && ys[n] + dot > top && ys[n] < bottom);
+    shown = new Uint8Array(xs.length);
+    paintedWave = undefined;
   }
 
   const radius = (k, t) => R0 + speed * (t - START - k * EVERY);
@@ -203,9 +232,16 @@
   function draw(t) {
     // Sin tamaño (portada oculta o aún sin maquetar) no hay nada que pintar.
     if (!canvas.width || !canvas.height) return;
+    // El panel se pinta entero con cada onda nueva, por si el navegador ha
+    // perdido el lienzo. Entre medias sólo se limpia el icono, que late.
+    const wave = Math.floor((t - START) / EVERY);
+    const whole = wave !== paintedWave;
+    paintedWave = wave;
+    if (whole) shown.fill(0);
+    const box = whole ? [0, 0, canvas.width, canvas.height] : iconBox;
     ctx.globalAlpha = 1;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(unlit, 0, 0);
+    ctx.clearRect(...box);
+    ctx.drawImage(unlit, ...box, ...box);
 
     const waves = [];
     if (t >= START) {
@@ -217,7 +253,6 @@
     }
 
     const reach = pitch * dpr * 5;
-    ctx.fillStyle = WAVE;
     for (let n = 0; n < xs.length; n++) {
       let v = 0;
       const amp = amps[n];
@@ -232,8 +267,10 @@
         const p = 1 - Math.hypot(xs[n] - pointer.x, ys[n] - pointer.y) / reach;
         if (p > 0) v += p * p * 0.3 * pointerAlpha;
       }
-      if (v < 0.02) continue;
-      ctx.globalAlpha = v > 1 ? 1 : v;
+      v = v < 0.02 ? 0 : Math.round(Math.min(v, 1) * 255);
+      if (v === shown[n] && !(v && nearIcon[n])) continue;
+      shown[n] = v;
+      ctx.fillStyle = LED[v];
       ctx.fillRect(xs[n], ys[n], dot, dot);
     }
 
@@ -321,6 +358,8 @@
     if (pending) return;
     pending = requestAnimationFrame(() => {
       pending = 0;
+      // En el móvil también avisa la barra del navegador al esconderse.
+      if (!still && measures() === placedFor) return;
       layout();
       draw(still ? STILL_T : clock);
     });
@@ -333,10 +372,10 @@
   } else {
     draw(0);
     run();
-    new IntersectionObserver(([entry]) => {
-      onScreen = entry.isIntersecting;
+    new IntersectionObserver((entries) => {
+      onScreen = entries.at(-1).isIntersecting;
       onScreen ? run() : stop();
-    }).observe(hero);
+    }).observe(canvas);
     document.addEventListener("visibilitychange", () => (document.hidden ? stop() : run()));
   }
 
