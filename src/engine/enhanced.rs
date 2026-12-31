@@ -92,7 +92,7 @@ pub fn request(key: &str, canvases: &[CanvasInfo]) -> Result<Plan> {
 /// La GPU que se declara a Twitch. En Apple Silicon es la del chip (0x106b es
 /// Apple); en un Mac Intel, la que compone, con su fabricante.
 fn gpu_info(cpu: &str) -> serde_json::Value {
-    let gpu = if cfg!(target_arch = "aarch64") { None } else { platform::metal::default_gpu() };
+    let gpu = if cfg!(target_arch = "aarch64") { None } else { platform::metal::preferred_gpu() };
     let (model, vendor, memory) = match &gpu {
         Some(gpu) => (gpu.name.as_str(), gpu_vendor(&gpu.name), if gpu.unified_memory { 0 } else { gpu.memory }),
         None => (cpu, 0x106b, 0),

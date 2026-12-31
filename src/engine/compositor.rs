@@ -46,7 +46,7 @@ use platform::metal::RenderEncoderExt;
 use platform::text::{Line, LineFont};
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
-    MTLCommandBufferStatus, MTLCompileOptions, MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLLoadAction, MTLPixelFormat,
+    MTLCommandBufferStatus, MTLCompileOptions, MTLDevice, MTLLibrary, MTLLoadAction, MTLPixelFormat,
     MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineColorAttachmentDescriptor, MTLRenderPipelineDescriptor,
     MTLRenderPipelineState, MTLResource, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
     MTLSamplerState, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
@@ -728,7 +728,7 @@ fn new_pipeline(
 impl MetalResources {
     pub fn prepare() -> Option<Self> {
         let start = std::time::Instant::now();
-        let device = MTLCreateSystemDefaultDevice()?;
+        let device = platform::metal::preferred_device()?;
         let queue = device.newCommandQueue()?;
         let library = match device
             .newLibraryWithSource_options_error(&NSString::from_str(SHADERS), Some(&MTLCompileOptions::new()))
@@ -1092,11 +1092,9 @@ impl Compositor {
         entries.clear();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let path = path.to_string();
+        let device = self.metal.device.clone();
         IMAGE_QUEUE.exec_async(move || {
-            let buffer = objc2::rc::autoreleasepool(|_| {
-                let device = MTLCreateSystemDefaultDevice()?;
-                rasterize_on(&device, load_image(&path)?)
-            });
+            let buffer = objc2::rc::autoreleasepool(|_| rasterize_on(&device, load_image(&path)?));
             if tx.send(buffer).is_ok() {
                 ready.store(true, std::sync::atomic::Ordering::Release);
             }

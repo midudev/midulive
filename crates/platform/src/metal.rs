@@ -7,9 +7,9 @@ use objc2::runtime::ProtocolObject;
 use objc2_core_foundation::CFRetained;
 use objc2_core_video::{CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture};
 use objc2_metal::{
-    MTLCreateSystemDefaultDevice, MTLDevice, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassColorAttachmentDescriptor,
-    MTLRenderPassDescriptor, MTLRenderPipelineColorAttachmentDescriptor, MTLRenderPipelineDescriptor,
-    MTLSamplerState, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+    MTLCopyAllDevices, MTLCreateSystemDefaultDevice, MTLDevice, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
+    MTLRenderPassColorAttachmentDescriptor, MTLRenderPassDescriptor, MTLRenderPipelineColorAttachmentDescriptor,
+    MTLRenderPipelineDescriptor, MTLSamplerState, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -32,10 +32,27 @@ pub struct Gpu {
     pub memory: u64,
 }
 
-/// La GPU predeterminada, que es con la que se compone.
-pub fn default_gpu() -> Option<Gpu> {
+/// La GPU con la que se compone: la integrada si hay varias, como la interfaz
+/// (`create_device` de GPUI). La predeterminada de un Mac Intel con dos es la
+/// dedicada, que macOS apaga a los pocos segundos de no usarla (una escena quieta
+/// no se compone) y tarda ~0,5 s en volver, con el vídeo congelado mientras tanto.
+pub fn preferred_device() -> Option<Retained<ProtocolObject<dyn MTLDevice>>> {
+    MTLCopyAllDevices()
+        .iter()
+        .min_by_key(|device| device_rank(device.isRemovable(), device.isLowPower()))
+        // La lista puede llegar vacía aunque haya GPU.
+        .or_else(|| MTLCreateSystemDefaultDevice())
+}
+
+/// Orden de preferencia (menor, mejor): primero las internas y, entre ellas, la integrada.
+fn device_rank(removable: bool, low_power: bool) -> (bool, bool) {
+    (removable, !low_power)
+}
+
+/// Datos de la GPU con la que se compone (ver `preferred_device`).
+pub fn preferred_gpu() -> Option<Gpu> {
     autoreleasepool(|_| {
-        let device = MTLCreateSystemDefaultDevice()?;
+        let device = preferred_device()?;
         Some(Gpu {
             name: device.name().to_string(),
             unified_memory: device.hasUnifiedMemory(),
@@ -204,5 +221,22 @@ impl RenderEncoderExt for ProtocolObject<dyn MTLRenderCommandEncoder> {
         // SAFETY: sólo encola trabajo para la GPU y no toca memoria de la CPU;
         // `count` es positivo y múltiplo de 3.
         unsafe { self.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, start, count) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_the_integrated_gpu() {
+        let (integrated, dedicated, external) = (device_rank(false, true), device_rank(false, false), device_rank(true, false));
+        assert!(integrated < dedicated);
+        assert!(dedicated < external);
+    }
+
+    #[test]
+    fn finds_a_gpu_whenever_the_system_has_one() {
+        autoreleasepool(|_| assert_eq!(preferred_device().is_some(), MTLCreateSystemDefaultDevice().is_some()));
     }
 }

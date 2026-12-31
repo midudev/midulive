@@ -71,7 +71,7 @@ The minimum is `MidulivePlatformMinimum` in `resources/Info.plist`, and the app 
 
 ### Intel Macs (beta)
 
-The Intel build shares all the code. What differs, behind `cfg!(target_arch = "x86_64")`: a missing hardware encoder falls back HEVC → H.264 → software, background removal defaults to the light cutout, and Twitch gets the real GPU. Run its tests on Apple Silicon with Rosetta: `cargo test --target x86_64-apple-darwin`. Rosetta has no hardware HEVC encoder, so it also covers that fallback, but not Intel or AMD GPUs.
+The Intel build shares all the code. What differs, behind `cfg!(target_arch = "x86_64")`: a missing hardware encoder falls back HEVC → H.264 → software, background removal defaults to the light cutout, and Twitch gets the real GPU. On Macs with two GPUs, the compositor uses the integrated one, like the interface: macOS powers the dedicated one off when a scene stays still, and waking it freezes the video for about 0.7 s. Run its tests on Apple Silicon with Rosetta: `cargo test --target x86_64-apple-darwin`. Rosetta has no hardware HEVC encoder, so it also covers that fallback, but not Intel or AMD GPUs.
 
 ## Website
 
