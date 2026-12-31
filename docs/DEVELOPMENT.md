@@ -85,6 +85,8 @@ cd web && npx cf deploy .   # set CLOUDFLARE_ACCOUNT_ID if your login has severa
 
 The app logs to `~/Library/Logs/Midulive/midulive.log` (`MIDULIVE_LOG_DIR` to change it): streams starting and stopping, every destination's connections and reconnections, adaptive bitrate changes, devices and captures that reopen, and the exact thread and location of a crash. `MIDULIVE_CONFIG_DIR` uses an alternative settings folder.
 
+`MIDULIVE_BROWSER_SNAPSHOTS=1` makes browser sources use only WebKit snapshots, to rule out the private function they rely on (see How it stays light).
+
 `MIDULIVE_UPDATE_FROM=0.1.0` makes the app look for updates as if it were that version, to rehearse an update against the latest release.
 
 `MIDULIVE_FAULTS` simulates failures to rehearse recovery (seconds after each capture starts; each happens once): `screen-stop`, `camera-stall`, `mic-stall`.
@@ -121,12 +123,13 @@ cargo test --release ui_frame_costs -- --ignored --nocapture               # CPU
 
 - Capture, compositing, preview and encoding share the same IOSurface buffers: video never goes through the CPU. The Metal compositor writes NV12, the format the encoder takes.
 - An unchanged scene isn't recomposited; a still web page doesn't count as a change.
+- A web page is read as macOS already has it composited, so WebKit doesn't repaint it for every frame. That relies on a private function: it is tried on a page of known colors first and compared with a WebKit snapshot whenever the page stops changing. If anything looks wrong, the page has video, or the screen is off or locked, snapshots are used instead.
 - Expensive work only exists while used: the vertical encoder, person segmentation and each web page. With no preview, stream or recording, screen capture drops to 1 fps and the camera eventually stops.
 - GPUI can display the BT.709 program buffer directly at 80% of its dimensions or larger. Smaller previews keep the compositor's downscale filter. See `vendor/gpui-pre-apple/MIDULIVE.md`. The preview pauses when the window is hidden. Eco mode caps updates at 30 fps. Window panels are cached views (see `vendor/gpui-pre/MIDULIVE.md`).
 - Both canvases share reduced textures on the same Metal queue. Live textures are keyed by frame publication because CoreVideo recycles surfaces. Covered videos with known duration can skip image decoding while their audio and clock keep running.
 - Image loads invalidate the scene on completion. Hidden rasters stay available for up to 180 seconds within 256 MiB. Under memory pressure the limits fall to 15 seconds and 32 MiB. Critical pressure releases all hidden images.
 - The chat keeps up to 512 cached files or 16 MiB of compressed data, whichever comes first. Highlights and pending alerts can temporarily exceed that budget. Chat sources share unchanged message content and reuse column buffers of matching dimensions.
-- Text, countdowns and chat messages are rasterized with CoreGraphics, off the compositing thread.
+- Highlighted chat messages, Twitch alerts and each second of a countdown are drawn with CoreGraphics on their own queue before they are due, so the compositing thread never waits for them.
 - Own RTMP/RTMPS client and MP4/FLV muxers, no ffmpeg. Each destination writes straight from the shared packet buffer.
 - Chat clients and dropped destinations sleep until there is something to do.
 
@@ -140,7 +143,7 @@ src/
     core.rs            compositing thread (two canvases, transitions), encoding, adaptive bitrate, stats
     compositor.rs      Metal → NV12 compositing (masks, borders, shadows, person cutout)
     segment.rs         background removal with Vision
-    browser.rs         browser source (offscreen WKWebView)
+    browser.rs         browser source (offscreen WKWebView); browser/live.rs reads the composited page
     devices.rs         ScreenCaptureKit (screen, window, audio) and AVFoundation (camera, mic)
     video_encoder.rs   VideoToolbox (H.264 / HEVC)
     enhanced.rs        Twitch Enhanced Broadcasting (multitrack Enhanced RTMP)
