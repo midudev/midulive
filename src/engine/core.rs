@@ -1932,6 +1932,7 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
     let mut fps_frames = 0u32;
     let mut next_adapt = Instant::now();
     let mut render_failures = 0u64;
+    let mut relay = super::compositor::Relay::default();
     let profile = super::frame_timings_enabled();
 
     loop {
@@ -2042,7 +2043,8 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
         }
         let preview_target = preview_target.map(|wanted| wanted && preview_enabled);
         let is_live = live.each_ref().map(Option::is_some);
-        let settings_changed = version != last_version;
+        // Un mensaje destacado o una alerta nuevos salen cuando otro hilo ha dibujado sus tarjetas.
+        let settings_changed = version != last_version || relay.due(&comps[0], tick);
         last_version = version;
         comps.iter_mut().for_each(|comp| comp.set_clock(tick));
         if settings_changed || transition_ended || was_live != is_live || was_preview != preview_target {
@@ -2056,8 +2058,12 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                     || ((is_live[1] || preview_target[1]) && drawable(source, Canvas::Vertical));
                 *keep.entry(source.id).or_default() |= rasterized && visible;
             }
-            let chat = inner.chat_highlight.lock().clone();
-            let alert = inner.twitch_alert.lock().clone();
+            let wanted = (inner.chat_highlight.lock().clone(), inner.twitch_alert.lock().clone());
+            let (chat, alert) = relay.next(&comps[0], wanted, tick, || {
+                let used = Canvas::ALL.into_iter().filter(|canvas| is_live[ix(*canvas)] || preview_target[ix(*canvas)]);
+                let shown = [Some(&scene), transition.as_ref().map(|(from, _, _)| from)];
+                used.flat_map(|canvas| shown.into_iter().flatten().map(move |scene| scene.for_canvas(canvas))).collect()
+            });
             for comp in &mut comps {
                 comp.retain_sources(&keep, chat.clone());
                 comp.set_twitch_alert(alert.clone());

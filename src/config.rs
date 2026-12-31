@@ -842,11 +842,17 @@ impl Countdown {
     }
 
     /// Lo que se ve en pantalla en el instante `now`.
+    #[cfg(test)]
     pub fn display_text(&self, now: u64) -> String {
-        if self.is_finished(now) && !self.style.end_text.trim().is_empty() {
+        self.text_for(self.remaining_secs(now), self.is_finished(now))
+    }
+
+    /// Lo que se ve cuando quedan `secs` segundos.
+    pub fn text_for(&self, secs: u64, finished: bool) -> String {
+        if finished && !self.style.end_text.trim().is_empty() {
             return self.style.end_text.clone();
         }
-        self.with_prefix(self.clock_text(now))
+        self.with_prefix(self.style.format.format(secs))
     }
 
     /// Textos que determinan el tamaño de la caja: la duración completa y el texto final.

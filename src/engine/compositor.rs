@@ -10,6 +10,9 @@
 mod chat_feed;
 mod ticker;
 mod twitch_alerts;
+mod upcoming;
+
+pub use upcoming::Relay;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
@@ -564,7 +567,7 @@ fn evict_hidden(cache: &mut HashMap<u64, Vec<CachedImage>>, budget: u64) {
 }
 
 // Estado visible que no forma parte de la configuración de la fuente.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 enum ImageDetail {
     Static,
     Countdown { seconds: u64, finished: bool },
@@ -597,6 +600,8 @@ struct SharedImages {
     loaded_seq: u64,
     ready: std::sync::Arc<AtomicBool>,
     last_trim: Option<std::time::Instant>,
+    /// Tarjetas que se dibujan por adelantado en otro hilo.
+    upcoming: Vec<upcoming::Upcoming>,
 }
 
 impl std::ops::Deref for SharedImages {
@@ -848,17 +853,21 @@ impl Compositor {
     /// Una vez por segundo para ambos lienzos, aunque no cambie la escena.
     pub fn trim_hidden(&self, now: std::time::Instant) {
         let mut cache = self.cache.borrow_mut();
-        if cache.is_empty() || cache.last_trim.is_some_and(|t| now.saturating_duration_since(t).as_secs() < 1) {
+        let nothing = cache.is_empty() && cache.upcoming.is_empty();
+        if nothing || cache.last_trim.is_some_and(|t| now.saturating_duration_since(t).as_secs() < 1) {
             return;
         }
         cache.last_trim = Some(now);
+        cache.upcoming.retain(|card| !card.expired(now));
         let pressure = platform::process::sysctl_u64("kern.memorystatus_vm_pressure_level").unwrap_or(1);
         trim_images(&mut cache, now, pressure);
     }
 
     /// Ambos lienzos están inactivos. Al despertar se resolverá la escena actual.
     pub fn clear_images(&self) {
-        self.cache.borrow_mut().clear();
+        let mut cache = self.cache.borrow_mut();
+        cache.clear();
+        cache.upcoming.clear();
     }
 
     /// Conserva el tamaño de las fuentes de ambas escenas para el editor.
@@ -929,7 +938,7 @@ impl Compositor {
         let mut layers = std::mem::take(&mut self.spare_layers);
         layers.reserve(scene.sources.len());
         for (index, source) in scene.sources.iter().enumerate() {
-            if !source.visible || source.w < 1.0 || source.h < 1.0 || source.opacity <= 0.001 {
+            if !composed(source) {
                 // Puede seguir viéndose en el otro lienzo: aquí ya no hay que prepararla.
                 self.feeds.remove(&source.id);
                 self.tickers.remove(&source.id);
@@ -959,23 +968,17 @@ impl Compositor {
                 SourceKind::Image { path } => {
                     self.file_image(source, path).map(|image| (LayerFrame::Raster(image), None))
                 }
-                SourceKind::Text { text, size, rgb } => {
-                    self.cached(source, ImageDetail::Static, |this| {
-                        appkit_text(|| this.rasterize_card_pooled(&text_card(text, *size, *rgb)?))
-                    })
-                    .map(|image| (LayerFrame::Raster(image), None))
+                SourceKind::Text { .. } => {
+                    self.cached(source, ImageDetail::Static).0.map(|image| (LayerFrame::Raster(image), None))
                 }
                 SourceKind::Countdown(countdown) => {
                     let detail = ImageDetail::Countdown {
                         seconds: countdown.remaining_secs(now_ms),
                         finished: countdown.is_finished(now_ms),
                     };
-                    self.cached(source, detail, |this| {
-                        appkit_text(|| {
-                            this.rasterize_card_pooled(&countdown_card(&countdown.display_text(now_ms), &countdown.style)?)
-                        })
-                    })
-                    .map(|image| (LayerFrame::Raster(image), None))
+                    let image = self.cached(source, detail).0;
+                    self.prepare_next_second(source, countdown, now_ms);
+                    image.map(|image| (LayerFrame::Raster(image), None))
                 }
                 SourceKind::Chat(style) => {
                     self.compose_chat(source, style, &mut layers);
@@ -1047,15 +1050,12 @@ impl Compositor {
         layers
     }
 
-    fn cached(
-        &mut self,
-        source: &Source,
-        detail: ImageDetail,
-        make: impl FnOnce(&mut Self) -> Option<PixelBuffer>,
-    ) -> Option<std::rc::Rc<Raster>> {
+    /// La tarjeta de una fuente: la que ya se ve, la dibujada por adelantado o, si
+    /// no hay ninguna, la que se dibuja ahora mismo (entonces devuelve también `true`).
+    fn cached(&mut self, source: &Source, detail: ImageDetail) -> (Option<std::rc::Rc<Raster>>, bool) {
         if let Some(entries) = self.cache.borrow_mut().get_mut(&source.id) {
             if let Some(hit) = entries.iter().find(|e| e.kind == source.kind && e.detail == detail) {
-                return hit.raster.clone();
+                return (hit.raster.clone(), false);
             }
             // Sólo el chat y las alertas tienen dos variantes simultáneas (ancho por lienzo).
             // Suelta el mensaje o el segundo de la cuenta atrás anterior antes de rasterizar el nuevo.
@@ -1078,11 +1078,14 @@ impl Compositor {
                 entries.remove(i);
             }
         }
-        let raster = make(self).map(|buffer| std::rc::Rc::new(Raster { buffer, texture: Default::default() }));
+        let upcoming = self.take_upcoming(source, &detail);
+        let drawing = upcoming.is_none();
+        let buffer = upcoming.or_else(|| draw_card(&source.kind, &detail, &mut self.card_pool));
+        let raster = buffer.map(|buffer| std::rc::Rc::new(Raster { buffer, texture: Default::default() }));
         self.cache.borrow_mut().entry(source.id).or_default().push(CachedImage {
             kind: source.kind.clone(), detail, raster: raster.clone(), hidden_since: None, loading: None,
         });
-        raster
+        (raster, drawing)
     }
 
     /// Imagen de archivo. Decodificarla y rasterizarla tarda decenas de ms (una
@@ -1187,11 +1190,7 @@ impl Compositor {
                 let age = self.chat_since.map_or(CHAT_ENTRANCE, |since| self.clock.saturating_duration_since(since));
                 (chat.clone(), ChatPose::entering(age))
             };
-            let wrap = source.w.max(120.0);
-            let image = self.cached(source, ImageDetail::Chat(chat.clone(), wrap), |this| {
-                appkit_text(|| this.rasterize_card_pooled(&chat_card(&chat, style, wrap)?))
-            });
-            let Some(frame) = image else { continue };
+            let Some(frame) = self.cached(source, ImageDetail::Chat(chat, chat_wrap(source))).0 else { continue };
             let (iw, ih) = (frame.buffer.width() as f32, frame.buffer.height() as f32);
             if iw < 1.0 || ih < 1.0 {
                 continue;
@@ -1258,10 +1257,6 @@ impl Compositor {
     /// Sigue pendiente de componer el estado final reposado (dentro o fuera del todo).
     pub fn needs_chat_settle(&self) -> bool {
         self.chat_settling || self.alert.settling
-    }
-
-    fn rasterize_card_pooled(&mut self, card: &Card) -> Option<PixelBuffer> {
-        rasterize_card_with_pool(card, &mut self.card_pool)
     }
 }
 
@@ -1927,6 +1922,33 @@ fn appkit_text<T>(work: impl FnOnce() -> T) -> T {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     objc2::rc::autoreleasepool(|_| work())
+}
+
+/// ¿Se pinta esta fuente en su lienzo?
+fn composed(source: &Source) -> bool {
+    source.visible && source.w >= 1.0 && source.h >= 1.0 && source.opacity > 0.001
+}
+
+/// Ancho en el que se parte el mensaje destacado.
+fn chat_wrap(source: &Source) -> f32 {
+    source.w.max(120.0)
+}
+
+/// Dibuja la tarjeta de una fuente: un texto, una cuenta atrás, un mensaje o una
+/// alerta. Sirve desde cualquier hilo.
+fn draw_card(kind: &SourceKind, detail: &ImageDetail, pool: &mut Option<BufferPool>) -> Option<PixelBuffer> {
+    appkit_text(|| {
+        let card = match (kind, detail) {
+            (SourceKind::Text { text, size, rgb }, ImageDetail::Static) => text_card(text, *size, *rgb),
+            (SourceKind::Countdown(countdown), ImageDetail::Countdown { seconds, finished }) => {
+                countdown_card(&countdown.text_for(*seconds, *finished), &countdown.style)
+            }
+            (SourceKind::Chat(style), ImageDetail::Chat(chat, wrap)) => chat_card(chat, style, *wrap),
+            (SourceKind::TwitchAlerts(style), ImageDetail::TwitchAlert(alert, wrap)) => twitch_alerts::alert_card(alert, style, *wrap),
+            _ => None,
+        };
+        rasterize_card_with_pool(&card?, pool)
+    })
 }
 
 fn attributed(text: &str, font: &NSFont, rgb: u32) -> Retained<NSAttributedString> {

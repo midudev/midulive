@@ -129,14 +129,10 @@ impl Compositor {
             self.cache.borrow_mut().remove(&source.id);
             return;
         };
-        let wrap = source.w.max(160.0);
         let drawing = Instant::now();
-        let mut drawn = false;
-        let image = self.cached(source, ImageDetail::TwitchAlert(alert.clone(), wrap), |this| {
-            drawn = true;
-            appkit_text(|| this.rasterize_card_pooled(&alert_card(&alert, style, wrap)?))
-        });
-        // Lo que tarda en dibujarse no se descuenta de su entrada: no la empieza a saltos.
+        let (image, drawn) = self.cached(source, ImageDetail::TwitchAlert(alert.clone(), alert_wrap(source)));
+        // Si se ha tenido que dibujar ahora, lo que ha tardado no se descuenta de su
+        // entrada: no la empieza a saltos.
         if drawn && let Some(since) = &mut self.alert.since {
             *since += drawing.elapsed();
         }
@@ -159,6 +155,11 @@ impl Compositor {
     }
 }
 
+/// Ancho en el que se parte el mensaje de la alerta.
+pub(super) fn alert_wrap(source: &Source) -> f32 {
+    source.w.max(160.0)
+}
+
 fn alert_font(font: CountdownFont, size: f64, weight: f64) -> Retained<NSFont> {
     let base = NSFont::systemFontOfSize_weight(size, weight);
     let design = match font {
@@ -174,7 +175,7 @@ fn alert_font(font: CountdownFont, size: f64, weight: f64) -> Retained<NSFont> {
 /// Tarjeta de la alerta: la foto del autor (o un círculo de su color con su
 /// inicial), su nombre y qué ha hecho, y debajo su mensaje partido en líneas de
 /// como mucho `max_width` píxeles.
-fn alert_card(alert: &TwitchAlert, style: &TwitchAlertStyle, max_width: f32) -> Option<Card> {
+pub(super) fn alert_card(alert: &TwitchAlert, style: &TwitchAlertStyle, max_width: f32) -> Option<Card> {
     let size = style.size.clamp(8.0, 400.0) as f64;
     let (pad_x, pad_y) = ((size * 0.7).round(), (size * 0.6).round());
     let avatar = (size * 1.9).round();
