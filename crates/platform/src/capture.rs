@@ -714,26 +714,24 @@ unsafe fn format_size(format: &AVCaptureDeviceFormat) -> (u32, u32) {
     (dims.width.max(0) as u32, dims.height.max(0) as u32)
 }
 
+/// SAFETY: `format` es un formato de vídeo válido de AVFoundation.
+unsafe fn describe_format(format: &AVCaptureDeviceFormat) -> VideoFormat {
+    // SAFETY: ver la función; sólo se leen sus propiedades.
+    unsafe {
+        let (width, height) = format_size(format);
+        let rates = format.videoSupportedFrameRateRanges().iter().map(|r| (r.minFrameRate(), r.maxFrameRate())).collect();
+        let pixel_format = four_cc(format.formatDescription().media_sub_type());
+        VideoFormat { width, height, pixel_format, rates }
+    }
+}
+
 /// Formatos de vídeo que ofrece la cámara `id` (o la predeterminada). Vacío si no está conectada.
 pub fn video_formats(id: Option<&str>) -> VideoFormats {
     autoreleasepool(|_| {
         let Some(device) = find_device(true, id) else { return VideoFormats::default() };
         // SAFETY: dispositivo de vídeo válido; sólo se leen sus propiedades.
         unsafe {
-            let formats = device
-                .formats()
-                .iter()
-                .map(|format| {
-                    let (width, height) = format_size(&format);
-                    let rates = format
-                        .videoSupportedFrameRateRanges()
-                        .iter()
-                        .map(|r| (r.minFrameRate(), r.maxFrameRate()))
-                        .collect();
-                    let pixel_format = four_cc(format.formatDescription().media_sub_type());
-                    VideoFormat { width, height, pixel_format, rates }
-                })
-                .collect();
+            let formats = device.formats().iter().map(|format| describe_format(&format)).collect();
             let (width, height) = format_size(&device.activeFormat());
             let duration = device.activeVideoMinFrameDuration();
             let valid = duration.flags.contains(CMTimeFlags::Valid) && duration.value > 0 && duration.timescale > 0;
@@ -748,6 +746,8 @@ pub struct CaptureSession {
     session: Retained<AVCaptureSession>,
     /// Dispositivo abierto de verdad (puede ser el predeterminado si el pedido no estaba).
     device: Retained<AVCaptureDevice>,
+    /// Cámara: alto y fps del lienzo, para elegir su formato en cada arranque.
+    canvas: Option<(u32, u32)>,
     output: DataOutput,
     sink: Retained<SampleSink>,
     queue: DispatchRetained<DispatchQueue>,
@@ -771,7 +771,7 @@ unsafe impl Sync for CaptureSession {}
 impl CaptureSession {
     /// Abre `device_id` (o el predeterminado). Vídeo en NV12 (`pixel_format`); audio
     /// en PCM float32 intercalado estéreo a `audio_rate`. `canvas`: alto y fps del
-    /// lienzo, para elegir el formato de la cámara y fijar sus fps.
+    /// lienzo, para elegir el formato de la cámara y fijar sus fps (en `start`).
     pub fn build(
         video: bool,
         canvas: Option<(u32, u32)>,
@@ -813,9 +813,6 @@ impl CaptureSession {
                     return None;
                 }
                 session.addInput(&input);
-                if video && let Some((height, fps)) = canvas {
-                    lock_camera_format(&device, height, fps);
-                }
                 let sink = SampleSink::new(handler, Some(Weak::from_retained(&session)), video);
                 let queue = DispatchQueue::new("dev.midu.midulive.avcapture", None);
                 let data_output = if video {
@@ -873,15 +870,43 @@ impl CaptureSession {
                         session.connections().len()
                     );
                 }
-                Some(Self { session, device, output: data_output, sink, queue })
+                Some(Self { session, device, canvas: canvas.filter(|_| video), output: data_output, sink, queue })
             }
         })
     }
 
-    /// Arranca la sesión (bloquea un rato).
+    /// Arranca (o reanuda) la sesión (bloquea un rato). Una cámara se configura en
+    /// cada arranque: `startRunning` le devuelve el formato que prefiera la sesión
+    /// (p. ej. 30 fps en una capturadora a 60) si nadie tiene bloqueado el dispositivo.
     pub fn start(&self) {
-        // SAFETY: sesión válida.
-        autoreleasepool(|_| unsafe { self.session.startRunning() });
+        // SAFETY: sesión y dispositivo de vídeo válidos, fuera de `beginConfiguration`.
+        autoreleasepool(|_| unsafe {
+            let mode = self.canvas.and_then(|(height, fps)| CameraMode::choose(&self.device, height, fps));
+            let Some(mode) = mode else { return self.session.startRunning() };
+            let name = self.device.localizedName();
+            let locked = self.device.lockForConfiguration().is_ok();
+            if locked {
+                mode.apply(&self.device);
+            }
+            self.session.startRunning();
+            if locked {
+                self.device.unlockForConfiguration();
+            }
+            // Hay capturadoras que cambian de formato al arrancar aun así.
+            if !mode.is_active(&self.device) {
+                if self.device.lockForConfiguration().is_err() {
+                    log::warn!("{name}: no se pudo configurar (otra app la controla); se usa el formato que tiene");
+                    return;
+                }
+                mode.apply(&self.device);
+                self.device.unlockForConfiguration();
+                if !mode.is_active(&self.device) {
+                    log::warn!("{name}: no acepta {mode}; se usa el formato que tiene");
+                    return;
+                }
+            }
+            log::info!("{name}: {mode} fijos");
+        });
     }
 
     /// Para la sesión (bloquea un rato).
@@ -927,6 +952,11 @@ fn rate_matches(rate: f64, fps: f64) -> bool {
     (rate - fps).abs() < 0.1
 }
 
+/// ¿Admite el rango (mínimo, máximo) esos fps?
+fn rate_in((min, max): (f64, f64), fps: f64) -> bool {
+    rate_matches(max, fps) || rate_matches(min, fps) || (min < fps && fps < max)
+}
+
 /// Duración de frame para `fps` admitida por `range`, si la hay. Se usa la
 /// del propio rango cuando coincide con uno de sus extremos: un valor fuera
 /// de él hace que AVFoundation lance una excepción (y la app se cerraría).
@@ -951,71 +981,96 @@ unsafe fn duration_for(range: &AVFrameRateRange, fps: f64) -> Option<CMTime> {
     inside.then_some(wanted)
 }
 
-/// Elige el formato de la cámara y fija sus fps a los del lienzo. Sin esto
-/// AVFoundation elige un formato cualquiera y, con poca luz, baja los fps
-/// (hasta 15 o menos) para alargar la exposición: la cámara va a saltos en el
-/// directo. Formato: el más pequeño que llegue al alto del lienzo con sus fps
-/// (o, si ninguno llega, el más grande con ellos). Si la cámara no llega a esos
-/// fps, los más altos que dé por debajo. Nada de esto debe impedir que se abra.
+/// Formato de cámara para un lienzo de `canvas_height` a `canvas_fps`: su posición
+/// en `formats` y los fps a los que ponerlo. El más pequeño que llegue al alto del
+/// lienzo con sus fps (o, si ninguno llega, el más grande con ellos). Si la cámara
+/// no llega a esos fps, los más altos que dé por debajo. `None` si sólo da más.
 ///
-/// SAFETY: `device` es un dispositivo de vídeo válido ya añadido a la sesión,
-/// que está dentro de `beginConfiguration`.
-unsafe fn lock_camera_format(device: &AVCaptureDevice, canvas_height: u32, fps: u32) {
-    let canvas_fps = f64::from(fps.max(1));
-    // SAFETY: ver la función; los formatos y sus rangos son de este dispositivo.
-    unsafe {
-        let formats = device.formats();
-        let offered = formats.iter().any(|f| {
-            f.videoSupportedFrameRateRanges().iter().any(|r| duration_for(&r, canvas_fps).is_some())
-        });
-        let fps = if offered {
-            canvas_fps
-        } else {
-            // Los más altos por debajo de los del lienzo (p. ej. 30 en un lienzo a 60).
-            let below = formats.iter().flat_map(|f| f.videoSupportedFrameRateRanges().iter().map(|r| r.maxFrameRate()).collect::<Vec<_>>())
-                .filter(|rate| *rate < canvas_fps && *rate >= 1.0)
-                .fold(0.0, f64::max);
-            if below <= 0.0 {
+/// Se prefieren los apaisados 16:9 (muchas cámaras ofrecen además cuadrados y
+/// verticales) y no se baja de 720p para ganar fps.
+fn pick_format(formats: &[VideoFormat], canvas_height: u32, canvas_fps: f64) -> Option<(usize, f64)> {
+    let sharp = |f: &VideoFormat| f.height >= canvas_height.min(720);
+    let wide = |f: &VideoFormat| (f64::from(f.width) * 9.0 / (f64::from(f.height.max(1)) * 16.0) - 1.0).abs() < 0.02;
+    let only = |wanted: &dyn Fn(&VideoFormat) -> bool| -> Vec<(usize, &VideoFormat)> {
+        formats.iter().enumerate().filter(|(_, f)| wanted(f)).collect()
+    };
+    let candidates = [only(&|f| wide(f) && sharp(f)), only(&sharp), only(&|_| true)].into_iter().find(|c| !c.is_empty())?;
+    let gives = |f: &VideoFormat, fps: f64| f.rates.iter().any(|&range| rate_in(range, fps));
+    let fps = if candidates.iter().any(|(_, f)| gives(f, canvas_fps)) {
+        canvas_fps
+    } else {
+        // Los más altos por debajo de los del lienzo (p. ej. 30 en un lienzo a 60).
+        let maximums = candidates.iter().flat_map(|(_, f)| f.rates.iter().map(|&(_, max)| max));
+        maximums.filter(|&rate| (1.0..canvas_fps).contains(&rate)).max_by(f64::total_cmp)?
+    };
+    let best = candidates.into_iter().filter(|(_, f)| gives(f, fps)).min_by_key(|(_, f)| {
+        if f.height >= canvas_height { (0, f.height) } else { (1, u32::MAX - f.height) }
+    });
+    best.map(|(index, _)| (index, fps))
+}
+
+/// Formato y fps fijos para una cámara. Sin esto AVFoundation elige un formato
+/// cualquiera y, con poca luz, baja los fps (hasta 15 o menos) para alargar la
+/// exposición: la cámara va a saltos en el directo.
+struct CameraMode {
+    format: Retained<AVCaptureDeviceFormat>,
+    size: (u32, u32),
+    duration: CMTime,
+}
+
+impl CameraMode {
+    /// El mejor de los que ofrece ahora la cámara (en una capturadora cambian con
+    /// la señal). `None`: se deja como esté, que nada de esto impida abrirla.
+    ///
+    /// SAFETY: `device` es un dispositivo de vídeo válido.
+    unsafe fn choose(device: &AVCaptureDevice, canvas_height: u32, fps: u32) -> Option<Self> {
+        let canvas_fps = f64::from(fps.max(1));
+        // SAFETY: ver la función; los formatos y sus rangos son de este dispositivo.
+        unsafe {
+            let formats = device.formats();
+            let described: Vec<_> = formats.iter().map(|format| describe_format(&format)).collect();
+            let Some((index, fps)) = pick_format(&described, canvas_height, canvas_fps) else {
                 log::info!("{}: no da {canvas_fps} fps; se usa su formato por defecto", device.localizedName());
+                return None;
+            };
+            let format = formats.objectAtIndex(index);
+            let duration = format.videoSupportedFrameRateRanges().iter().find_map(|r| duration_for(&r, fps))?;
+            Some(Self { format, size: (described[index].width, described[index].height), duration })
+        }
+    }
+
+    /// SAFETY: `device` es la cámara de `choose` y está bloqueada para configurarla.
+    unsafe fn apply(&self, device: &AVCaptureDevice) {
+        // SAFETY: ver la función; la duración es de un rango de este formato.
+        unsafe {
+            // Si la señal cambió entretanto y ya no lo ofrece, AVFoundation lanzaría una excepción.
+            if !device.formats().containsObject(&self.format) {
                 return;
             }
-            below
-        };
-        let mut best: Option<(Retained<AVCaptureDeviceFormat>, (u32, u32), CMTime)> = None;
-        for format in formats.iter() {
-            let (w, h) = format_size(&format);
-            let Some(duration) = format.videoSupportedFrameRateRanges().iter().find_map(|r| duration_for(&r, fps)) else {
-                continue;
-            };
-            let better = match &best {
-                None => true,
-                Some((_, (_, bh), _)) => {
-                    let (reaches, best_reaches) = (h >= canvas_height, *bh >= canvas_height);
-                    match (reaches, best_reaches) {
-                        (true, false) => true,
-                        (false, true) => false,
-                        (true, true) => h < *bh,
-                        (false, false) => h > *bh,
-                    }
-                }
-            };
-            if better {
-                best = Some((format, (w, h), duration));
+            device.setActiveFormat(&self.format);
+            if !device.isAutoVideoFrameRateEnabled() {
+                device.setActiveVideoMinFrameDuration(self.duration);
+                device.setActiveVideoMaxFrameDuration(self.duration);
             }
         }
-        let name = device.localizedName();
-        let Some((format, (w, h), duration)) = best else { return };
-        if device.lockForConfiguration().is_err() {
-            log::warn!("{name}: no se pudo configurar (otra app la controla); se usa su formato por defecto");
-            return;
+    }
+
+    /// SAFETY: `device` es la cámara de `choose`.
+    unsafe fn is_active(&self, device: &AVCaptureDevice) -> bool {
+        // SAFETY: ver la función; sólo se leen sus propiedades.
+        unsafe {
+            device.activeFormat() == self.format
+                && (device.isAutoVideoFrameRateEnabled()
+                    || (device.activeVideoMinFrameDuration().compare(self.duration) == 0
+                        && device.activeVideoMaxFrameDuration().compare(self.duration) == 0))
         }
-        device.setActiveFormat(&format);
-        if !device.isAutoVideoFrameRateEnabled() {
-            device.setActiveVideoMinFrameDuration(duration);
-            device.setActiveVideoMaxFrameDuration(duration);
-        }
-        device.unlockForConfiguration();
-        log::info!("{name}: {w}×{h} a {:.0} fps fijos (lienzo a {canvas_fps})", 1.0 / duration.seconds().max(1e-6));
+    }
+}
+
+impl std::fmt::Display for CameraMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let fps = f64::from(self.duration.timescale) / (self.duration.value.max(1) as f64);
+        write!(f, "{}×{} a {fps:.0} fps", self.size.0, self.size.1)
     }
 }
 
@@ -1073,4 +1128,67 @@ pub fn pcm_settings(rate: u32, channels: u32) -> Retained<objc2_foundation::NSDi
         (&NSString::from_str("AVLinearPCMIsNonInterleaved"), &NSNumber::new_bool(false)),
         (&NSString::from_str("AVLinearPCMIsBigEndianKey"), &NSNumber::new_bool(false)),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Rates = &'static [(f64, f64)];
+
+    fn formats(list: &[(u32, u32, Rates)]) -> Vec<VideoFormat> {
+        let format = |&(width, height, rates): &(u32, u32, Rates)| VideoFormat {
+            width,
+            height,
+            pixel_format: "420v".into(),
+            rates: rates.to_vec(),
+        };
+        list.iter().map(format).collect()
+    }
+
+    fn pick(list: &[VideoFormat], canvas_height: u32, fps: f64) -> Option<(u32, u32, f64)> {
+        pick_format(list, canvas_height, fps).map(|(i, fps)| (list[i].width, list[i].height, fps))
+    }
+
+    #[test]
+    fn a_capture_card_follows_the_fps_of_the_canvas() {
+        // Las capturadoras USB anuncian cada frecuencia por separado y sin redondear.
+        const RATES: Rates = &[(25.0, 25.0), (30.00003, 30.00003), (50.0, 50.0), (60.00024, 60.00024)];
+        let card = formats(&[(3840, 2160, RATES), (2560, 1440, RATES), (1920, 1080, RATES), (1280, 720, RATES)]);
+        assert_eq!(pick(&card, 1080, 60.0), Some((1920, 1080, 60.0)));
+        assert_eq!(pick(&card, 1080, 30.0), Some((1920, 1080, 30.0)));
+        assert_eq!(pick(&card, 1440, 60.0), Some((2560, 1440, 60.0)));
+        // Con una señal que sólo da más fps que el lienzo no se toca.
+        assert_eq!(pick(&formats(&[(1920, 1080, &[(60.0, 60.0)])]), 1080, 30.0), None);
+        assert_eq!(pick(&[], 1080, 60.0), None);
+    }
+
+    #[test]
+    fn square_and_portrait_formats_are_a_last_resort() {
+        const RATES: Rates = &[(15.0, 30.0)];
+        let laptop = formats(&[
+            (640, 480, RATES),
+            (1280, 720, RATES),
+            (1760, 1328, RATES),
+            (1328, 1760, RATES),
+            (1552, 1552, RATES),
+            (1920, 1080, RATES),
+            (1080, 1920, RATES),
+        ]);
+        for canvas_height in [1080, 1440, 2160] {
+            assert_eq!(pick(&laptop, canvas_height, 60.0), Some((1920, 1080, 30.0)));
+        }
+        assert_eq!(pick(&laptop, 720, 30.0), Some((1280, 720, 30.0)));
+        assert_eq!(pick(&formats(&[(1080, 1920, RATES)]), 1080, 30.0), Some((1080, 1920, 30.0)));
+    }
+
+    #[test]
+    fn a_camera_does_not_drop_below_720p_to_gain_fps() {
+        let mut webcam = formats(&[(640, 360, &[(5.0, 60.0)]), (1920, 1080, &[(5.0, 30.0)])]);
+        assert_eq!(pick(&webcam, 1080, 60.0), Some((1920, 1080, 30.0)));
+        webcam.extend(formats(&[(1280, 720, &[(5.0, 60.0)])]));
+        assert_eq!(pick(&webcam, 1080, 60.0), Some((1280, 720, 60.0)));
+        // Una cámara que no llega a 720p usa lo que tenga.
+        assert_eq!(pick(&formats(&[(640, 480, &[(5.0, 30.0)])]), 1080, 60.0), Some((640, 480, 30.0)));
+    }
 }
