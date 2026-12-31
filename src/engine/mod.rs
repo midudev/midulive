@@ -44,11 +44,11 @@ pub fn start_capture(
     match key {
         CaptureKey::Display { display, cursor } => {
             let target = ScreenTarget::Display { display: display.clone(), cursor: *cursor };
-            Arc::new(ScreenCapture::start(target, Some(slot), None, video, Some(consuming.clone())))
+            Arc::new(ScreenCapture::start(target, Some(slot), None, video, consuming.clone()))
         }
         CaptureKey::Window(id) => {
             let target = ScreenTarget::Window(*id);
-            Arc::new(ScreenCapture::start(target, Some(slot), None, video, Some(consuming.clone())))
+            Arc::new(ScreenCapture::start(target, Some(slot), None, video, consuming.clone()))
         }
         CaptureKey::Camera(device) => {
             Arc::new(AvCapture::camera(device, slot, (video.height.min(video.width), video.fps), consuming.clone()))
@@ -60,11 +60,11 @@ pub fn start_capture(
     }
 }
 
-pub fn start_mic(device: Option<&str>, input: Arc<AudioInput>) -> Option<Arc<dyn Any + Send + Sync>> {
-    Some(Arc::new(devices::AvCapture::microphone(device, input)))
+pub fn start_mic(device: Option<&str>, input: Arc<AudioInput>, consuming: &Arc<AtomicBool>) -> Arc<dyn Any + Send + Sync> {
+    Arc::new(devices::AvCapture::microphone(device, input, consuming.clone()))
 }
 
-pub fn start_system_audio(input: Arc<AudioInput>) -> Option<Arc<dyn Any + Send + Sync>> {
-    let video = VideoSettings::default();
-    Some(Arc::new(devices::ScreenCapture::start(devices::ScreenTarget::SystemAudio, None, Some(input), &video, None)))
+pub fn start_system_audio(input: Arc<AudioInput>, consuming: &Arc<AtomicBool>) -> Arc<dyn Any + Send + Sync> {
+    let (target, video) = (devices::ScreenTarget::SystemAudio, VideoSettings::default());
+    Arc::new(devices::ScreenCapture::start(target, None, Some(input), &video, consuming.clone()))
 }

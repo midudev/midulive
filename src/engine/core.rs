@@ -18,11 +18,12 @@ use super::segment::Segmenter;
 use super::sys::PixelBuffer;
 use super::video_encoder::{FrameTick, KeyframeNeed, KeyframeRequester, VideoEncoder, VideoEncoderConfig};
 use crate::config::{
-    AudioSettings, Canvas, Config, CountdownState, Destination, EncoderKind, H264Profile, RateControl, Scene, Source,
-    SourceKind, TransitionKind, TransitionSettings, VideoSettings,
+    AudioSettings, Canvas, Config, CountdownState, Destination, EncoderKind, H264Profile, Mask, RateControl, Rect, Scene,
+    Source, SourceKind, TransitionKind, TransitionSettings, VideoSettings, contain,
 };
 use crate::i18n::tr;
 use anyhow::{Result, bail};
+use objc2_core_video::{kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange};
 use parking_lot::{Mutex, RwLock};
 use std::any::Any;
 use std::collections::HashMap;
@@ -854,9 +855,8 @@ impl Engine {
                 platform::process::spawn_detached("midulive-close-capture", move || drop(old));
             }
             mixer.mic.clear();
-            if let Some(device) = want_mic
-                && let Some(session) = super::start_mic(device.as_deref(), mixer.mic.clone())
-            {
+            if let Some(device) = want_mic {
+                let session = super::start_mic(device.as_deref(), mixer.mic.clone(), &self.inner.consuming);
                 sessions.mic = Some((device, session));
             }
         }
@@ -867,7 +867,7 @@ impl Engine {
             }
             mixer.system.clear();
             if audio.system_enabled {
-                sessions.system = super::start_system_audio(mixer.system.clone());
+                sessions.system = Some(super::start_system_audio(mixer.system.clone(), &self.inner.consuming));
             }
         }
     }
@@ -892,9 +892,8 @@ impl Engine {
                 log::info!("Reabriendo el micrófono ({})", device.as_deref().unwrap_or("predeterminado del sistema"));
                 let old = sessions.mic.take();
                 mixer.mic.clear();
-                if let Some(fresh) = super::start_mic(device.as_deref(), mixer.mic.clone()) {
-                    sessions.mic = Some((device, fresh));
-                }
+                let fresh = super::start_mic(device.as_deref(), mixer.mic.clone(), &self.inner.consuming);
+                sessions.mic = Some((device, fresh));
                 drop(sessions);
                 if let Some((_, old)) = old {
                     platform::process::spawn_detached("midulive-close-capture", move || drop(old));
@@ -1643,6 +1642,54 @@ impl RenderInput {
     }
 }
 
+/// Cámara o vídeo por encima de una pantalla o una ventana capturada: si la tapa
+/// del todo, no hace falta capturarla al ritmo del lienzo.
+struct Cover {
+    index: usize,
+    slot: Arc<FrameSlot>,
+    /// Tamaño de su imagen, si ya tiene y es opaca.
+    size: Option<(usize, usize)>,
+    /// Lo que ocupa esa imagen en el lienzo.
+    rect: Option<Rect>,
+}
+
+impl Cover {
+    /// `None` si por `source` se ve siempre algo de lo que hay debajo.
+    fn new(index: usize, source: &Source, slots: &CaptureSlots) -> Option<Self> {
+        let effects = &source.effects;
+        let solid = source.visible && source.w >= 1.0 && source.h >= 1.0 && source.opacity >= 1.0
+            && !effects.remove_background && effects.mask == Mask::None && effects.border_width <= 0.0;
+        if !solid || !matches!(source.kind, SourceKind::Camera { .. } | SourceKind::Video { .. }) {
+            return None;
+        }
+        let slot = slots.get(&CaptureKey::for_source(&source.kind)?)?.raw.clone();
+        let size = Self::opaque_size(&slot);
+        let rect = size.map(|(w, h)| contain(source.rect(), source.crop.visible((w as f32, h as f32))).0);
+        Some(Self { index, slot, size, rect })
+    }
+
+    fn opaque_size(slot: &FrameSlot) -> Option<(usize, usize)> {
+        let frame = slot.get()?;
+        // Sin alfa: lo que sale de una cámara y de casi cualquier vídeo.
+        let nv12 = [kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange];
+        nv12.contains(&frame.pixel_format()).then(|| (frame.width(), frame.height()))
+    }
+
+    /// ¿Tapa todo lo que se vería de `source` en un lienzo de `w` × `h`?
+    fn hides(&self, source: &Source, (w, h): (f32, f32)) -> bool {
+        // Menos de lo que separa el centro de un píxel de su borde.
+        const ROUNDING: f32 = 0.01;
+        let Some((x, y, cw, ch)) = self.rect else { return false };
+        // La sombra sobresale de la fuente: hay que tapar el lienzo entero.
+        let (left, top, right, bottom) = if source.effects.shadow {
+            (0.0, 0.0, w, h)
+        } else {
+            (source.x.max(0.0), source.y.max(0.0), (source.x + source.w).min(w), (source.y + source.h).min(h))
+        };
+        x <= left + ROUNDING && y <= top + ROUNDING && x + cw >= right - ROUNDING && y + ch >= bottom - ROUNDING
+    }
+}
+
 /// Entradas resueltas para una escena y un lienzo. Sólo las fuentes que se ven
 /// invalidan el frame. Una fuente con máscara sigue la generación del par
 /// (imagen, máscara) en cuanto Vision entrega su primer resultado.
@@ -1651,6 +1698,7 @@ struct RenderScene {
     layout: Arc<Scene>,
     size: (u32, u32),
     frames: HashMap<usize, RenderInput>,
+    covers: Vec<Cover>,
     /// Final (ms UNIX) y segundos visibles en la última comprobación.
     clocks: Vec<(u64, u64)>,
     /// Se ve un texto en movimiento: cambia en cada frame.
@@ -1668,6 +1716,13 @@ impl RenderScene {
             s.visible && matches!(s.kind, SourceKind::Color { .. }) && s.opacity >= 1.0
                 && s.x <= 0.0 && s.y <= 0.0 && s.x + s.w >= w && s.y + s.h >= h
         });
+        let is_screen = |s: &Source| matches!(s.kind, SourceKind::Display { .. } | SourceKind::Window { .. });
+        let covers: Vec<Cover> = match layout.sources.iter().position(|s| s.visible && is_screen(s)) {
+            Some(lowest) => layout.sources.iter().enumerate().skip(lowest + 1)
+                .filter_map(|(i, s)| Cover::new(i, s, slots))
+                .collect(),
+            None => Vec::new(),
+        };
         let mut frames = HashMap::new();
         let mut clocks = Vec::new();
         let mut moving = false;
@@ -1675,7 +1730,8 @@ impl RenderScene {
             if !source.visible || source.w < 1.0 || source.h < 1.0 || source.opacity <= 0.001 {
                 continue;
             }
-            let covered = background.is_some_and(|bg| i < bg);
+            let covered = background.is_some_and(|bg| i < bg)
+                || (is_screen(source) && covers.iter().any(|cover| cover.index > i && cover.hides(source, (w, h))));
             let outside = source.x >= w || source.y >= h || source.x + source.w <= 0.0 || source.y + source.h <= 0.0;
             if let Some(key) = CaptureKey::for_source(&source.kind)
                 && let Some(mut slot) = slots.get(&key).cloned()
@@ -1698,7 +1754,13 @@ impl RenderScene {
             }
             moving |= !covered && !outside && matches!(&source.kind, SourceKind::Ticker(ticker) if ticker.is_moving());
         }
-        Self { original: original.clone(), layout, size, frames, clocks, moving }
+        Self { original: original.clone(), layout, size, frames, covers, clocks, moving }
+    }
+
+    /// Ha llegado la primera imagen de lo que puede tapar una captura, o ha
+    /// cambiado de tamaño: hay que volver a resolver la escena.
+    fn stale(&self) -> bool {
+        self.covers.iter().any(|cover| Cover::opaque_size(&cover.slot) != cover.size)
     }
 
     fn changed(&mut self, now_ms: u64) -> bool {
@@ -2054,14 +2116,17 @@ fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
                 };
                 let comp = &mut comps[i];
                 comp.set_canvas(size.0, size.1);
-                let refresh = slots_changed || scenes[i].as_ref().is_none_or(|s| s.size != size || !Arc::ptr_eq(&s.original, &scene));
+                let refresh = slots_changed
+                    || scenes[i].as_ref().is_none_or(|s| s.size != size || !Arc::ptr_eq(&s.original, &scene) || s.stale());
                 if refresh {
                     scenes[i] = Some(RenderScene::resolve(&scene, canvas, size, &last_slots));
                 }
                 let shown = scenes[i].as_mut().unwrap();
                 let inputs_changed = shown.changed(wall_ms);
                 let from = transition.as_ref().map(|(from, t, kind)| {
-                    if slots_changed || outgoing[i].as_ref().is_none_or(|s| s.size != size || !Arc::ptr_eq(&s.original, from)) {
+                    if slots_changed
+                        || outgoing[i].as_ref().is_none_or(|s| s.size != size || !Arc::ptr_eq(&s.original, from) || s.stale())
+                    {
                         outgoing[i] = Some(RenderScene::resolve(from, canvas, size, &last_slots));
                     }
                     (outgoing[i].as_ref().unwrap(), *t, *kind)
@@ -2520,6 +2585,121 @@ fn covered_capture_only_invalidates_on_resize_and_resumes_on_reveal() {
     raw.publish(frame(24));
     assert!(render.changed(0), "la transparencia vuelve a mostrar la captura");
     assert_eq!(raw.video_users.load(Ordering::Relaxed), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn a_screen_behind_a_camera_is_captured_only_when_something_of_it_shows() {
+    use super::sys::{BufferPool, ColorMatrix, PixelBuffer};
+    use objc2_core_video::{kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange};
+
+    let size = (1920, 1080);
+    let frame = |w, h, format| -> PixelBuffer { BufferPool::new(w, h, format, ColorMatrix::Bt709).unwrap().next().unwrap() };
+    let nv12 = |w, h| frame(w, h, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+    let mut scene = Scene::new("Cámara sobre pantalla");
+    scene.sources.push(Source::new("Pantalla", SourceKind::Window { window_id: 1, title: String::new() }, size));
+    scene.sources.push(Source::new("Cámara", SourceKind::Camera { device_id: "1".into() }, size));
+    scene.sources[1].set_rect((0.0, 0.0, 1920.0, 1080.0));
+    // ¿Se usan los píxeles de la pantalla con la cámara enseñando `image`?
+    let used_in = |scene: &Scene, canvas: Canvas, size: (u32, u32), image: Option<PixelBuffer>| {
+        let (screen, camera) = (Arc::<FrameSlot>::default(), Arc::<FrameSlot>::default());
+        if let Some(image) = image {
+            camera.publish(image);
+        }
+        let slots = HashMap::from([
+            (CaptureKey::Window(1), CaptureSlot { raw: screen.clone(), mask: None }),
+            (CaptureKey::Camera("1".into()), CaptureSlot { raw: camera.clone(), mask: None }),
+        ]);
+        let _render = RenderScene::resolve(&Arc::new(scene.clone()), canvas, size, &slots);
+        assert!(!scene.sources[1].visible || camera.video_users.load(Ordering::Relaxed) == 1, "la cámara se ve siempre");
+        screen.video_users.load(Ordering::Relaxed) == 1
+    };
+    let used = |scene: &Scene, image| used_in(scene, Canvas::Main, size, image);
+    let full = || Some(nv12(1920, 1080));
+    assert!(!used(&scene, full()), "tapada del todo");
+    assert!(!used(&scene, Some(nv12(640, 360))), "la imagen se amplía hasta su rectángulo");
+    assert!(used(&scene, None), "la cámara aún no da imagen");
+    assert!(used(&scene, Some(frame(1920, 1080, kCVPixelFormatType_32BGRA))), "puede tener transparencia");
+    assert!(used(&scene, Some(nv12(1440, 1080))), "una cámara 4:3 deja bandas a los lados");
+
+    let with = |change: &dyn Fn(&mut Scene)| {
+        let mut scene = scene.clone();
+        change(&mut scene);
+        scene
+    };
+    let reveals: [(&str, &dyn Fn(&mut Scene)); 9] = [
+        ("translúcida", &|s| s.sources[1].opacity = 0.99),
+        ("oculta", &|s| s.sources[1].visible = false),
+        ("sin fondo", &|s| s.sources[1].effects.remove_background = true),
+        ("redondeada", &|s| s.sources[1].effects.mask = Mask::Rounded),
+        ("círculo", &|s| s.sources[1].effects.mask = Mask::Circle),
+        ("con borde", &|s| s.sources[1].effects.border_width = 4.0),
+        ("desplazada", &|s| s.sources[1].x = 1.0),
+        ("recortada", &|s| s.sources[1].crop.left = 200.0),
+        ("detrás", &|s| s.sources.swap(0, 1)),
+    ];
+    for (what, change) in reveals {
+        assert!(used(&with(change), full()), "{what}");
+    }
+    // Sólo cuenta lo que se ve de la pantalla dentro del lienzo.
+    let corner = with(&|s| {
+        s.sources[0].set_rect((1500.0, 700.0, 900.0, 900.0));
+        s.sources[1].set_rect((1280.0, 720.0, 640.0, 360.0));
+    });
+    assert!(used(&corner, full()), "asoman 20 px por arriba");
+    let corner = with(&|s| {
+        s.sources[0].set_rect((1500.0, 730.0, 900.0, 900.0));
+        s.sources[1].set_rect((1280.0, 720.0, 640.0, 360.0));
+    });
+    assert!(!used(&corner, full()));
+    let shadow = with(&|s| {
+        s.sources[0].set_rect((1500.0, 730.0, 900.0, 900.0));
+        s.sources[0].effects.shadow = true;
+        s.sources[1].set_rect((1280.0, 720.0, 640.0, 360.0));
+    });
+    assert!(used(&shadow, full()), "su sombra asoma");
+    // En el vertical decide su propia composición.
+    let mut vertical = scene.clone();
+    let mut layout = vertical.sources[0].layout(Canvas::Vertical);
+    (layout.x, layout.y, layout.w, layout.h, layout.visible) = (0.0, 656.0, 1080.0, 608.0, true);
+    vertical.sources[0].set_layout(Canvas::Vertical, layout);
+    (layout.x, layout.y, layout.w, layout.h) = (-1150.0, 0.0, 3379.0, 1902.0);
+    vertical.sources[1].set_layout(Canvas::Vertical, layout);
+    assert!(!used_in(&vertical, Canvas::Vertical, (1080, 1920), full()));
+    layout.y = 700.0;
+    vertical.sources[1].set_layout(Canvas::Vertical, layout);
+    assert!(used_in(&vertical, Canvas::Vertical, (1080, 1920), full()));
+}
+
+#[cfg(test)]
+#[test]
+fn a_covered_screen_is_checked_again_when_the_camera_image_changes_shape() {
+    use super::sys::{BufferPool, ColorMatrix};
+    use objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+
+    let size = (1280, 720);
+    let frame = |w, h| {
+        BufferPool::new(w, h, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, ColorMatrix::Bt709).unwrap().next().unwrap()
+    };
+    let mut scene = Scene::new("Cámara sobre pantalla");
+    let camera = SourceKind::Camera { device_id: "1".into() };
+    scene.sources.push(Source::new("Cámara al fondo", camera.clone(), size));
+    scene.sources.push(Source::new("Pantalla", SourceKind::Window { window_id: 1, title: String::new() }, size));
+    let slot = Arc::<FrameSlot>::default();
+    let slots = HashMap::from([(CaptureKey::Camera("1".into()), CaptureSlot { raw: slot.clone(), mask: None })]);
+    let below = RenderScene::resolve(&Arc::new(scene.clone()), Canvas::Main, size, &slots);
+    slot.publish(frame(1280, 720));
+    assert!(!below.stale(), "no tapa nada");
+    scene.sources.push(Source::new("Cámara", camera, size));
+    scene.sources[2].set_rect((0.0, 0.0, 1280.0, 720.0));
+    let resolve = || RenderScene::resolve(&Arc::new(scene.clone()), Canvas::Main, size, &slots);
+    let render = resolve();
+    assert!(!render.stale());
+    slot.publish(frame(1280, 720));
+    assert!(!render.stale(), "mismo tamaño");
+    slot.publish(frame(640, 480));
+    assert!(render.stale());
+    assert!(!resolve().stale());
 }
 
 #[cfg(test)]

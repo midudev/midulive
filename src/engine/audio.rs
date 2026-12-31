@@ -75,6 +75,8 @@ pub struct AudioInput {
     peak: PeakMeter,
     /// Marca de tiempo (ns) del último push; para saber si la entrada está viva.
     last_push_ns: AtomicU64,
+    /// Hasta cuándo (ns) es normal que no llegue nada (ver `set_resting`).
+    resting_until_ns: AtomicU64,
     /// Micrófono: si sólo llega señal por un canal, se oye por los dos.
     fix_one_sided: bool,
     /// Paso alto y compresor (ver `voice`), antes del volumen.
@@ -91,6 +93,9 @@ pub struct AudioInput {
     clip_log: Mutex<(u64, u32)>,
 }
 
+/// Lo que puede tardar en sonar una captura que se reanuda (unos auriculares
+/// Bluetooth, un par de segundos).
+const RESUME_GRACE_NS: u64 = 3_000_000_000;
 /// Tiempo que el mezclador muestra el aviso de saturación tras un recorte.
 const CLIP_HOLD_NS: u64 = 3_000_000_000;
 /// Como mucho un aviso de saturación por minuto en el registro.
@@ -253,6 +258,7 @@ impl Default for AudioInput {
             muted: AtomicBool::new(false),
             peak: PeakMeter::default(),
             last_push_ns: AtomicU64::new(0),
+            resting_until_ns: AtomicU64::new(0),
             fix_one_sided: false,
             voice_processing: AtomicBool::new(false),
             detect_clips: false,
@@ -348,11 +354,20 @@ impl AudioInput {
     }
 
     pub fn is_live(&self) -> bool {
+        let now = super::sys::now_ns();
         let last = self.last_push_ns.load(Ordering::Relaxed);
-        last != 0 && super::sys::now_ns().saturating_sub(last) < 500_000_000
+        (last != 0 && now.saturating_sub(last) < 500_000_000) || now < self.resting_until_ns.load(Ordering::Relaxed)
+    }
+
+    /// La captura se ha parado a propósito, o acaba de reanudarse: que aún no
+    /// llegue nada no significa que el dispositivo no dé señal.
+    pub fn set_resting(&self, resting: bool) {
+        let until = if resting { u64::MAX } else { super::sys::now_ns() + RESUME_GRACE_NS };
+        self.resting_until_ns.store(until, Ordering::Relaxed);
     }
 
     pub fn clear(&self) {
+        self.resting_until_ns.store(0, Ordering::Relaxed);
         self.resampled.store(false, Ordering::Relaxed);
         *self.resampler.lock() = Resampler::default();
         let mut buf = self.buf.lock();
@@ -473,6 +488,7 @@ impl AudioInput {
             }
         }
         self.last_push_ns.store(super::sys::now_ns(), Ordering::Relaxed);
+        self.resting_until_ns.store(0, Ordering::Relaxed);
     }
 
     fn push_with(&self, frames: usize, at: Option<Instant>, sample: impl Fn(usize) -> [f32; 2]) {

@@ -131,7 +131,7 @@ impl PeriodicGaps {
 #[derive(Default)]
 struct ScreenHealth {
     /// Última llamada (`sys::now_ns`), traiga imagen o no: con la pantalla
-    /// quieta sigue llamando a cada intervalo sin imagen.
+    /// quieta llama a cada intervalo sin imagen, hasta que se calla (ver `Probe`).
     alive: AtomicU64,
     /// Último paquete con sonido (`sys::now_ns`).
     heard: AtomicU64,
@@ -605,9 +605,29 @@ fn build_stream(
     ScreenStream::build(content, &target.stream_target(content)?, options, sink)
 }
 
-/// Mantiene una imagen reciente de las otras escenas durante el directo.
+/// Mantiene una imagen reciente de las otras escenas durante el directo y de lo
+/// que otra fuente tapa del todo.
 fn screen_fps(fps: u32, active: bool, standby: bool) -> u32 {
     if !active { 1 } else if standby { fps.min(5) } else { fps }
+}
+
+/// Nadie ha dibujado una captura en este tiempo: está tapada. Da margen a que se
+/// abra y se resuelva la escena.
+const COVERED_AFTER: Duration = Duration::from_secs(1);
+
+/// Desde cuándo no se cumple algo que se comprueba de vez en cuando.
+#[derive(Default)]
+struct Idle(Option<Instant>);
+
+impl Idle {
+    /// Tiempo seguido sin `in_use` hasta `now`.
+    fn update(&mut self, in_use: bool, now: Instant) -> Duration {
+        if in_use {
+            self.0 = None;
+            return Duration::ZERO;
+        }
+        now.saturating_duration_since(*self.0.get_or_insert(now))
+    }
 }
 
 #[test]
@@ -623,8 +643,63 @@ fn frame_interval(fps: u32) -> CMTime {
 }
 
 /// Sin ninguna llamada de ScreenCaptureKit (ni siquiera sin imagen) durante
-/// este tiempo, mientras se usan sus frames, la captura está colgada.
-const SCREEN_SILENCE: Duration = Duration::from_secs(3);
+/// este tiempo, mientras se usan sus frames, se le pregunta si sigue viva.
+const SCREEN_SILENCE: Duration = Duration::from_secs(2);
+/// Una captura sana contesta en unos 100 ms; si no lo hace, está colgada.
+const SCREEN_ANSWER: Duration = Duration::from_secs(1);
+
+/// Distingue una captura colgada de una pantalla quieta. Tras 300 muestras
+/// seguidas sin cambios (5 s a 60 fps) ScreenCaptureKit deja de llamar aunque
+/// esté sana, y reabrirla congelaría la imagen para nada. Cambiarle el intervalo
+/// la hace contestar; repetirle el que ya tiene, no.
+#[derive(Default)]
+struct Probe {
+    asked: Option<Instant>,
+    /// El intervalo en uso es el retocado.
+    nudged: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    /// Entrega, o aún puede contestar.
+    Fine,
+    /// Hay que cambiarle el intervalo (ver `Probe::interval`).
+    Ask,
+    Hung,
+}
+
+impl Probe {
+    fn check(&mut self, silent: Duration, now: Instant) -> Verdict {
+        if silent <= SCREEN_SILENCE {
+            self.asked = None;
+            return Verdict::Fine;
+        }
+        match self.asked {
+            None => {
+                self.asked = Some(now);
+                self.nudged = !self.nudged;
+                Verdict::Ask
+            }
+            Some(asked) if now.saturating_duration_since(asked) < SCREEN_ANSWER => Verdict::Fine,
+            Some(_) => Verdict::Hung,
+        }
+    }
+
+    /// El intervalo de `fps`, un 0,1 % más corto en preguntas alternas: siempre
+    /// distinto del anterior y nunca por debajo de la cadencia pedida.
+    fn interval(&self, fps: u32) -> CMTime {
+        let nominal = frame_interval(fps);
+        if !self.nudged {
+            return nominal;
+        }
+        CMTime { value: 999, timescale: nominal.timescale.saturating_mul(1000), ..nominal }
+    }
+
+    /// Se ha puesto el intervalo nominal de otra cadencia.
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
 
 /// Como mucho una reapertura por sonido roto cada minuto, por si no lo arregla.
 const TORN_REOPEN_INTERVAL: Duration = Duration::from_secs(60);
@@ -640,14 +715,15 @@ pub struct ScreenCapture {
 }
 
 impl ScreenCapture {
-    /// `active`: si alguien usa los frames; sin él (sólo audio) no se regula.
+    /// `active`: si alguien usa lo capturado (ver `IDLE_STOP`).
     pub fn start(
         target: ScreenTarget,
         slot: Option<Arc<FrameSlot>>,
         audio: Option<Arc<AudioInput>>,
         video: &VideoSettings,
-        active: Option<Arc<AtomicBool>>,
+        active: Arc<AtomicBool>,
     ) -> Self {
+        let audio_only = matches!(target, ScreenTarget::SystemAudio);
         let running = Arc::new(Mutex::new(None));
         let cancelled = Arc::new(AtomicBool::new(false));
         let (running2, cancelled2) = (running.clone(), cancelled.clone());
@@ -678,17 +754,21 @@ impl ScreenCapture {
                     }
                     let (tx, rx) = crossbeam_channel::bounded(1);
                     let (target2, slot2, audio2, cancelled3) = (target.clone(), slot.clone(), audio.clone(), cancelled2.clone());
-                    let cadence = || screen_fps(
-                        fps,
-                        active.as_ref().is_none_or(|a| a.load(Ordering::Relaxed)),
-                        slot.as_ref().is_some_and(|s| s.standby.load(Ordering::Relaxed)),
-                    );
+                    let mut unused = Idle::default();
+                    let mut cadence = || {
+                        let Some(slot) = slot.as_ref().filter(|_| !audio_only) else { return fps };
+                        let active = active.load(Ordering::Relaxed);
+                        // Sin nadie que la componga (ventana oculta) no cuenta como tapada.
+                        let drawn = !active || slot.video_users.load(Ordering::Relaxed) > 0;
+                        let covered = unused.update(drawn, Instant::now()) >= COVERED_AFTER;
+                        screen_fps(fps, active, covered || slot.standby.load(Ordering::Relaxed))
+                    };
                     let mut current_fps = cadence();
                     let interval = frame_interval(current_fps);
                     let health = Arc::new(ScreenHealth::default());
                     let health2 = health.clone();
                     static SCREEN_STALL: AtomicBool = AtomicBool::new(false);
-                    let stall_at = active.is_some().then(|| take_fault("screen-stall", &SCREEN_STALL)).flatten()
+                    let stall_at = (!audio_only).then(|| take_fault("screen-stall", &SCREEN_STALL)).flatten()
                         .map(|after| Instant::now() + after);
                     // Una ventana sola no enseña los avisos: sólo se ocultan al capturar
                     // la pantalla entera o el audio del sistema. Los procesos se miran
@@ -723,10 +803,13 @@ impl ScreenCapture {
                         let mut user_stopped = false;
                         // Hay que rehacer el filtro de los avisos: se reabre sin esperar.
                         let mut refilter = false;
+                        // Sólo audio: nadie lo usa desde hace rato.
+                        let (mut idle, mut resting) = (Idle::default(), false);
                         let mut ticks = 0u32;
+                        let mut probe = Probe::default();
                         let started_at = Instant::now();
                         static SCREEN_STOP: AtomicBool = AtomicBool::new(false);
-                        let simulated_stop = active.is_some().then(|| take_fault("screen-stop", &SCREEN_STOP)).flatten();
+                        let simulated_stop = (!audio_only).then(|| take_fault("screen-stop", &SCREEN_STOP)).flatten();
                         while !cancelled2.load(Ordering::Relaxed) {
                             std::thread::sleep(Duration::from_millis(100));
                             ticks = ticks.wrapping_add(1);
@@ -754,27 +837,46 @@ impl ScreenCapture {
                             // Colgada sin avisar (p. ej. `replayd` atascado): la imagen se
                             // quedaría congelada en el directo. Sólo mientras se usan los
                             // frames; parada a propósito por el usuario, no cuenta.
-                            let silent_ns = super::sys::now_ns().saturating_sub(health.alive.load(Ordering::Relaxed));
-                            if current_fps > 1 && !user_stopped && silent_ns > SCREEN_SILENCE.as_nanos() as u64 {
+                            let silent = Duration::from_nanos(super::sys::now_ns().saturating_sub(health.alive.load(Ordering::Relaxed)));
+                            if current_fps > 1 && !user_stopped {
                                 // Minimizada u oculta no entrega nada y, al volver, sigue sola:
                                 // sólo está colgada si ya se ve.
-                                if let ScreenTarget::Window(id) = &target
+                                if silent > SCREEN_SILENCE
+                                    && let ScreenTarget::Window(id) = &target
                                     && health.suspended.load(Ordering::Relaxed)
                                     && !window_on_screen(*id)
                                 {
                                     health.alive.fetch_max(super::sys::now_ns(), Ordering::Relaxed);
                                     continue;
                                 }
-                                if failed_reopens == 0 || failed_reopens.is_power_of_two() {
-                                    log::warn!(
-                                        "La captura de {target:?} no entrega nada desde hace {:.1} s; se vuelve a abrir",
-                                        silent_ns as f64 / 1e9,
-                                    );
+                                let verdict = if !audio_only {
+                                    probe.check(silent, Instant::now())
+                                } else if silent > SCREEN_SILENCE + SCREEN_ANSWER {
+                                    // El sonido llega siempre, aunque no suene nada: no hay que preguntar.
+                                    Verdict::Hung
+                                } else {
+                                    Verdict::Fine
+                                };
+                                match verdict {
+                                    Verdict::Fine => {}
+                                    Verdict::Ask => {
+                                        if let Some(running) = running2.lock().as_ref() {
+                                            running.set_frame_interval(probe.interval(current_fps));
+                                        }
+                                    }
+                                    Verdict::Hung => {
+                                        if failed_reopens == 0 || failed_reopens.is_power_of_two() {
+                                            log::warn!(
+                                                "La captura de {target:?} no entrega nada desde hace {:.1} s; se vuelve a abrir",
+                                                silent.as_secs_f64(),
+                                            );
+                                        }
+                                        if let Some(stream) = running2.lock().take() {
+                                            stream.stop();
+                                        }
+                                        break;
+                                    }
                                 }
-                                if let Some(stream) = running2.lock().take() {
-                                    stream.stop();
-                                }
-                                break;
                             }
                             // Reabrirla la vuelve a acompasar con el dispositivo: un
                             // segundo sin ese sonido en vez de oírse mal el resto del directo.
@@ -810,17 +912,44 @@ impl ScreenCapture {
                                     break;
                                 }
                             }
-                            if active.is_none() { continue; }
+                            if audio_only {
+                                if idle.update(active.load(Ordering::Relaxed), Instant::now()) >= IDLE_STOP {
+                                    if let Some(stream) = running2.lock().take() {
+                                        stream.stop();
+                                    }
+                                    resting = true;
+                                    break;
+                                }
+                                continue;
+                            }
                             let next_fps = cadence();
                             if next_fps == current_fps {
                                 continue;
                             }
                             current_fps = next_fps;
+                            probe.reset();
                             // Al acelerar, la cuenta empieza con el intervalo nuevo.
                             health.alive.fetch_max(super::sys::now_ns(), Ordering::Relaxed);
                             if let Some(running) = running2.lock().as_ref() {
                                 running.set_frame_interval(frame_interval(current_fps));
                             }
+                        }
+                        if resting {
+                            log::info!("Audio del sistema en pausa: nadie lo usa");
+                            if let Some(audio) = &audio {
+                                audio.set_resting(true);
+                            }
+                            while !active.load(Ordering::Relaxed) {
+                                if !super::sys::sleep_unless(&cancelled2, Duration::from_millis(100)) {
+                                    return;
+                                }
+                            }
+                            if let Some(audio) = &audio {
+                                audio.set_resting(false);
+                            }
+                            log::info!("Audio del sistema reanudado");
+                            (reopening, failed_reopens) = (false, 0);
+                            continue;
                         }
                         if cancelled2.load(Ordering::Relaxed) {
                             return;
@@ -870,9 +999,9 @@ pub struct AvCapture {
     seen: Arc<AtomicU64>,
     /// Cuándo terminó el intento de abrirla, saliera bien o no (0: aún no).
     settled: Arc<AtomicU64>,
-    /// Cámara parada a propósito porque nadie usa sus frames.
+    /// Parada a propósito porque nadie usa lo que captura.
     paused: Arc<AtomicBool>,
-    /// Serializa los arranques y paradas de la sesión (ver `CAMERA_IDLE_STOP`).
+    /// Serializa los arranques y paradas de la sesión (ver `IDLE_STOP`).
     switching: Arc<Mutex<()>>,
     /// uniqueID pedido; None = predeterminado del sistema.
     wanted: Option<String>,
@@ -880,15 +1009,16 @@ pub struct AvCapture {
 }
 
 impl AvCapture {
-    /// `active`: si alguien usa los frames (ver `CAMERA_IDLE_STOP`).
+    /// `active`: si alguien usa los frames (ver `IDLE_STOP`).
     /// `canvas`: alto y fps del lienzo (ver `platform::capture::CaptureSession::build`).
     pub fn camera(device_id: &str, slot: Arc<FrameSlot>, canvas: (u32, u32), active: Arc<AtomicBool>) -> Self {
         let device = Some(device_id.to_string()).filter(|s| !s.is_empty());
-        Self::start(true, Some(canvas), device, Some(slot), None, Some(active))
+        Self::start(true, Some(canvas), device, Some(slot), None, active)
     }
 
-    pub fn microphone(device_id: Option<&str>, input: Arc<AudioInput>) -> Self {
-        Self::start(false, None, device_id.map(str::to_string), None, Some(input), None)
+    /// `active`: si alguien usa el sonido (ver `IDLE_STOP`).
+    pub fn microphone(device_id: Option<&str>, input: Arc<AudioInput>, active: Arc<AtomicBool>) -> Self {
+        Self::start(false, None, device_id.map(str::to_string), None, Some(input), active)
     }
 
     fn start(
@@ -897,7 +1027,7 @@ impl AvCapture {
         device_id: Option<String>,
         slot: Option<Arc<FrameSlot>>,
         audio: Option<Arc<AudioInput>>,
-        active: Option<Arc<AtomicBool>>,
+        active: Arc<AtomicBool>,
     ) -> Self {
         let running = Arc::new(Mutex::new(None));
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -927,6 +1057,7 @@ impl AvCapture {
                 static MIC_STALL: AtomicBool = AtomicBool::new(false);
                 let stall = if video { take_fault("camera-stall", &CAMERA_STALL) } else { take_fault("mic-stall", &MIC_STALL) };
                 let stall_at = stall.map(|after| Instant::now() + after);
+                let input = audio.clone();
                 let sink = Arc::new(Sink { slot, audio, seen: Some(seen.clone()), cancelled: cancelled.clone(), stall_at, health: None });
                 let session = objc2::rc::autoreleasepool(|_| {
                     CaptureSession::build(
@@ -961,18 +1092,13 @@ impl AvCapture {
                     }
                     *guard = Some(session);
                 }
-                // Sigue a los consumidores: tras `CAMERA_IDLE_STOP` sin ellos se para
-                // la sesión y, en cuanto vuelven, se reanuda.
-                let Some(active) = active else { return };
-                let (mut idle_since, mut stopped) = (None::<std::time::Instant>, false);
+                // Sigue a los consumidores: tras `IDLE_STOP` sin ellos se para la
+                // sesión y, en cuanto vuelven, se reanuda.
+                let (mut idle, mut stopped) = (Idle::default(), false);
                 while !cancelled.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(100));
                     let in_use = active.load(Ordering::Relaxed);
-                    if in_use {
-                        idle_since = None;
-                    }
-                    let since = *idle_since.get_or_insert_with(std::time::Instant::now);
-                    let stop = !in_use && !stopped && since.elapsed() >= CAMERA_IDLE_STOP;
+                    let stop = idle.update(in_use, Instant::now()) >= IDLE_STOP && !stopped;
                     if !(stop || (in_use && stopped)) {
                         continue;
                     }
@@ -990,8 +1116,15 @@ impl AvCapture {
                         seen.store(super::sys::now_ns(), Ordering::Relaxed);
                         paused.store(false, Ordering::Relaxed);
                     }
+                    if let Some(input) = &input {
+                        input.set_resting(stop);
+                    }
                     stopped = stop;
-                    log::info!("Cámara {}", if stop { "detenida: nadie usa sus frames" } else { "reanudada" });
+                    log::info!(
+                        "{} en {}",
+                        if video { "Cámara" } else { "Micrófono" },
+                        if stop { "pausa: nadie usa lo que captura" } else { "marcha otra vez" }
+                    );
                 }
             });
         });
@@ -1056,11 +1189,12 @@ impl Drop for AvCapture {
     }
 }
 
-/// Tiempo seguido sin nadie que use los frames (ventana oculta y sin emisión
-/// ni grabación) tras el que se detiene la cámara. Cambiar de app un momento no
-/// la toca; con la app mucho rato en segundo plano deja de consumir (y se apaga
-/// su piloto). Al volver a usarse se reanuda sola.
-const CAMERA_IDLE_STOP: Duration = Duration::from_secs(30);
+/// Tiempo seguido sin nadie que use lo capturado (ventana oculta y sin emisión ni
+/// grabación) tras el que se detienen la cámara, el micro y el audio del sistema.
+/// Cambiar de app un momento no los toca; con la app mucho rato en segundo plano
+/// dejan de consumir, se apaga su piloto y el Mac puede dormirse (con un micro
+/// abierto, macOS no entra en reposo). Al volver a usarse se reanudan solos.
+const IDLE_STOP: Duration = Duration::from_secs(30);
 
 #[cfg(test)]
 mod tests {
@@ -1160,6 +1294,55 @@ mod tests {
         assert!(!offered(window("", 1512.0, 33.0, false)));
         assert!(!offered(window("Barra", 1512.0, 33.0, true)));
         assert!(!offered(platform::capture::Window { layer: 25, ..window("Menú", 300.0, 300.0, true) }));
+    }
+
+    #[test]
+    fn idle_time_counts_only_while_nobody_uses_the_capture() {
+        let (start, mut idle) = (Instant::now(), Idle::default());
+        let at = |s| start + Duration::from_secs(s);
+        assert_eq!(idle.update(true, at(0)), Duration::ZERO);
+        assert_eq!(idle.update(false, at(5)), Duration::ZERO, "empieza a contar");
+        assert_eq!(idle.update(false, at(20)), Duration::from_secs(15));
+        assert_eq!(idle.update(true, at(21)), Duration::ZERO);
+        assert_eq!(idle.update(false, at(60)), Duration::ZERO, "vuelve a empezar");
+        assert!(idle.update(false, at(90)) >= IDLE_STOP);
+    }
+
+    #[test]
+    fn a_still_screen_is_asked_before_calling_it_hung() {
+        let ms = Duration::from_millis;
+        let (start, mut probe) = (Instant::now(), Probe::default());
+        assert_eq!(probe.check(ms(100), start), Verdict::Fine);
+        assert_eq!(probe.check(ms(2_050), start), Verdict::Ask);
+        assert_eq!(probe.check(ms(2_150), start + ms(100)), Verdict::Fine, "aún puede contestar");
+        // Contesta: la próxima vez que se calle se le vuelve a preguntar.
+        assert_eq!(probe.check(ms(50), start + ms(200)), Verdict::Fine);
+        assert_eq!(probe.check(ms(2_050), start + ms(9_000)), Verdict::Ask);
+        // No contesta.
+        assert_eq!(probe.check(ms(2_950), start + ms(9_900)), Verdict::Fine);
+        assert_eq!(probe.check(ms(3_050), start + ms(10_000)), Verdict::Hung);
+    }
+
+    #[test]
+    fn each_question_changes_the_interval_without_slowing_the_capture() {
+        let seconds = |time: CMTime| time.value as f64 / f64::from(time.timescale);
+        for fps in [1, 3, 5, 30, 60, 120] {
+            let (mut probe, nominal) = (Probe::default(), seconds(frame_interval(fps)));
+            let mut current = nominal;
+            for question in 0..4 {
+                let now = Instant::now();
+                assert_eq!(probe.check(Duration::from_secs(3), now), Verdict::Ask);
+                let next = seconds(probe.interval(fps));
+                assert_ne!(next, current, "pregunta {question} a {fps} fps");
+                assert!(next <= nominal && next > nominal * 0.998);
+                current = next;
+                probe.check(Duration::ZERO, now);
+            }
+            // Con otra cadencia se parte de su intervalo nominal.
+            probe.check(Duration::from_secs(3), Instant::now());
+            probe.reset();
+            assert_eq!(seconds(probe.interval(fps)), nominal);
+        }
     }
 
     #[test]
