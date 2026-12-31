@@ -22,6 +22,9 @@ mod twitch_alerts;
 /// Mensajes que se conservan (los más antiguos se descartan).
 const MAX_LINES: usize = 500;
 const EVENT_BATCH: usize = 64;
+/// Lo que se juntan los eventos que llegan detrás de una tanda: cada una repinta
+/// la ventana entera, y en un chat animado llegarían de uno en uno.
+const BATCH_GAP: Duration = Duration::from_millis(100);
 /// Mensajes de cada plataforma que reciben las fuentes «Chat»: más de los que caben.
 const FEED_LINES: usize = 50;
 
@@ -39,8 +42,9 @@ pub(super) fn events<T>() -> (async_channel::Sender<T>, async_channel::Receiver<
 }
 
 /// Pasa al panel los eventos de `rx` en tandas de hasta `EVENT_BATCH` mientras
-/// `alive` diga que la sesión es la misma. Tras una tanda llena espera un
-/// fotograma: durante una raid la interfaz sigue pintando.
+/// `alive` diga que la sesión es la misma. El primero llega al momento y los de
+/// detrás, juntos cada `BATCH_GAP`. Tras una tanda llena sólo espera un fotograma:
+/// durante una raid no se retrasa y la interfaz sigue pintando.
 pub(super) fn forward_events<T: 'static, E: 'static>(
     rx: async_channel::Receiver<E>,
     cx: &mut Context<T>,
@@ -66,9 +70,8 @@ pub(super) fn forward_events<T: 'static, E: 'static>(
             if !delivered {
                 break;
             }
-            if full {
-                cx.background_executor().timer(Duration::from_millis(16)).await;
-            }
+            let pause = if full { Duration::from_millis(16) } else { BATCH_GAP };
+            cx.background_executor().timer(pause).await;
         }
     })
     .detach();
@@ -145,10 +148,17 @@ impl Message {
 /// Imagen de un emoji.
 enum Picture {
     Loading,
+    Ready(Arc<Image>, PictureUse),
+    Failed,
+}
+
+#[derive(Default)]
+struct PictureUse {
     /// GPUI conserva los bytes. Sólo las tarjetas en uso necesitan una
     /// segunda copia, compartida mientras la referencia débil siga viva.
-    Ready(Arc<Image>, std::cell::RefCell<Option<std::sync::Weak<Vec<u8>>>>),
-    Failed,
+    bytes: std::cell::RefCell<Option<std::sync::Weak<Vec<u8>>>>,
+    /// El panel la ha pintado: GPUI la tiene decodificada y en la GPU.
+    painted: std::cell::Cell<bool>,
 }
 
 impl Picture {
@@ -156,8 +166,8 @@ impl Picture {
         match self {
             Self::Loading => Some(Arc::default()),
             Self::Failed => None,
-            Self::Ready(image, weak) => {
-                let mut weak = weak.borrow_mut();
+            Self::Ready(image, used) => {
+                let mut weak = used.bytes.borrow_mut();
                 if let Some(bytes) = weak.as_ref().and_then(std::sync::Weak::upgrade) {
                     return Some(bytes);
                 }
@@ -171,6 +181,24 @@ impl Picture {
 
 const IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const IMAGE_COUNT: usize = 512;
+/// Lo que espera la textura de una imagen descartada: el panel ya se ha
+/// repintado sin ella.
+const TEXTURE_LINGER: Duration = Duration::from_secs(1);
+
+/// Suelta lo que GPUI guarda de una imagen pintada: lo decodificado y su
+/// textura, que no libera por su cuenta.
+fn forget_image(image: Arc<Image>, cx: &mut App) {
+    let decoded = cx.windows().first().and_then(|window| {
+        window.update(cx, |_, window, cx| image.clone().get_render_image(window, cx)).ok().flatten()
+    });
+    image.remove_asset(cx);
+    let Some(decoded) = decoded else { return };
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(TEXTURE_LINGER).await;
+        cx.update(|cx| cx.drop_image(decoded, None));
+    })
+    .detach();
+}
 
 enum CachedFile {
     Emote(String),
@@ -392,8 +420,17 @@ impl Chat {
             match key {
                 CachedFile::Avatar(author) => { self.avatars.remove(&author); }
                 CachedFile::Emote(url) => {
-                    if let Some(Picture::Ready(image, _)) = self.pictures.remove(&url) {
-                        image.remove_asset(cx);
+                    if let Some(Picture::Ready(image, used)) = self.pictures.remove(&url) {
+                        if used.painted.get() {
+                            // GPUI guarda juntas las imágenes iguales: si queda otra, la hereda.
+                            match self.pictures.values().find_map(|p| match p {
+                                Picture::Ready(other, used) if other.id == image.id => Some(used),
+                                _ => None,
+                            }) {
+                                Some(other) => other.painted.set(true),
+                                None => forget_image(image, cx),
+                            }
+                        }
                         if self.lines.iter().any(|l| matches!(&l.line, Line::Message(m) if m.emotes.iter().any(|e| e.url == url))) {
                             self.dirty_emotes.insert(url);
                             remeasure = true;
@@ -806,7 +843,8 @@ fn rich_text(chat: &Chat, name: Option<Div>, pieces: Vec<(Piece<'_>, bool)>, act
                 })
                 .into_any_element(),
             Piece::Emote(code, url) => match chat.pictures.get(url) {
-                Some(Picture::Ready(image, _)) => {
+                Some(Picture::Ready(image, used)) => {
+                    used.painted.set(true);
                     img(image.clone()).size(emote_size).object_fit(ObjectFit::Contain).into_any_element()
                 }
                 Some(Picture::Loading) => div().size(emote_size).into_any_element(),
@@ -1013,6 +1051,36 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn events_that_arrive_close_together_repaint_once(cx: &mut TestAppContext) {
+        struct Panel(Vec<usize>);
+        let (tx, rx) = events::<usize>();
+        let panel = cx.new(|cx| {
+            forward_events(rx, cx, |_| true, |this: &mut Panel, events, _| this.0.push(events.len()));
+            Panel(Vec::new())
+        });
+        let send = |n: usize, cx: &mut TestAppContext| {
+            (0..n).for_each(|i| tx.try_send(i).unwrap());
+            cx.run_until_parked();
+        };
+        let batches = |cx: &mut TestAppContext| panel.read_with(cx, |panel, _| panel.0.clone());
+        // El primero, al momento; los de detrás, juntos.
+        send(1, cx);
+        assert_eq!(batches(cx), [1]);
+        (0..3).for_each(|_| send(1, cx));
+        assert_eq!(batches(cx), [1]);
+        cx.executor().advance_clock(BATCH_GAP);
+        cx.run_until_parked();
+        assert_eq!(batches(cx), [1, 3]);
+        // En una raid no se acumulan: tras una tanda llena sólo espera un fotograma.
+        cx.executor().advance_clock(BATCH_GAP);
+        send(EVENT_BATCH + 5, cx);
+        assert_eq!(batches(cx), [1, 3, EVENT_BATCH]);
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.run_until_parked();
+        assert_eq!(batches(cx), [1, 3, EVENT_BATCH, 5]);
+    }
+
+    #[gpui_kit::test]
     fn feed_reuses_messages_and_recovers_after_being_hidden(cx: &mut TestAppContext) {
         let (_, main) = crate::ui::ui_tests::open(cx);
         let chat = main.read_with(cx, |m, _| m.chat.clone());
@@ -1098,6 +1166,73 @@ mod tests {
             assert_eq!(chat.avatars.len(), 4);
             assert!(chat.cached_bytes <= IMAGE_BYTES);
         });
+    }
+
+    #[gpui_kit::test]
+    fn a_discarded_emote_leaves_the_gpu_unless_another_one_shares_its_image(cx: &mut TestAppContext) {
+        use crate::ui::test_support::{drawer, open_shell, test_config};
+        let mut config = test_config("chat-gpu-test");
+        config.ui.twitch_panel = true;
+        config.twitch = Some(crate::config::TwitchAccount {
+            user_id: "1".into(),
+            login: "midudev".into(),
+            display_name: "midudev".into(),
+            access_token: "a".into(),
+            refresh_token: "r".into(),
+        });
+        let (handle, shell) = open_shell(cx, config, None);
+        let draw = drawer(handle);
+        let main = shell.read_with(cx, |s, _| s.main().clone());
+        let chat = main.read_with(cx, |m, _| m.chat.clone());
+        let image = |bytes: &[u8]| Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()));
+        let (twitch, youtube) = (
+            image(include_bytes!("../../resources/platforms/twitch.png")),
+            image(include_bytes!("../../resources/platforms/youtube.png")),
+        );
+        chat.update(cx, |chat, cx| {
+            // «copia» llega en otra dirección con los mismos bytes que «a» y no se pinta.
+            for (url, image) in [("a", &twitch), ("copia", &twitch), ("b", &youtube)] {
+                let image = Arc::new(Image::clone(image));
+                chat.pictures.insert(url.into(), Picture::Ready(image, Default::default()));
+            }
+            let mut line = message(Vec::new(), None);
+            line.text = "ab".into();
+            line.emotes = [(0..1, "a"), (1..2, "b")].map(|(range, url)| Emote { range, url: url.into() }).into();
+            chat.push(Line::Message(line), cx);
+        });
+        draw(cx);
+        cx.run_until_parked();
+        draw(cx);
+        let decoded = cx.update_window(handle, |_, window, cx| {
+            [&twitch, &youtube].map(|image| image.clone().get_render_image(window, cx).expect("emoji decodificado"))
+        }).unwrap();
+        let in_gpu = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, _| [0, 1].map(|i| window.has_image_atlas_entry(&decoded[i]))).unwrap()
+        };
+        assert_eq!(in_gpu(cx), [true, true]);
+        let linger = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            draw(cx);
+            cx.executor().advance_clock(TEXTURE_LINGER);
+            cx.run_until_parked();
+            draw(cx);
+        };
+        chat.update(cx, |chat, cx| {
+            chat.cache_file(CachedFile::Emote("a".into()), IMAGE_BYTES, cx);
+            chat.cache_file(CachedFile::Emote("copia".into()), 1, cx);
+            assert!(!chat.pictures.contains_key("a"));
+        });
+        linger(cx);
+        assert_eq!(in_gpu(cx), [true, true], "su imagen es también la de «copia»");
+        chat.update(cx, |chat, cx| {
+            chat.cache_file(CachedFile::Emote("b".into()), 1, cx);
+            chat.cache_file(CachedFile::Avatar("ana".into()), IMAGE_BYTES, cx);
+            assert!(chat.pictures.is_empty());
+        });
+        assert_eq!(in_gpu(cx), [true, true], "el fotograma anterior aún puede repetirse");
+        linger(cx);
+        assert_eq!(in_gpu(cx), [false, false]);
+        main.update(cx, |m, _| m.engine.shutdown());
     }
 
     #[test]
