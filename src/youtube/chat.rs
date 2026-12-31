@@ -33,6 +33,9 @@ const REFIND_EVERY: Duration = Duration::from_secs(30);
 /// …durante los primeros minutos; después, de vez en cuando.
 const REFIND_WINDOW: Duration = Duration::from_secs(5 * 60);
 const REFIND_LATER: Duration = Duration::from_secs(5 * 60);
+/// Los avisos de la interfaz despiertan al hilo; esto sólo cubre que se quede
+/// sin nadie que lea sus eventos.
+const CHECK_EVERY: Duration = Duration::from_secs(30);
 
 /// Cuota diaria por defecto de un proyecto de la API de YouTube (unidades).
 /// Leer el chat cuesta 5; sondear cada 4 s la agotaría en unas 2 horas y el
@@ -131,21 +134,30 @@ pub enum Event {
     Viewers(Option<u64>),
 }
 
+/// Lo que la interfaz le pasa al hilo del chat.
+enum Request {
+    Send(String),
+    /// Despierta para mirar `look_now`.
+    Wake,
+}
+
 pub struct ChatHandle {
-    outgoing: Sender<String>,
+    outgoing: Sender<Request>,
     stop: Arc<AtomicBool>,
     look_now: Arc<AtomicBool>,
 }
 
 impl ChatHandle {
     pub fn send(&self, text: String) -> bool {
-        self.outgoing.try_send(text).is_ok()
+        self.outgoing.try_send(Request::Send(text)).is_ok()
     }
 
     /// Acaba de empezar una emisión: se busca el directo ya, sin esperar al
     /// ritmo lento de cuando lleva mucho rato sin haber ninguno.
     pub fn look_now(&self) {
-        self.look_now.store(true, Ordering::Relaxed);
+        self.look_now.store(true, Ordering::Release);
+        // Con la cola llena el hilo no duerme, y lo verá al vaciarla.
+        let _ = self.outgoing.try_send(Request::Wake);
     }
 }
 
@@ -199,7 +211,7 @@ impl Seen {
 struct Poller {
     client: Arc<Client>,
     events: async_channel::Sender<Event>,
-    outgoing: Receiver<String>,
+    outgoing: Receiver<Request>,
     stop: Arc<AtomicBool>,
     seen: Seen,
     /// Se informó de un error: el siguiente sondeo que funcione vuelve a
@@ -257,20 +269,16 @@ impl Poller {
             if self.stopped() {
                 return Wait::Stop;
             }
-            if honor_nudge && self.look_now.swap(false, Ordering::Relaxed) {
+            if honor_nudge && self.look_now.swap(false, Ordering::Acquire) {
                 return Wait::Nudged;
             }
-            while let Ok(text) = self.outgoing.try_recv() {
-                self.send(live_chat_ids, &text);
-            }
             let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Wait::Elapsed;
-            }
-            // Duerme hasta el siguiente envío (o hasta que se suelte el ChatHandle);
-            // como mucho un segundo, para notar también que la UI cerró los eventos.
-            match self.outgoing.recv_timeout(left.min(Duration::from_secs(1))) {
-                Ok(text) => self.send(live_chat_ids, &text),
+            // Duerme hasta el siguiente envío o aviso (o hasta que se suelte el
+            // ChatHandle). Sin tiempo ya, sólo recoge lo que hubiera en la cola.
+            match self.outgoing.recv_timeout(left.min(CHECK_EVERY)) {
+                Ok(Request::Send(text)) => self.send(live_chat_ids, &text),
+                Ok(Request::Wake) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) if left.is_zero() => return Wait::Elapsed,
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return Wait::Stop,
             }
@@ -639,5 +647,51 @@ mod tests {
         assert!(seen.insert("a"));
         assert!(!seen.insert("a"));
         assert!(seen.insert(""));
+    }
+
+    /// La interfaz despierta al hilo en mitad de una espera larga; en las pausas
+    /// que no se cortan (cuota agotada) el aviso queda para la siguiente.
+    #[test]
+    fn requests_wake_the_thread_from_a_long_wait() {
+        let (outgoing, rx) = crossbeam_channel::bounded(4);
+        let handle = ChatHandle { outgoing, stop: Arc::default(), look_now: Arc::default() };
+        let (events, shown) = async_channel::unbounded();
+        let mut poller = Poller {
+            client: Arc::new(Client::new(String::new(), None, String::new(), String::new())),
+            events,
+            outgoing: rx,
+            stop: handle.stop.clone(),
+            look_now: handle.look_now.clone(),
+            seen: Seen::default(),
+            errored: false,
+            quota: Quota::new(Instant::now()),
+        };
+        let long = Duration::from_secs(120);
+        let start = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                handle.look_now();
+            });
+            assert!(matches!(poller.wait(long, &[]), Wait::Nudged));
+        });
+
+        handle.look_now();
+        assert!(matches!(poller.wait_inner(Duration::from_millis(20), &[], false), Wait::Elapsed));
+        assert!(matches!(poller.wait(long, &[]), Wait::Nudged));
+
+        // Un mensaje en la cola se atiende aunque ya no quede espera.
+        assert!(handle.send("hola".into()));
+        assert!(matches!(poller.wait(Duration::ZERO, &[]), Wait::Elapsed));
+        assert!(matches!(shown.try_recv(), Ok(Event::SendFailed(_))));
+
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                drop(handle);
+            });
+            assert!(matches!(poller.wait(long, &[]), Wait::Stop));
+        });
+        assert!(start.elapsed() < Duration::from_secs(60));
     }
 }
