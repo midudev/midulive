@@ -1,22 +1,31 @@
-//! WebKit: página web en una ventana fuera de pantalla con instantáneas.
+//! WebKit: página web en una ventana fuera de pantalla. Su imagen se toma con
+//! instantáneas o tal y como ya la tiene compuesta macOS (`LiveView`).
 //! Todo en el hilo principal (los tipos de AppKit/WebKit no son `Send`).
 
+use crate::cv::PixelBufferMut;
 use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSImage, NSWindow, NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask,
+    NSBackingStoreType, NSColor, NSColorSpace, NSImage, NSWindow, NSWindowCollectionBehavior, NSWindowSharingType,
+    NSWindowStyleMask,
 };
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_core_graphics::CGImage;
+use objc2_core_foundation::{CFGetTypeID, CFRetained, CFType, CFTypeID, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{CGColor, CGImage};
+use objc2_core_video::CVPixelBufferGetIOSurface;
 use objc2_foundation::{NSError, NSNumber, NSObjectNSKeyValueCoding, NSString, NSURL, NSURLRequest, ns_string};
+use objc2_io_surface::IOSurfaceRef;
+use objc2_quartz_core::{CALayer, CATransform3D};
 use objc2_web_kit::{
     WKAudiovisualMediaTypes, WKInactiveSchedulingPolicy, WKNavigationDelegate, WKSnapshotConfiguration, WKUserScript,
     WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration,
 };
-use std::sync::Arc;
+use std::ffi::c_void;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 
 pub struct NavIvars {
     terminated: Arc<AtomicBool>,
@@ -56,7 +65,11 @@ pub struct WebPage {
     view: Retained<WKWebView>,
     _delegate: Retained<NavDelegate>,
     terminated: Arc<AtomicBool>,
+    /// La página está a 1× (un píxel por punto) en cualquier pantalla.
+    one_x: bool,
     snapshot: Retained<WKSnapshotConfiguration>,
+    /// Un solo píxel (ver `ping`).
+    dot: Retained<WKSnapshotConfiguration>,
     completion: RcBlock<dyn Fn(*mut NSImage, *mut NSError)>,
 }
 
@@ -73,6 +86,219 @@ fn set_awake(view: &WKWebView, awake: bool) {
             let _: () = objc2::msg_send![view, _setWindowOcclusionDetectionEnabled: !awake];
         }
     }
+}
+
+/// Capas que se miran como mucho para saber si la página ha cambiado.
+const MAX_LAYERS: usize = 512;
+
+/// Lo que WebKit deja en `contents` de sus capas es un tipo privado de
+/// QuartzCore que envuelve la superficie donde ha pintado.
+struct LayerImages {
+    type_id: CFTypeID,
+    surface: unsafe extern "C-unwind" fn(&CFType) -> Option<NonNull<IOSurfaceRef>>,
+}
+
+/// `None` si este macOS no tiene las funciones.
+fn layer_images() -> Option<&'static LayerImages> {
+    static IMAGES: LazyLock<Option<LayerImages>> = LazyLock::new(|| {
+        // SAFETY: nombres terminados en nulo; las funciones sólo se usan si
+        // existen y con su firma: `CFTypeID CAIOSurfaceGetTypeID(void)` e
+        // `IOSurfaceRef CAIOSurfaceGetIOSurface(CAIOSurfaceRef)`.
+        unsafe {
+            let find = |name: &std::ffi::CStr| NonNull::new(libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()));
+            let type_id = std::mem::transmute::<NonNull<c_void>, unsafe extern "C-unwind" fn() -> CFTypeID>(
+                find(c"CAIOSurfaceGetTypeID")?,
+            );
+            let surface = std::mem::transmute::<
+                NonNull<c_void>,
+                unsafe extern "C-unwind" fn(&CFType) -> Option<NonNull<IOSurfaceRef>>,
+            >(find(c"CAIOSurfaceGetIOSurface")?);
+            Some(LayerImages { type_id: type_id(), surface })
+        }
+    });
+    IMAGES.as_ref()
+}
+
+fn hash_numbers(hash: &mut DefaultHasher, numbers: &[f64]) {
+    for number in numbers {
+        number.to_bits().hash(hash);
+    }
+}
+
+fn hash_transform(hash: &mut DefaultHasher, t: &CATransform3D) {
+    hash_numbers(hash, &[
+        t.m11, t.m12, t.m13, t.m14, t.m21, t.m22, t.m23, t.m24, t.m31, t.m32, t.m33, t.m34, t.m41, t.m42, t.m43, t.m44,
+    ]);
+}
+
+fn hash_color(hash: &mut DefaultHasher, color: Option<&CGColor>) {
+    let count = CGColor::number_of_components(color);
+    let components = CGColor::components(color);
+    count.hash(hash);
+    if !components.is_null() {
+        // SAFETY: `components` apunta a `count` valores que viven lo que el color.
+        hash_numbers(hash, unsafe { std::slice::from_raw_parts(components, count) });
+    }
+    CGColor::color_space(color).map(|space| CFRetained::as_ptr(&space)).hash(hash);
+}
+
+/// Lo que se va viendo al recorrer las capas de una página.
+struct Walk {
+    hash: DefaultHasher,
+    /// Capas que quedan por mirar como mucho.
+    left: usize,
+    /// Alguna puede cambiar sin que se note en `hash` (animaciones, filtros).
+    moving: bool,
+    /// Hay algo en 3D.
+    deep: bool,
+    /// La primera capa de WebKit: contiene toda la página.
+    page: Option<u64>,
+}
+
+impl Walk {
+    fn new() -> Self {
+        Self { hash: DefaultHasher::new(), left: MAX_LAYERS, moving: false, deep: false, page: None }
+    }
+
+    fn print(&self) -> Option<u64> {
+        (!self.moving).then(|| self.hash.finish())
+    }
+}
+
+/// Añade a `walk` todo lo que decide el aspecto de `layer` y de las que
+/// contiene. `None` si hay alguna que no se conoce.
+fn walk_layer(layer: &CALayer, walk: &mut Walk) -> Option<()> {
+    walk.left = walk.left.checked_sub(1)?;
+    let class = AnyObject::class(layer).name().to_bytes();
+    // AppKit observa las capas de las barras de desplazamiento, y eso les cambia el nombre.
+    match class.strip_prefix(b"NSKVONotifying_").unwrap_or(class) {
+        b"WKCompositingLayer" => {
+            walk.page.get_or_insert(std::ptr::from_ref(layer) as u64);
+        }
+        b"CALayer" | b"NSViewBackingLayer" | b"_NSViewBackingLayer" | b"CATransformLayer" => {}
+        // Se dibujan como las demás, pero lo suyo (la forma, el cristal) no está en `hash`.
+        b"CAShapeLayer" | b"CABackdropLayer" => walk.moving = true,
+        // Vídeos, contenido de otros procesos…
+        _ => return None,
+    }
+    walk.moving |= layer.animationKeys().is_some_and(|keys| keys.count() > 0)
+        || layer.filters().is_some_and(|filters| filters.count() > 0)
+        || layer.backgroundFilters().is_some_and(|filters| filters.count() > 0)
+        || layer.compositingFilter().is_some();
+    let hash = &mut walk.hash;
+    let (position, anchor, bounds, crop) = (layer.position(), layer.anchorPoint(), layer.bounds(), layer.contentsRect());
+    hash_numbers(hash, &[
+        position.x, position.y, layer.zPosition(), anchor.x, anchor.y, layer.anchorPointZ(),
+        bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height,
+        crop.origin.x, crop.origin.y, crop.size.width, crop.size.height, layer.contentsScale(),
+        layer.opacity().into(), layer.cornerRadius(), layer.borderWidth(),
+    ]);
+    for transform in [layer.transform(), layer.sublayerTransform()] {
+        hash_transform(hash, &transform);
+        walk.deep |= !transform.is_affine();
+    }
+    hash_color(hash, layer.backgroundColor().as_deref());
+    hash_color(hash, layer.borderColor().as_deref());
+    (layer.isHidden(), layer.isDoubleSided(), layer.isGeometryFlipped(), layer.masksToBounds(), layer.maskedCorners().0)
+        .hash(hash);
+    // SAFETY: `contents` puede ser cualquier objeto; aquí sólo se mira su tipo.
+    let contents = unsafe { layer.contents() };
+    contents.is_some().hash(hash);
+    if let Some(contents) = contents {
+        let images = layer_images()?;
+        // SAFETY: cualquier objeto de Objective-C vale como `CFType` y `contents`
+        // lo mantiene vivo.
+        let contents = unsafe { &*Retained::as_ptr(&contents).cast::<CFType>() };
+        if CFGetTypeID(Some(contents)) != images.type_id {
+            return None;
+        }
+        // SAFETY: es del tipo que espera la función; la superficie que devuelve
+        // (regla «Get») vive lo que `contents`.
+        let surface = unsafe { (images.surface)(contents)?.as_ref() };
+        // La semilla cambia cada vez que alguien pinta en la superficie.
+        (surface.id(), surface.seed()).hash(hash);
+    }
+    let mask = layer.mask();
+    mask.is_some().hash(hash);
+    // SAFETY: lectura en el hilo de la capa; la lista retiene las capas.
+    let sublayers = unsafe { layer.sublayers() };
+    sublayers.as_ref().map_or(0, |list| list.count()).hash(hash);
+    if let Some(mask) = mask {
+        walk_layer(&mask, walk)?;
+    }
+    for sublayer in sublayers.iter().flatten() {
+        walk_layer(&sublayer, walk)?;
+    }
+    Some(())
+}
+
+/// Dibuja una capa de un contexto de CoreAnimation en una superficie:
+/// (puerto, contexto, capa, destino, x, y, transformación).
+type RenderLayer = unsafe extern "C-unwind" fn(u32, u32, u64, &IOSurfaceRef, i32, i32, &CATransform3D);
+
+/// Función privada de QuartzCore; la usa WebKit en iOS para sus instantáneas.
+/// `None` si este macOS no la tiene.
+fn render_layer() -> Option<RenderLayer> {
+    static RENDER: LazyLock<Option<RenderLayer>> = LazyLock::new(|| {
+        // SAFETY: nombre terminado en nulo; la función sólo se usa si existe y
+        // con la firma que declara WebKit (QuartzCoreSPI.h).
+        unsafe {
+            let found = libc::dlsym(libc::RTLD_DEFAULT, c"CARenderServerRenderLayerWithTransform".as_ptr());
+            std::mem::transmute::<*mut c_void, Option<RenderLayer>>(found)
+        }
+    });
+    *RENDER
+}
+
+/// Identificador del contexto donde macOS compone `layer`.
+fn context_id(layer: &CALayer) -> Option<u32> {
+    // SAFETY: respondsToSelector: es de NSObject; los dos métodos privados sólo
+    // se llaman si existen, con su firma (→ CAContext * y → uint32_t).
+    unsafe {
+        let known: bool = msg_send![layer, respondsToSelector: objc2::sel!(context)];
+        let context: Option<Retained<AnyObject>> = if known { msg_send![layer, context] } else { None };
+        let context = context?;
+        let known: bool = msg_send![&*context, respondsToSelector: objc2::sel!(contextId)];
+        let id: u32 = if known { msg_send![&*context, contextId] } else { 0 };
+        (id != 0).then_some(id)
+    }
+}
+
+/// La página tal y como la tiene compuesta macOS, igual que se vería en una
+/// pantalla. Sólo lleva identificadores: vale desde cualquier hilo y, si la
+/// página ya no existe, no dibuja nada.
+#[derive(Clone, Copy, Debug)]
+pub struct LiveView {
+    context: u32,
+    layer: u64,
+}
+
+impl LiveView {
+    /// Dibuja la página en `buffer` (BGRA premultiplicado en sRGB), sin dejar
+    /// nada de lo que hubiera. `false` si no se ha dibujado.
+    pub fn draw(self, buffer: &mut PixelBufferMut) -> bool {
+        let Some(render) = render_layer() else { return false };
+        let Some(surface) = CVPixelBufferGetIOSurface(Some(buffer.raw())) else { return false };
+        // La semilla cambia cada vez que alguien pinta en la superficie.
+        let seed = surface.seed();
+        // SAFETY: superficie válida y sin más dueños que `buffer`; el puerto 0 es
+        // el del sistema y los identificadores los resuelve WindowServer.
+        unsafe { render(0, self.context, self.layer, &surface, 0, 0, &CATransform3D::new_scale(1.0, 1.0, 1.0)) };
+        surface.seed() != seed
+    }
+}
+
+/// Lo que se sabe de una página mirando sus capas.
+#[derive(Clone, Copy, Debug)]
+pub struct Look {
+    /// Huella de lo que WebKit tiene pintado. Mientras no cambie, otra imagen
+    /// sería igual. `None` si no se puede saber (animaciones, filtros, vídeos…).
+    pub print: Option<u64>,
+    /// `None` si hay capas que no saldrían (vídeos) o que no se conocen.
+    pub live: Option<LiveView>,
+    /// Una instantánea debería parecerse a `live`. No lo hace si hay algo animado
+    /// o con cristal, que no lleva, ni en 3D: sale plano y por la cara que no es.
+    pub comparable: bool,
 }
 
 impl WebPage {
@@ -149,6 +375,9 @@ impl WebPage {
                 // la página por oculta, paraba requestAnimationFrame y el overlay se
                 // congelaba en el directo.
                 window.setCanHide(false);
+                // Antes de poner la vista: WebKit pinta sus capas en el espacio de color
+                // de la ventana (por defecto, el del monitor) y `LiveView` las da tal cual.
+                window.setColorSpace(Some(&NSColorSpace::sRGBColorSpace()));
                 window.setContentView(Some(&view));
                 window.setFrame_display(frame, false);
                 window.orderBack(None);
@@ -160,6 +389,9 @@ impl WebPage {
                 snapshot.setRect(rect);
                 snapshot.setAfterScreenUpdates(false);
                 snapshot.setSnapshotWidth(Some(&NSNumber::new_f64(w / scale)));
+                let dot = WKSnapshotConfiguration::new(mtm);
+                dot.setRect(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1.0, 1.0)));
+                dot.setAfterScreenUpdates(false);
 
                 // WebKit conserva el bloque hasta terminar la instantánea, incluso si se cierra la página.
                 let completion = RcBlock::new(move |image: *mut NSImage, _error: *mut NSError| {
@@ -170,7 +402,7 @@ impl WebPage {
                         on_snapshot(cg);
                     })
                 });
-                Self { window, view, _delegate: delegate, terminated, snapshot, completion }
+                Self { window, view, _delegate: delegate, terminated, one_x: overridden, snapshot, dot, completion }
             }
         })
     }
@@ -237,6 +469,17 @@ impl WebPage {
         });
     }
 
+    /// Mira las capas de la página: cuesta muy poco y no molesta a WebKit.
+    pub fn look(&self) -> Look {
+        autoreleasepool(|_| {
+            let mut walk = Walk::new();
+            let root = self.view.layer().filter(|root| walk_layer(root, &mut walk).is_some());
+            let Some(root) = root else { return Look { print: None, live: None, comparable: false } };
+            let live = self.one_x.then(|| Some(LiveView { context: context_id(&root)?, layer: walk.page? })).flatten();
+            Look { print: walk.print(), live, comparable: !walk.moving && !walk.deep }
+        })
+    }
+
     /// Pide una instantánea; llega a `on_snapshot`.
     pub fn snapshot(&self) {
         // SAFETY: vista, configuración y bloque válidos; el bloque tiene la firma
@@ -244,6 +487,14 @@ impl WebPage {
         autoreleasepool(|_| unsafe {
             self.view.takeSnapshotWithConfiguration_completionHandler(Some(&self.snapshot), &self.completion)
         });
+    }
+
+    /// Comprueba que la página responde. Le pide un solo píxel, que apenas cuesta,
+    /// y `answered` llega (en el hilo principal) cuando termina, salga o no.
+    pub fn ping(&self, answered: impl Fn() + 'static) {
+        let done = RcBlock::new(move |_: *mut NSImage, _: *mut NSError| crate::from_system(&answered));
+        // SAFETY: como en `snapshot`; WebKit conserva el bloque hasta llamarlo.
+        autoreleasepool(|_| unsafe { self.view.takeSnapshotWithConfiguration_completionHandler(Some(&self.dot), &done) });
     }
 
     /// Detiene la carga y cierra la ventana (lo mismo que soltarla).
@@ -266,5 +517,139 @@ impl Drop for WebPage {
             self.window.orderOut(None);
             self.window.close();
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2_core_video::kCVPixelFormatType_32BGRA;
+    use objc2_quartz_core::{CABasicAnimation, CAGradientLayer, CAMediaTiming, CAShapeLayer, CATransformLayer};
+
+    fn walk(layer: &CALayer) -> Option<Walk> {
+        let mut walk = Walk::new();
+        walk_layer(layer, &mut walk)?;
+        Some(walk)
+    }
+
+    fn print(layer: &CALayer) -> Option<u64> {
+        walk(layer)?.print()
+    }
+
+    /// Una capa con otra dentro.
+    fn tree() -> (Retained<CALayer>, Retained<CALayer>) {
+        let (root, child) = (CALayer::new(), CALayer::new());
+        root.addSublayer(&child);
+        (root, child)
+    }
+
+    #[test]
+    fn the_fingerprint_follows_everything_a_layer_shows() {
+        let (root, child) = tree();
+        let mut last = print(&root).expect("capas conocidas");
+        assert_eq!(print(&root), Some(last), "sin cambios es la misma");
+        let color = |r, g| CGColor::new_generic_rgb(r, g, 0.0, 1.0);
+        let changes: [(&str, &dyn Fn()); 14] = [
+            ("posición", &|| child.setPosition(CGPoint::new(3.0, 4.0))),
+            ("tamaño", &|| child.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(10.0, 10.0)))),
+            ("desplazamiento", &|| child.setBounds(CGRect::new(CGPoint::new(0.0, 5.0), CGSize::new(10.0, 10.0)))),
+            ("giro", &|| child.setTransform(CATransform3D::new_rotation(1.0, 0.0, 0.0, 1.0))),
+            ("perspectiva", &|| root.setSublayerTransform(CATransform3D::new_scale(2.0, 1.0, 1.0))),
+            ("opacidad", &|| child.setOpacity(0.5)),
+            ("fondo", &|| child.setBackgroundColor(Some(&color(1.0, 0.0)))),
+            ("otro fondo", &|| child.setBackgroundColor(Some(&color(0.0, 1.0)))),
+            ("borde", &|| child.setBorderWidth(2.0)),
+            ("esquinas", &|| child.setCornerRadius(4.0)),
+            ("recorte", &|| child.setMasksToBounds(true)),
+            ("oculta", &|| child.setHidden(true)),
+            // SAFETY: la máscara es una capa nueva, sin padre.
+            ("máscara", &|| unsafe { child.setMask(Some(&CALayer::new())) }),
+            ("capa nueva", &|| child.addSublayer(&CALayer::new())),
+        ];
+        for (what, change) in changes {
+            change();
+            let next = print(&root).expect(what);
+            assert_ne!(next, last, "{what}");
+            assert_eq!(print(&root), Some(next), "{what}: sin más cambios es la misma");
+            last = next;
+        }
+    }
+
+    /// Una instantánea no sirve para comprobar lo que está en 3D.
+    #[test]
+    fn perspective_is_noticed_but_keeps_its_fingerprint() {
+        let (root, child) = tree();
+        let cards = CATransformLayer::new();
+        root.addSublayer(&cards);
+        cards.addSublayer(&CALayer::new());
+        child.setTransform(CATransform3D::new_rotation(0.3, 0.0, 0.0, 1.0));
+        let flat = walk(&root).expect("capas conocidas");
+        assert!(!flat.deep, "un giro en el plano");
+        cards.setTransform(CATransform3D::new_rotation(0.3, 0.0, 1.0, 0.0));
+        let deep = walk(&root).expect("capas conocidas");
+        assert!(deep.deep && deep.print().is_some());
+        assert_ne!(deep.print(), flat.print());
+    }
+
+    #[test]
+    fn layers_that_can_change_on_their_own_have_no_fingerprint() {
+        let (root, child) = tree();
+        child.addSublayer(&CAShapeLayer::new());
+        assert_eq!(print(&root), None, "lo suyo no está en la huella");
+        assert!(walk(&root).is_some(), "pero se dibuja");
+        child.addSublayer(&CAGradientLayer::new());
+        assert!(walk(&root).is_none(), "capa desconocida");
+
+        let (root, child) = tree();
+        let animation = CABasicAnimation::animationWithKeyPath(Some(ns_string!("opacity")));
+        animation.setDuration(60.0);
+        child.addAnimation_forKey(&animation, Some(ns_string!("prueba")));
+        assert_eq!(print(&root), None, "animación");
+        assert!(walk(&root).is_some(), "animada, pero de capas conocidas");
+        // Lo que venga después de la animación también se mira.
+        let unknown = CAGradientLayer::new();
+        root.addSublayer(&unknown);
+        assert!(walk(&root).is_none(), "animación y capa desconocida");
+        unknown.removeFromSuperlayer();
+        child.removeAllAnimations();
+        assert!(print(&root).is_some());
+
+        // SAFETY: `contents` admite cualquier objeto.
+        unsafe { child.setContents(Some(ns_string!("otra cosa"))) };
+        assert_eq!(print(&root), None, "contenido desconocido");
+
+        let (root, child) = tree();
+        for _ in 0..MAX_LAYERS {
+            child.addSublayer(&CALayer::new());
+        }
+        assert_eq!(print(&root), None, "demasiadas capas");
+    }
+
+    #[test]
+    fn painting_on_the_surface_of_a_layer_changes_the_fingerprint() {
+        // SAFETY: nombre terminado en nulo; firma `CAIOSurfaceRef CAIOSurfaceCreate(IOSurfaceRef)`.
+        let create = unsafe {
+            let found = libc::dlsym(libc::RTLD_DEFAULT, c"CAIOSurfaceCreate".as_ptr());
+            std::mem::transmute::<*mut c_void, Option<unsafe extern "C-unwind" fn(&IOSurfaceRef) -> *mut AnyObject>>(found)
+        };
+        let (Some(create), Some(_)) = (create, layer_images()) else { return };
+        let pool = crate::cv::BufferPool::new(64, 64, kCVPixelFormatType_32BGRA, crate::cv::ColorMatrix::Bt709).unwrap();
+        let buffer = pool.next_mut().unwrap().into_shared();
+        let surface = CVPixelBufferGetIOSurface(Some(&buffer.0)).unwrap();
+        let (root, child) = tree();
+        // SAFETY: superficie válida; el resultado (+1) lo retiene la capa.
+        unsafe {
+            let contents = Retained::from_raw(create(&surface)).unwrap();
+            child.setContents(Some(&contents));
+        }
+        let blank = print(&root).expect("superficie de WebKit");
+        assert_eq!(print(&root), Some(blank));
+        let mut seed = 0;
+        // SAFETY: se bloquea y desbloquea la misma superficie, como para escribir en ella.
+        unsafe {
+            surface.lock(objc2_io_surface::IOSurfaceLockOptions::empty(), &mut seed);
+            surface.unlock(objc2_io_surface::IOSurfaceLockOptions::empty(), &mut seed);
+        }
+        assert_ne!(print(&root), Some(blank));
     }
 }

@@ -1,10 +1,10 @@
 //! CoreGraphics: espacios de color, contextos de mapa de bits, trazados y pantallas.
 
 use objc2_app_kit::NSBitmapImageRep;
-use objc2_core_foundation::{CFRetained, CFString, CGRect};
+use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGRect};
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGColor, CGColorSpace, CGContext, CGImage,
-    CGPath,
+    CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGColor, CGColorSpace, CGContext,
+    CGDisplayIsAsleep, CGImage, CGPath, CGSessionCopyCurrentDictionary,
 };
 use objc2_foundation::NSData;
 use std::ffi::c_void;
@@ -165,6 +165,28 @@ pub fn active_displays() -> Vec<u32> {
     ids[..(count as usize).min(ids.len())].to_vec()
 }
 
+/// La sesión del usuario se está viendo: hay alguna pantalla encendida, es la
+/// sesión activa y no está bloqueada.
+pub fn session_on_screen() -> bool {
+    if active_displays().iter().all(|&id| CGDisplayIsAsleep(id)) {
+        return false;
+    }
+    CGSessionCopyCurrentDictionary().is_some_and(|session| in_view(crate::cf::string_keyed(&session)))
+}
+
+/// La sesión está en la pantalla y sin bloquear. Lo que falte se da por bueno:
+/// sin bloquear, macOS no pone la clave del bloqueo.
+fn in_view(session: &CFDictionary<CFString, CFType>) -> bool {
+    let flag = |key: &str| {
+        let value = session.get(&CFString::from_str(key))?;
+        match value.downcast_ref::<CFBoolean>() {
+            Some(value) => Some(value.value()),
+            None => value.downcast_ref::<CFNumber>()?.as_i32().map(|value| value != 0),
+        }
+    };
+    flag("kCGSSessionOnConsoleKey") != Some(false) && flag("CGSSessionScreenIsLocked") != Some(true)
+}
+
 /// UUID de una pantalla (vacío si no lo tiene).
 pub fn display_uuid(id: u32) -> String {
     // SAFETY: devuelve un CFUUID con +1 (o nulo), que se suelta tras usarlo;
@@ -177,5 +199,30 @@ pub fn display_uuid(id: u32) -> String {
         let text = CFUUIDCreateString(std::ptr::null(), uuid);
         CFRelease(uuid);
         NonNull::new(text).map(|p| CFRetained::from_raw(p).to_string()).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cf::{as_cfdict, dict, set_bool, set_i32, string_keyed};
+
+    #[test]
+    fn a_locked_or_switched_out_session_is_not_in_view() {
+        let (console, locked) = (CFString::from_str("kCGSSessionOnConsoleKey"), CFString::from_str("CGSSessionScreenIsLocked"));
+        let session = dict();
+        let seen = || in_view(string_keyed(as_cfdict(&session)));
+        assert!(seen(), "sin claves");
+        set_bool(&session, &console, true);
+        assert!(seen(), "activa y sin la clave del bloqueo");
+        set_bool(&session, &locked, true);
+        assert!(!seen(), "bloqueada");
+        set_i32(&session, &locked, 0);
+        assert!(seen(), "también vale un número");
+        set_i32(&session, &locked, 1);
+        assert!(!seen());
+        set_bool(&session, &locked, false);
+        set_bool(&session, &console, false);
+        assert!(!seen(), "otro usuario tiene la pantalla");
     }
 }
