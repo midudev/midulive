@@ -1,5 +1,5 @@
-//! Vúmetros del mezclador. Leen los picos del motor ~60 veces por segundo y los
-//! pasan por dos etapas:
+//! Vúmetros del mezclador. Leen los picos del motor ~30 veces por segundo (o con
+//! cada frame del preview, si va más rápido) y los pasan por dos etapas:
 //!
 //! 1. Pico retenido: subida inmediata (un pico, y sobre todo una saturación, no
 //!    se pierde) y caída a velocidad constante en dB.
@@ -21,8 +21,9 @@ use std::time::{Duration, Instant};
 
 /// Suelo de los medidores (dB FS).
 pub const FLOOR_DB: f32 = -60.;
-/// Cada cuánto se leen los picos (~60 Hz).
-const INTERVAL: Duration = Duration::from_millis(16);
+/// Cada cuánto se leen los picos (~30 Hz). Cada lectura con cambios repinta toda
+/// la ventana.
+const INTERVAL: Duration = Duration::from_millis(33);
 /// Con la ventana oculta (el preview no se pinta) basta con leerlos de vez en
 /// cuando: los picos se acumulan entre lecturas y no se pierde ninguno.
 const HIDDEN_INTERVAL: Duration = Duration::from_millis(250);
@@ -37,12 +38,21 @@ const SNAP_DB: f32 = 0.05;
 const REDRAW_DB: f32 = 0.12;
 /// Mientras llegan frames del preview, los vúmetros se actualizan en el mismo
 /// repintado que cada frame y el temporizador sólo cubre los huecos: espera
-/// este margen de más para no adelantarse al siguiente frame. Si no, en una
-/// pantalla de 120 Hz cada frame del preview y cada lectura de los vúmetros
+/// este margen de más para no adelantarse al siguiente frame, ni siquiera a 24
+/// fps (42 ms). Si no, cada frame del preview y cada lectura de los vúmetros
 /// serían repintados distintos de toda la ventana.
-const PREVIEW_SLACK: Duration = Duration::from_millis(4);
+const PREVIEW_SLACK: Duration = Duration::from_millis(15);
+/// Un frame del preview no lee los picos si se acaban de leer. Por debajo de lo
+/// que dura un frame a 60 fps, para no saltarse ninguno.
+const PREVIEW_MIN_GAP: Duration = Duration::from_millis(8);
 /// Un frame del preview más antiguo que esto ya no marca el ritmo.
 const PREVIEW_RECENT: Duration = Duration::from_millis(100);
+/// Con frames seguidos (sin huecos mayores que `STEADY_GAP`) durante
+/// `STEADY_AFTER`, los vúmetros van siempre con ellos y el temporizador sólo
+/// tiene que notar que han parado: le basta con mirar cada `PREVIEW_RECENT`, y
+/// no unas 30 veces por segundo para nada.
+const STEADY_AFTER: Duration = Duration::from_secs(1);
+const STEADY_GAP: Duration = Duration::from_millis(60);
 
 /// Pico lineal (0…1+) → dB FS, con suelo en `FLOOR_DB`.
 pub fn to_db(peak: f32) -> f32 {
@@ -120,6 +130,29 @@ fn next_due(last: Instant, last_preview: Option<Instant>, interval: Duration, no
     last + interval + if pacing { PREVIEW_SLACK } else { Duration::ZERO }
 }
 
+/// Racha de frames del preview sin huecos.
+#[derive(Clone, Copy)]
+struct Streak {
+    first: Instant,
+    latest: Instant,
+}
+
+impl Streak {
+    // Ver `Meters::preview_frame`.
+    #[cfg_attr(test, allow(dead_code))]
+    fn extend(streak: Option<Self>, now: Instant) -> Self {
+        match streak {
+            Some(s) if now.saturating_duration_since(s.latest) <= STEADY_GAP => Self { latest: now, ..s },
+            _ => Self { first: now, latest: now },
+        }
+    }
+
+    fn steady(self, now: Instant) -> bool {
+        now.saturating_duration_since(self.latest) < PREVIEW_RECENT
+            && self.latest.saturating_duration_since(self.first) >= STEADY_AFTER
+    }
+}
+
 pub struct Meters {
     engine: Engine,
     /// Nivel mostrado (dB): micro L/R, sistema L/R, máster L/R.
@@ -133,8 +166,8 @@ pub struct Meters {
     /// Niveles del último repintado.
     drawn: [f32; 6],
     last: Instant,
-    /// Último frame del preview (marca el ritmo mientras llegan).
-    last_preview: Option<Instant>,
+    /// Últimos frames del preview (marcan el ritmo mientras llegan).
+    preview: Option<Streak>,
 }
 
 impl Meters {
@@ -169,13 +202,14 @@ impl Meters {
             held: [FLOOR_DB; 6],
             drawn: [FLOOR_DB; 6],
             last: Instant::now(),
-            last_preview: None,
+            preview: None,
         }
     }
 
     /// Cuándo toca la siguiente lectura del temporizador.
     fn due(&self, interval: Duration, now: Instant) -> Instant {
-        next_due(self.last, self.last_preview, interval, now)
+        let due = next_due(self.last, self.preview.map(|s| s.latest), interval, now);
+        if self.preview.is_some_and(|s| s.steady(now)) { due.max(self.last + PREVIEW_RECENT) } else { due }
     }
 
     /// Llega un frame del preview: se leen los picos ya para que el mismo
@@ -184,8 +218,8 @@ impl Meters {
     #[cfg_attr(test, allow(dead_code))]
     pub fn preview_frame(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
-        self.last_preview = Some(now);
-        if now.saturating_duration_since(self.last) >= INTERVAL / 2 {
+        self.preview = Some(Streak::extend(self.preview, now));
+        if now.saturating_duration_since(self.last) >= PREVIEW_MIN_GAP {
             self.tick(cx);
         }
     }
@@ -221,8 +255,8 @@ impl Meters {
 #[cfg(test)]
 mod tests {
     use super::{FLOOR_DB, RELEASE_DB_PER_SEC, follow, fraction, hold, mix, palette, segments, to_db};
-    use super::{INTERVAL, PREVIEW_RECENT, PREVIEW_SLACK, next_due};
-    use std::time::Instant;
+    use super::{INTERVAL, PREVIEW_MIN_GAP, PREVIEW_RECENT, PREVIEW_SLACK, STEADY_AFTER, STEADY_GAP, Streak, next_due};
+    use std::time::{Duration, Instant};
 
     /// Con frames del preview recientes, el temporizador espera un poco más para
     /// que la lectura vaya en el repintado del siguiente frame; sin ellos, su ritmo normal.
@@ -232,11 +266,40 @@ mod tests {
         assert_eq!(next_due(start, None, INTERVAL, start), start + INTERVAL);
         assert_eq!(next_due(start, Some(start), INTERVAL, start), start + INTERVAL + PREVIEW_SLACK);
         assert_eq!(next_due(start, Some(start), INTERVAL, start + PREVIEW_RECENT), start + INTERVAL);
-        // A 60 fps el siguiente frame (16,7 ms) llega antes que el temporizador.
-        assert!(next_due(start, Some(start), INTERVAL, start) > start + std::time::Duration::from_micros(16_667));
+        // El siguiente frame llega antes que el temporizador y no se salta por reciente.
+        for fps in crate::config::FRAME_RATES {
+            let frame = Duration::from_secs(1) / fps;
+            assert!(next_due(start, Some(start), INTERVAL, start) > start + frame + Duration::from_millis(5), "{fps} fps");
+            assert!(frame > PREVIEW_MIN_GAP + Duration::from_millis(5), "{fps} fps");
+        }
     }
 
-    const DT: f32 = 1. / 60.;
+    /// El temporizador sólo se relaja con frames seguidos desde hace un rato, a
+    /// cualquier ritmo del lienzo, y vuelve al suyo en cuanto faltan.
+    #[test]
+    fn timer_relaxes_only_while_preview_frames_keep_coming() {
+        let start = Instant::now();
+        for fps in crate::config::FRAME_RATES {
+            let frame = Duration::from_secs(1) / fps;
+            let mut streak = Streak::extend(None, start);
+            assert!(!streak.steady(start), "{fps} fps");
+            let mut now = start;
+            while now < start + STEADY_AFTER {
+                assert!(!streak.steady(now), "{fps} fps");
+                now += frame;
+                streak = Streak::extend(Some(streak), now);
+            }
+            assert!(streak.steady(now) && streak.steady(now + frame), "{fps} fps");
+            assert!(!streak.steady(now + PREVIEW_RECENT), "{fps} fps");
+            // Tras un hueco se vuelve a empezar.
+            let after = now + STEADY_GAP + Duration::from_millis(1);
+            assert!(!Streak::extend(Some(streak), after).steady(after), "{fps} fps");
+        }
+    }
+
+    /// Lecturas con un preview a 60 fps y sin preview.
+    const RATES: [f32; 2] = [60., 30.];
+    const DT: f32 = 1. / RATES[0];
 
     #[test]
     fn held_peak_rises_fast_and_falls_at_a_constant_rate() {
@@ -257,12 +320,12 @@ mod tests {
         assert_eq!(hold(-10., -12., 1.), -12.);
     }
 
-    /// Simula `frames` lecturas a 60 Hz; devuelve el máximo y el último nivel mostrado.
-    fn run(shown: &mut f32, held: &mut f32, peaks: impl IntoIterator<Item = f32>) -> f32 {
+    /// Simula lecturas cada `dt` segundos; devuelve el máximo mostrado.
+    fn run(shown: &mut f32, held: &mut f32, dt: f32, peaks: impl IntoIterator<Item = f32>) -> f32 {
         let mut max = FLOOR_DB;
         for peak in peaks {
-            *held = hold(*held, peak, DT);
-            *shown = follow(*shown, *held, DT);
+            *held = hold(*held, peak, dt);
+            *shown = follow(*shown, *held, dt);
             max = max.max(*shown);
         }
         max
@@ -270,20 +333,24 @@ mod tests {
 
     #[test]
     fn bar_moves_smoothly_but_still_shows_clipping() {
-        // Una subida brusca se reparte en varios fotogramas…
-        let (mut shown, mut held) = (FLOOR_DB, FLOOR_DB);
-        run(&mut shown, &mut held, [-6.]);
-        assert!(shown < -30., "la barra salta de golpe a {shown} dB");
-        // …pero llega enseguida (≈ 0,13 s) a menos de 1 dB.
-        run(&mut shown, &mut held, std::iter::repeat_n(-6., 7));
-        assert!(shown > -7., "la barra va lenta: {shown} dB");
-        // Un solo bloque saturado entre silencio llega a la zona roja.
-        let (mut shown, mut held) = (-30., -30.);
-        let max = run(&mut shown, &mut held, std::iter::once(0.).chain(std::iter::repeat_n(FLOOR_DB, 20)));
-        assert!(max > -3., "una saturación sólo llega a {max} dB");
-        // En silencio acaba exactamente en el suelo (y deja de repintar).
-        run(&mut shown, &mut held, std::iter::repeat_n(FLOOR_DB, 300));
-        assert_eq!(shown, FLOOR_DB);
+        for rate in RATES {
+            let dt = 1. / rate;
+            // Una subida brusca se reparte en varios fotogramas…
+            let (mut shown, mut held) = (FLOOR_DB, FLOOR_DB);
+            run(&mut shown, &mut held, dt, [-6.]);
+            assert!(shown < -20., "la barra salta de golpe a {shown} dB a {rate} Hz");
+            // …pero llega enseguida (≈ 0,13 s) a menos de 1 dB.
+            let rest = (rate * 0.134) as usize - 1;
+            run(&mut shown, &mut held, dt, std::iter::repeat_n(-6., rest));
+            assert!(shown > -7., "la barra va lenta: {shown} dB a {rate} Hz");
+            // Un solo bloque saturado entre silencio llega a la zona roja.
+            let (mut shown, mut held) = (-30., -30.);
+            let max = run(&mut shown, &mut held, dt, std::iter::once(0.).chain(std::iter::repeat_n(FLOOR_DB, 20)));
+            assert!(max > -3., "una saturación sólo llega a {max} dB a {rate} Hz");
+            // En silencio acaba exactamente en el suelo (y deja de repintar).
+            run(&mut shown, &mut held, dt, std::iter::repeat_n(FLOOR_DB, 300));
+            assert_eq!(shown, FLOOR_DB);
+        }
     }
 
     #[test]
