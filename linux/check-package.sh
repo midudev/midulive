@@ -13,6 +13,11 @@ elif command -v pacman >/dev/null; then
   pacman -Syu --noconfirm --needed "${depends[@]}" >/dev/null
   tar -xzf /package/*.tar.gz -C /usr/local/bin --strip-components=1
 elif command -v zypper >/dev/null; then
+  # The mirrors of a rolling distribution can fail for a moment while they update.
+  for wait in 20 40 0; do
+    zypper -n -q --gpg-auto-import-keys refresh >/dev/null && break
+    sleep "$wait"
+  done
   zypper -n -q --gpg-auto-import-keys install --no-recommends --allow-unsigned-rpm /package/*.rpm >/dev/null
 else
   dnf -y -q install --setopt=install_weak_deps=False --nogpgcheck /package/*.rpm
