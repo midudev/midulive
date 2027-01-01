@@ -2,6 +2,8 @@ name: Windows beta
 on:
   workflow_dispatch:
   push:
+    # Keep macOS release tags out of the Windows build pipeline.
+    branches: ['**']
     paths:
       - 'windows/**'
       - '.github/workflows/windows.yml'
