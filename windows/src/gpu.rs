@@ -175,7 +175,7 @@ impl Gpu {
             let context = ctx.context("D3D11 context")?;
             let _ = context.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
             let (mut vs, mut sampler) = (None, None);
-            device.CreateVertexShader(&shader(s!("triangle"), s!("vs_5_0"))?, None, Some(&mut vs))?;
+            device.CreateVertexShader(&shader(s!("vertexMain"), s!("vs_5_0"))?, None, Some(&mut vs))?;
             let pixel = |name| -> Result<_> {
                 let mut ps = None;
                 device.CreatePixelShader(&shader(name, s!("ps_5_0"))?, None, Some(&mut ps))?;
