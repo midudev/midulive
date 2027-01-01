@@ -81,12 +81,14 @@ jobs:
           retention-days: 2
       - name: Capture, resize and record a test window
         run: cargo test --locked --release -- --ignored capture_window_resize_preview_and_record --nocapture
-      - run: ./package.ps1
+      - name: Package the tested Windows binary
+        run: ./package.ps1 -TestBuild:($env:GITHUB_REF -eq 'refs/heads/perf-native')
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: windows-beta-package
           path: windows/target/package/*
           if-no-files-found: error
+          retention-days: 7
       - name: Compare release and candidate on the same machine
         if: github.event_name == 'push' && github.ref == 'refs/heads/perf-native' && github.repository == 'midudev/midulive'
         run: |

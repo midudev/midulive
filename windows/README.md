@@ -6,6 +6,8 @@
 
 The downloadable beta.1 predates the performance changes on `perf-native`. The [Windows test runs](https://github.com/midudev/midulive/actions/workflows/windows.yml?query=branch%3Aperf-native) include temporary builds and paired results for that branch.
 
+Choose **windows-beta-package** from a successful test run. The ZIP name includes `-test-` and the short commit ID. Its `SOURCE.txt` links to the exact source. The executable keeps the beta.1 product version. Test packages expire after seven days.
+
 ## First recording
 
 1. Extract the ZIP and open **Midulive.exe**. Windows 11 N needs the Media Feature Pack. Allow desktop apps to use your camera and microphone under Windows **Settings → Privacy & security** if you plan to use them.
@@ -66,6 +68,8 @@ The script alternates the order of five pairs of ten-second CPU encoder diagnost
 ## Español
 
 La beta.1 descargable es anterior a los cambios de rendimiento de `perf-native`. Para probarlos utiliza una compilación temporal de GitHub Actions o compila la rama. El apartado *Compare two builds* explica cómo comparar ambos ejecutables en el mismo equipo.
+
+Descarga **windows-beta-package** de una ejecución correcta. El nombre del ZIP incluye `-test-` y el identificador del commit. Dentro encontrarás el enlace al código en `SOURCE.txt`. El ejecutable conserva la versión beta.1 y el paquete de prueba caduca a los siete días.
 
 **Beta inicial para Windows 11 x64.** El ejecutable no está firmado y Windows puede mostrar un aviso de SmartScreen. Descarga el ZIP oficial de GitHub, comprueba el SHA-256 y extrae el contenido. Windows 11 N necesita el paquete de características multimedia. Prueba tu equipo antes del directo.
 
