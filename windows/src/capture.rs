@@ -409,3 +409,85 @@ impl Drop for Camera {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn padded_and_bottom_up_camera_frames() -> Result<()> {
+        let _com = mf::Apartment::new()?;
+        let _media = mf::Media::start()?;
+        let layout = Layout {
+            size: (2, 2),
+            stride: 12,
+        };
+        let frame = mf::sample(&[
+            1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 9, 10, 11, 12, 13, 14, 15, 16, 0, 0, 0, 0,
+        ])?;
+        assert_eq!(unpack(&frame, layout)?, (1..=16).collect::<Vec<_>>());
+        assert_eq!(
+            unpack(
+                &frame,
+                Layout {
+                    stride: -12,
+                    ..layout
+                }
+            )?,
+            [9, 10, 11, 12, 13, 14, 15, 16, 1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        assert!(unpack(&mf::sample(&[0; 20])?, layout).is_err());
+        for bottom_up in [false, true] {
+            unsafe {
+                let buffer = MFCreate2DMediaBuffer(2, 2, MFVideoFormat_RGB32.data1, bottom_up)?;
+                let two: IMF2DBuffer2 = buffer.cast()?;
+                let mut start = std::ptr::null_mut();
+                let mut pitch = 0;
+                two.Lock2D(&mut start, &mut pitch)?;
+                start.write_bytes(17, 8);
+                start.offset(pitch as isize).write_bytes(72, 8);
+                two.Unlock2D()?;
+                let sample = MFCreateSample()?;
+                sample.AddBuffer(&buffer)?;
+                assert_eq!(unpack(&sample, layout)?, [[17; 8], [72; 8]].concat());
+            }
+        }
+        Ok(())
+    }
+
+    /// The hosted VM is disposable. Never write desktop pixels to disk or
+    /// start monitor capture in a developer's regular test suite.
+    #[test]
+    #[ignore = "GitHub-hosted desktop only"]
+    fn hosted_display_frame() -> Result<()> {
+        ensure!(
+            std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted"),
+            "Requires a hosted runner"
+        );
+        let _com = mf::Apartment::new()?;
+        let _media = mf::Media::start()?;
+        let gpu = Gpu::new(
+            mf::Format {
+                width: 1280,
+                height: 720,
+                fps: 30,
+                kbps: 3000,
+            },
+            None,
+            false,
+        )?;
+        let (_, target) = targets()
+            .into_iter()
+            .find(|(_, t)| matches!(t, Target::Display(_)))
+            .context("No monitor")?;
+        let mut screen = Screen::start(&gpu, target, true)?;
+        let mut layer = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !screen.update(&gpu, &mut layer)? {
+            ensure!(std::time::Instant::now() < deadline, "No display frame");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(layer.is_some());
+        gpu.compose(layer.as_ref(), None, 0)
+    }
+}

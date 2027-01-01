@@ -567,3 +567,41 @@ impl Input {
         }
     }
 }
+
+#[test]
+fn camera_dxgi_sample_is_copied_and_cropped_on_device() -> Result<()> {
+    let _com = mf::Apartment::new()?;
+    let _media = mf::Media::start()?;
+    let gpu = Gpu::new(
+        Format {
+            width: 1280,
+            height: 720,
+            fps: 30,
+            kbps: 3000,
+        },
+        None,
+        true,
+    )?;
+    let mut source = None;
+    let mut layer = None;
+    let pixels = (0..64).collect::<Vec<u8>>();
+    gpu.upload(&mut source, (4, 4), &pixels)?;
+    unsafe {
+        let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &source.unwrap().texture, 0, false)?;
+        let sample = MFCreateSample()?;
+        sample.AddBuffer(&buffer)?;
+        assert!(gpu.camera_surface(&mut layer, &sample, (2, 2))?);
+        assert!(!gpu.camera_surface(&mut layer, &sample, (6, 2))?);
+        let stage = texture(&gpu.device, (2, 2), BGRA, 0)?;
+        gpu.context.CopyResource(&stage, &layer.unwrap().texture);
+        let mut map = Default::default();
+        gpu.context.Map(&stage, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+        let data = map.pData.cast::<u8>();
+        for row in 0..2 {
+            let actual = std::slice::from_raw_parts(data.add(row * map.RowPitch as usize), 8);
+            assert_eq!(actual, &pixels[row * 16..row * 16 + 8]);
+        }
+        gpu.context.Unmap(&stage, 0);
+    }
+    Ok(())
+}

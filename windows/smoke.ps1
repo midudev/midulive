@@ -56,4 +56,6 @@ if ($env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
     if ($log -notmatch 'Encoded: [1-9][0-9]*/600' -or $log -notmatch 'Recording packets dropped: 0') {
         throw 'Diagnostic recording failed'
     }
+    Copy-Item -LiteralPath $report.FullName -Destination "$PSScriptRoot\diagnostic.txt"
+    Copy-Item -LiteralPath ([IO.Path]::ChangeExtension($report.FullName, 'mp4')) -Destination "$PSScriptRoot\diagnostic.mp4"
 }

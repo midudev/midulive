@@ -49,6 +49,7 @@ jobs:
       - run: cargo test --locked --release -- --ignored day_long_recording_writes_full_index_in_blocks
       - run: cargo build --locked --release
       - run: ./smoke.ps1
+      - run: cargo test --locked --release -- --ignored hosted_display_frame
       - run: cargo test --locked --release -- --ignored studio_layout
       - uses: actions/upload-artifact@v6
         with:
@@ -63,7 +64,9 @@ jobs:
       - uses: actions/upload-artifact@v6
         with:
           name: synthetic-mp4
-          path: windows/test-output.mp4
+          path: |
+            windows/test-output.mp4
+            windows/diagnostic.*
           if-no-files-found: error
           retention-days: 2
       - name: Capture, resize and record a test window
