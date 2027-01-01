@@ -1,0 +1,372 @@
+//! GStreamer owns raw frames. Only compressed access units and an optional,
+//! downscaled preview cross the application boundary.
+use crate::{
+    portal::Grant,
+    settings::{Encoder, Settings, Source},
+};
+use anyhow::{Context, Result, bail, ensure};
+use gst::prelude::*;
+use gst_app::AppSink;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const LATEST: &str = "queue max-size-buffers=2 max-size-time=0 max-size-bytes=0 leaky=downstream";
+const NEXT: &str = "queue max-size-buffers=1 max-size-time=0 max-size-bytes=0";
+const PREVIEW: &str = "valve name=gate drop-mode=transform-to-gap ! videorate drop-only=true ! video/x-raw,framerate=15/1 ! videoconvertscale ! video/x-raw,format=RGBA,width=640,height=360,pixel-aspect-ratio=1/1 ! appsink name=preview sync=false async=false enable-last-sample=false max-buffers=1 drop=true wait-on-eos=false";
+
+impl Encoder {
+    pub fn plugin(self) -> &'static str {
+        match self {
+            Self::Cpu => "x264enc",
+            Self::Va => "vah264enc",
+            Self::Nvidia => "nvh264enc",
+            Self::Auto => "auto",
+        }
+    }
+
+    fn resolve(self, s: &Settings) -> Result<Self> {
+        if self != Self::Auto {
+            ensure!(
+                gst::ElementFactory::find(self.plugin()).is_some(),
+                "Missing {}",
+                self.plugin()
+            );
+            return Ok(self);
+        }
+        for encoder in [Self::Nvidia, Self::Va, Self::Cpu] {
+            if gst::ElementFactory::find(encoder.plugin()).is_some()
+                && (encoder == Self::Cpu || encoder.supports(s))
+            {
+                return Ok(encoder);
+            }
+        }
+        bail!("No H.264 encoder. Install the GStreamer x264 plugin")
+    }
+
+    fn supports(self, s: &Settings) -> bool {
+        // A registered plugin is not proof of an available GPU or a usable
+        // encoder session. Probe the actual preset before asking for access
+        // to the desktop, microphone or any network destinations.
+        let info = s.info();
+        let description = format!(
+            "videotestsrc num-buffers=1 pattern=black ! video/x-raw,format=NV12,width={},height={},framerate={}/1 ! {} ! h264parse ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=probe sync=false wait-on-eos=false",
+            info.width,
+            info.height,
+            info.fps,
+            self.description(s)
+        );
+        let Some(pipeline) = gst::parse::launch_full(&description, None, gst::ParseFlags::FATAL_ERRORS)
+            .ok()
+            .and_then(|el| el.downcast::<gst::Pipeline>().ok())
+        else {
+            return false;
+        };
+        let graph = Graph {
+            pipeline,
+            encoder: Some(self),
+            _grant: None,
+        };
+        let Ok(sink) = graph.sink("probe") else {
+            return false;
+        };
+        let Some(bus) = graph.pipeline.bus() else {
+            return false;
+        };
+        graph.pipeline.set_state(gst::State::Playing).is_ok()
+            && bus
+                .timed_pop_filtered(
+                    gst::ClockTime::from_seconds(3),
+                    &[gst::MessageType::Eos, gst::MessageType::Error],
+                )
+                .is_some_and(|msg| msg.type_() == gst::MessageType::Eos)
+            && sink.try_pull_sample(gst::ClockTime::ZERO).is_some()
+    }
+
+    fn description(self, s: &Settings) -> String {
+        let gop = s.fps * 2;
+        let mode = match self {
+            Self::Nvidia => format!("gop-size={gop} bframes=0 zerolatency=true rc-mode=cbr"),
+            Self::Va => format!("key-int-max={gop} b-frames=0 rate-control=cbr"),
+            Self::Cpu => format!(
+                "key-int-max={gop} bframes=0 tune=zerolatency speed-preset=superfast byte-stream=true"
+            ),
+            Self::Auto => unreachable!(),
+        };
+        format!("{} name=encoder bitrate={} {mode}", self.plugin(), s.kbps)
+    }
+}
+
+fn audio(s: &Settings) -> String {
+    let pulse = |monitor: bool| {
+        let device = if monitor { "device=@DEFAULT_MONITOR@" } else { "" };
+        format!(
+            "pulsesrc {device} provide-clock=false buffer-time=80000 latency-time=10000 ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2,format=S16LE ! mix."
+        )
+    };
+    let source = match (s.mic, s.system) {
+        (mic, system) if mic || system => {
+            // A sleeping playback sink may send no samples at all. Keep the
+            // pipeline clock independent of Pulse and mix silence until it wakes.
+            let mic = if mic { pulse(false) } else { String::new() };
+            let system = if system { pulse(true) } else { String::new() };
+            format!(
+                "{mic} {system} audiomixer name=mix force-live=true ignore-inactive-pads=true latency=20000000"
+            )
+        }
+        _ => {
+            let wave = if s.diagnostic {
+                "sine volume=0.1"
+            } else {
+                "silence"
+            };
+            let limit = if s.source == Source::Test && !s.overlay {
+                s.seconds
+                    .map(|secs| format!("num-buffers={}", (u64::from(secs) * 48_000).div_ceil(1024)))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            format!(
+                "audiotestsrc wave={wave} is-live={} samplesperbuffer=1024 {limit}",
+                s.realtime()
+            )
+        }
+    };
+    format!(
+        "{source} ! audio/x-raw,rate=48000,channels=2,format=S16LE ! voaacenc bitrate=160000 ! aacparse ! audio/mpeg,mpegversion=4,stream-format=raw ! appsink name=audio sync=false async=false enable-last-sample=false max-buffers=32 wait-on-eos=false"
+    )
+}
+
+fn single_layer_compositor(s: &Settings) -> bool {
+    #[cfg(test)]
+    return s.single_layer_compositor;
+    #[cfg(not(test))]
+    {
+        let _ = s;
+        false
+    }
+}
+
+fn video(s: &Settings) -> String {
+    let info = s.info();
+    // A standalone preview doesn't need an encoder-sized canvas or a YUV
+    // round trip. Negotiate the actual preview dimensions at the source.
+    let (w, h, fps, format) = if s.recording_or_live() {
+        (info.width, info.height, info.fps, "NV12")
+    } else {
+        (640, 360, 15, "RGBA")
+    };
+    let caps =
+        format!("video/x-raw,format={format},width={w},height={h},pixel-aspect-ratio=1/1,framerate={fps}/1");
+    let camera = "v4l2src name=camera do-timestamp=true ! video/x-raw";
+    let variable_rate = |source: &str| {
+        format!(
+            "{source} ! {LATEST} ! videorate drop-only=true max-rate={fps} ! videoconvertscale n-threads=2 ! video/x-raw,format={format},width={w},height={h},pixel-aspect-ratio=1/1 ! videorate skip-to-first=true max-duplication-time=1000000000 ! {caps}"
+        )
+    };
+    let main = match s.source {
+        Source::Test => {
+            let limit = s
+                .seconds
+                .filter(|_| !s.mic && !s.system)
+                .map(|sec| format!("num-buffers={}", sec * fps))
+                .unwrap_or_default();
+            format!(
+                "videotestsrc pattern=ball is-live={} {limit} ! {caps}",
+                s.realtime()
+            )
+        }
+        Source::X11 => format!(
+            "ximagesrc name=screen use-damage=true ! video/x-raw,framerate={fps}/1 ! {LATEST} ! videoconvertscale n-threads=2 ! {caps}"
+        ),
+        // Duplicate already-converted buffers when a camera has a lower
+        // frame rate or PipeWire only refreshes on screen damage.
+        Source::Camera => variable_rate(camera),
+        Source::Portal => variable_rate("pipewiresrc name=screen do-timestamp=true keepalive-time=100"),
+    };
+    // Avoid a second full-frame pass entirely when there is no overlay.
+    if !s.overlay && !single_layer_compositor(s) {
+        return main;
+    }
+    let overlay = if s.overlay {
+        let (cw, ch) = (w / 4, h / 4);
+        format!(
+            "{camera} ! {LATEST} ! videoconvertscale ! video/x-raw,format={format},width={cw},height={ch} ! mix_video.sink_1"
+        )
+    } else {
+        String::new()
+    };
+    let position = if s.overlay {
+        format!(
+            "sink_1::xpos={} sink_1::ypos={} sink_1::zorder=1",
+            w * 3 / 4 - 24,
+            h * 3 / 4 - 24
+        )
+    } else {
+        String::new()
+    };
+    format!("{main} ! mix_video.sink_0 {overlay} compositor name=mix_video {position} ! {caps}")
+}
+
+// Only enums, bounded numeric values and static strings go through the parser.
+// Network data, recording paths and device names never enter the graph text.
+fn description(s: &Settings, encoder: Option<Encoder>, preview: bool) -> String {
+    let source = video(s);
+    let Some(encoder) = encoder else {
+        return format!("{source} ! {PREVIEW}");
+    };
+    let preview_path = if preview {
+        format!("tee name=split split. ! {LATEST} ! {PREVIEW} split. ! {NEXT} !")
+    } else if encoder == Encoder::Cpu && !s.overlay && !single_layer_compositor(s) {
+        // The compositor normally supplies a scheduling boundary. Without
+        // one, conversion of frame N+1 would wait for H.264 of frame N.
+        format!("{NEXT} !")
+    } else {
+        String::new()
+    };
+    let codec = encoder.description(s);
+    format!(
+        "{source} ! {preview_path} {codec} ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=video sync=false async=false enable-last-sample=false max-buffers=8 wait-on-eos=false {}",
+        audio(s)
+    )
+}
+
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub struct Preview {
+    pub sink: AppSink,
+    pub gate: gst::Element,
+}
+
+pub struct Graph {
+    pub pipeline: gst::Pipeline,
+    pub encoder: Option<Encoder>,
+    // Drop only after the pipeline has released its PipeWire connection.
+    _grant: Option<Grant>,
+}
+
+impl Graph {
+    pub fn new(s: &Settings, preview: bool, stop: &AtomicBool) -> Result<Self> {
+        let encoder = if s.recording_or_live() {
+            Some(s.encoder.resolve(s)?)
+        } else {
+            None
+        };
+        ensure!(preview || encoder.is_some(), "Select a recording or stream");
+        let text = description(s, encoder, preview);
+        let pipeline = gst::parse::launch_full(&text, None, gst::ParseFlags::FATAL_ERRORS)?
+            .downcast::<gst::Pipeline>()
+            .ok()
+            .context("Invalid media graph")?;
+        if let Some(camera) = pipeline.by_name("camera") {
+            camera.set_property("device", format!("/dev/video{}", s.camera));
+        }
+        let grant = if s.source == Source::Portal {
+            let grant = Grant::request(stop)?;
+            grant.configure(&pipeline.by_name("screen").context("Missing screen source")?);
+            Some(grant)
+        } else {
+            None
+        };
+        ensure!(!stop.load(Ordering::Acquire), "Capture cancelled");
+        Ok(Self {
+            pipeline,
+            encoder,
+            _grant: grant,
+        })
+    }
+
+    pub fn sink(&self, name: &str) -> Result<AppSink> {
+        self.pipeline
+            .by_name(name)
+            .and_then(|el| el.downcast().ok())
+            .context("Missing media sink")
+    }
+
+    pub fn preview(&self) -> Result<Preview> {
+        Ok(Preview {
+            sink: self.sink("preview")?,
+            gate: self.pipeline.by_name("gate").context("Missing preview switch")?,
+        })
+    }
+}
+impl Drop for Graph {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gst::ClockTime;
+
+    #[test]
+    fn test_encoder_preset_with_a_real_access_unit() -> Result<()> {
+        gst::init()?;
+        assert!(Encoder::Cpu.supports(&Settings::default()));
+        Ok(())
+    }
+
+    #[test]
+    fn all_device_combinations_parse_without_starting_capture() -> Result<()> {
+        gst::init()?;
+        for source in [Source::Portal, Source::Camera, Source::X11, Source::Test] {
+            for (mic, system) in [(true, true), (false, true), (true, false), (false, false)] {
+                let s = Settings {
+                    source,
+                    mic,
+                    system,
+                    overlay: matches!(source, Source::Portal | Source::X11),
+                    directory: Some("/unused".into()),
+                    ..Default::default()
+                };
+                let graph = description(&s, Some(Encoder::Cpu), true);
+                let pipeline = gst::parse::launch_full(&graph, None, gst::ParseFlags::FATAL_ERRORS)?;
+                assert_eq!(pipeline.current_state(), gst::State::Null);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn synthetic_lower_rate_camera_and_overlay_negotiate_nv12() -> Result<()> {
+        gst::init()?;
+        // Exercise the same filters and compositor with deterministic raw
+        // samples. No real device is opened on development or CI machines.
+        for overlay in [false, true] {
+            let s = Settings {
+                source: if overlay { Source::X11 } else { Source::Camera },
+                overlay,
+                directory: Some("/unused".into()),
+                ..Default::default()
+            };
+            let graph = video(&s)
+                .replace("v4l2src name=camera do-timestamp=true ! video/x-raw",
+                    "videotestsrc num-buffers=12 pattern=green ! video/x-raw,format=YUY2,width=640,height=480,framerate=30/1")
+                .replace("ximagesrc name=screen use-damage=true", "videotestsrc num-buffers=24 pattern=blue");
+            let graph = format!("{graph} ! appsink name=out sync=false wait-on-eos=false max-buffers=1");
+            let pipeline = gst::parse::launch_full(&graph, None, gst::ParseFlags::FATAL_ERRORS)?
+                .downcast::<gst::Pipeline>()
+                .unwrap();
+            let graph = Graph {
+                pipeline,
+                encoder: None,
+                _grant: None,
+            };
+            let sink = graph.sink("out")?;
+            graph.pipeline.set_state(gst::State::Playing)?;
+            let sample = sink
+                .try_pull_sample(ClockTime::from_seconds(3))
+                .context("Missing camera frame")?;
+            let info = gst_video::VideoInfo::from_caps(sample.caps().unwrap())?;
+            assert_eq!(info.format(), gst_video::VideoFormat::Nv12);
+            assert_eq!((info.width(), info.height()), (1920, 1080));
+            assert_eq!(info.fps(), gst::Fraction::new(60, 1));
+            if overlay {
+                let plane = sample.buffer().unwrap().map_readable()?;
+                let at = |x, y| plane[y * 1920usize + x];
+                assert!(at(1660usize, 900usize) > at(300usize, 300usize));
+            }
+        }
+        Ok(())
+    }
+}

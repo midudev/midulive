@@ -1,0 +1,99 @@
+name: Linux alpha
+on:
+  workflow_dispatch:
+  push:
+    branches: ['**']
+    paths:
+      - 'linux/**'
+      - 'crates/portable/**'
+      - '.github/workflows/linux.yml'
+      - 'src/engine/flv.rs'
+      - 'src/engine/rtmp.rs'
+      - 'src/engine/output.rs'
+      - 'src/engine/recorder.rs'
+      - 'src/engine/recorder/index.rs'
+      - 'src/engine/voice.rs'
+      - 'src/engine/core/outputs/test_server.rs'
+      - 'docs/icon.png'
+      - 'src/config/output.rs'
+      - 'src/i18n.rs'
+      - 'src/tls.rs'
+  pull_request:
+    paths:
+      - 'linux/**'
+      - 'crates/portable/**'
+      - '.github/workflows/linux.yml'
+      - 'src/engine/flv.rs'
+      - 'src/engine/rtmp.rs'
+      - 'src/engine/output.rs'
+      - 'src/engine/recorder.rs'
+      - 'src/engine/recorder/index.rs'
+      - 'src/engine/voice.rs'
+      - 'src/engine/core/outputs/test_server.rs'
+      - 'docs/icon.png'
+      - 'src/config/output.rs'
+      - 'src/i18n.rs'
+      - 'src/tls.rs'
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: linux
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev libx11-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-pipewire gstreamer1.0-pulseaudio gstreamer1.0-x \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
+            dbus-x11 xvfb xauth pulseaudio pulseaudio-utils
+          rustup show active-toolchain
+      - run: cargo fmt --check
+      - run: cargo check --locked --no-default-features
+      - run: cargo test --locked --release -- --test-threads=1
+      - run: cargo test --locked --release -- --ignored day_long_recording_writes_full_index_in_blocks
+      - name: GTK preview, record and finish on close
+        env:
+          GSK_RENDERER: cairo
+          GDK_BACKEND: x11
+          GTK_A11Y: none
+        run: dbus-run-session -- xvfb-run -a cargo test --locked --release -- --ignored gtk_preview_stop_and_close_recording
+      - run: cargo build --locked --release
+      - name: Real-time synthetic 1080p60
+        run: timeout 60s target/release/midulive --selftest --encoder cpu --output target/diagnostic
+      - name: X11 and isolated PulseAudio devices
+        run: |
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/virtual-audio"
+          mkdir -m 700 "$XDG_RUNTIME_DIR"
+          export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/native"
+          pulseaudio -n --daemonize --exit-idle-time=-1 \
+            --load="module-native-protocol-unix socket=$XDG_RUNTIME_DIR/native" \
+            --load="module-null-sink sink_name=system_test rate=48000 channels=2" \
+            --load="module-null-sink sink_name=microphone_test rate=48000 channels=2" \
+            --load="module-sine sink=system_test frequency=880" \
+            --load="module-sine sink=microphone_test frequency=440"
+          trap 'pactl exit || true' EXIT
+          pactl set-default-sink system_test
+          pactl set-default-source microphone_test.monitor
+          timeout 25s xvfb-run -a -s '-screen 0 1280x720x24' \
+            target/release/midulive --record --source x11 --encoder cpu --mic --system-audio \
+            --seconds 6 --height 720 --output target/fixtures
+          test "$(find target/fixtures -name '*.mp4' -size +1k -perm 0600 | wc -l)" = 1
+      - name: Compare single-source paths
+        run: cargo test --locked --release -- --ignored compare_single_source_paths --nocapture
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: linux-synthetic-mp4
+          path: |
+            linux/target/diagnostic/*.mp4
+            linux/target/fixtures/*.mp4
+          if-no-files-found: error
+          retention-days: 2

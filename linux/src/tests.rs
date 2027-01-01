@@ -1,0 +1,136 @@
+use crate::{
+    engine::core::fake_server,
+    session,
+    settings::{Encoder, Settings, Source, destination},
+};
+use anyhow::Result;
+use std::{
+    sync::{Arc, atomic::AtomicBool},
+    time::{Duration, Instant},
+};
+
+fn synthetic(dir: &std::path::Path) -> Settings {
+    Settings {
+        source: Source::Test,
+        height: 720,
+        fps: 60,
+        encoder: Encoder::Cpu,
+        directory: Some(dir.to_str().unwrap().to_owned()),
+        seconds: Some(2),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn one_encode_two_local_receivers_and_private_recording() -> Result<()> {
+    gst::init()?;
+    let dir = tempfile::tempdir()?;
+    let mut s = synthetic(dir.path());
+    let mut receivers = Vec::new();
+    for _ in 0..2 {
+        let (port, receiver) = fake_server();
+        receivers.push(receiver);
+        s.destinations.push(destination(
+            &format!("rtmp://127.0.0.1:{port}/live"),
+            "local-test",
+            true,
+        )?);
+    }
+    let report = session::run(s, Arc::default(), |_| {}, None)?;
+    assert_eq!(report.frames, 120);
+    assert_eq!(report.audio, 94);
+    let recording = report.recording.unwrap();
+    assert_eq!(recording.dropped_packets(), 0);
+    let bytes = std::fs::read(&recording.path)?;
+    for tag in [b"avcC", b"mp4a", b"mdat", b"moov"] {
+        assert!(bytes.windows(4).any(|s| s == tag));
+    }
+    for rx in receivers {
+        let messages: Vec<_> = rx.iter().collect();
+        for (kind, min) in [(9, 100), (8, 77)] {
+            let packets: Vec<_> = messages
+                .iter()
+                .filter(|m| m.type_id == kind && m.payload.get(1) == Some(&1))
+                .collect();
+            assert!(
+                packets.len() >= min,
+                "Track {kind} delivered {} packets",
+                packets.len()
+            );
+            assert!(packets.windows(2).all(|p| p[0].timestamp <= p[1].timestamp));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn stalled_preview_does_not_block_the_recording() -> Result<()> {
+    gst::init()?;
+    let dir = tempfile::tempdir()?;
+    let mut s = synthetic(dir.path());
+    s.seconds = Some(1);
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let report = session::run(s, Arc::default(), |_| {}, Some(tx))?;
+    assert!(rx.try_recv().is_ok());
+    assert_eq!(report.recording.unwrap().dropped_packets(), 0);
+    assert!(report.frames >= 55);
+    Ok(())
+}
+
+#[test]
+fn graceful_stop_flushes_the_file_and_exits() -> Result<()> {
+    gst::init()?;
+    let dir = tempfile::tempdir()?;
+    let mut s = synthetic(dir.path());
+    s.seconds = None;
+    let stop = Arc::new(AtomicBool::new(false));
+    let before = Instant::now();
+    let report = session::run(
+        s,
+        stop.clone(),
+        |_| stop.store(true, std::sync::atomic::Ordering::Release),
+        None,
+    )?;
+    assert!(before.elapsed() < Duration::from_secs(8));
+    assert!(report.frames > 0 && report.audio > 0);
+    assert_eq!(report.recording.unwrap().dropped_packets(), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires a release build and an idle machine"]
+fn compare_single_source_paths() -> Result<()> {
+    let cpu = || {
+        use rustix::time::{ClockId, clock_gettime};
+        let t = clock_gettime(ClockId::ProcessCPUTime);
+        Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    };
+    gst::init()?;
+    let dir = tempfile::tempdir()?;
+    for (number, compositor) in [false, true, true, false, false, true, true, false]
+        .into_iter()
+        .enumerate()
+    {
+        let mut s = synthetic(dir.path());
+        s.single_layer_compositor = compositor;
+        s.height = 1080;
+        s.seconds = Some(if number < 2 { 1 } else { 6 });
+        s.offline = true;
+        let expected = u64::from(s.seconds.unwrap()) * 60;
+        let start = Instant::now();
+        let used = cpu();
+        let report = session::run(s, Arc::default(), |_| {}, None)?;
+        let elapsed = start.elapsed();
+        assert_eq!(report.frames, expected);
+        let recording = report.recording.unwrap();
+        assert_eq!(recording.dropped_packets(), 0);
+        println!(
+            "1080p60 · compositor {compositor} · {expected} frames · {} ms · {} CPU ms · {} bytes",
+            elapsed.as_millis(),
+            (cpu() - used).as_millis(),
+            std::fs::metadata(&recording.path)?.len()
+        );
+        std::fs::remove_file(recording.path)?;
+    }
+    Ok(())
+}

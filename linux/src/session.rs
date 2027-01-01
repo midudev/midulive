@@ -1,0 +1,396 @@
+use crate::{
+    avc::Avc,
+    engine::{
+        flv, output::DestState, outputs::Outputs, recorder::Recording, video_encoder::KeyframeRequester,
+    },
+    graph::{Graph, Preview},
+    i18n::tr,
+    settings::{Encoder, Settings, Source},
+};
+use anyhow::{Context, Result, bail, ensure};
+use crossbeam_channel::Sender;
+use gst::{ClockTime, prelude::*};
+use gst_app::AppSink;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+pub struct Status {
+    pub frames: u64,
+    pub elapsed: Duration,
+    pub encoder: Option<Encoder>,
+    pub live: usize,
+    pub destinations: usize,
+    pub network_drops: u64,
+    pub file_drops: u64,
+}
+
+impl Status {
+    pub fn line(&self) -> String {
+        let seconds = self.elapsed.as_secs();
+        let clock = format!(
+            "{:02}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        );
+        let Some(encoder) = self.encoder else {
+            return format!("{} · {clock}", tr("Vista previa", "Preview"));
+        };
+        let fps = self.frames as f64 / self.elapsed.as_secs_f64().max(0.01);
+        let mut line = format!("{clock} · {} · {fps:.1} fps", encoder.plugin());
+        if self.destinations > 0 {
+            line.push_str(&format!(
+                " · {}/{} {}",
+                self.live,
+                self.destinations,
+                tr("en directo", "live")
+            ));
+        }
+        if self.file_drops + self.network_drops > 0 {
+            line.push_str(&format!(
+                " · {} MP4 {} / RTMP {}",
+                tr("Descartes", "Drops"),
+                self.file_drops,
+                self.network_drops
+            ));
+        }
+        line
+    }
+}
+
+pub struct Report {
+    pub frames: u64,
+    pub audio: u64,
+    pub elapsed: Duration,
+    pub encoder: Option<Encoder>,
+    pub recording: Option<Recording>,
+}
+
+impl Report {
+    pub fn summary(&self) -> String {
+        let Some(enc) = self.encoder else {
+            return tr("Vista previa finalizada", "Preview stopped").to_owned();
+        };
+        let mut summary = format!(
+            "{} · {} {} · {} AAC · {:.3} s",
+            enc.plugin(),
+            self.frames,
+            tr("fotogramas", "frames"),
+            self.audio,
+            self.elapsed.as_secs_f64(),
+        );
+        if let Some(recording) = &self.recording {
+            summary.push_str(&format!(
+                " · {} {} · {}",
+                recording.dropped_packets(),
+                tr("paquetes descartados", "dropped packets"),
+                recording.path.display()
+            ));
+        }
+        summary
+    }
+}
+
+struct Sample {
+    time: ClockTime,
+    sample: gst::Sample,
+}
+
+impl Sample {
+    fn from(sample: gst::Sample) -> Result<Self> {
+        let buffer = sample.buffer().context("Empty encoder sample")?;
+        let pts = buffer.pts().context("Missing presentation time")?;
+        // Encoder PTS may start hours from zero. Use the same pipeline running
+        // time as the audio track, including any initial device offset.
+        let time = sample
+            .segment()
+            .and_then(|s| s.downcast_ref::<ClockTime>())
+            .and_then(|segment| segment.to_running_time(pts))
+            .context("Invalid media timeline")?;
+        Ok(Self { time, sample })
+    }
+
+    fn send(self, output: &mut Outputs, avc: Option<&mut Avc>) -> Result<()> {
+        let ts = self.time.mseconds() as u32;
+        let buffer = self.sample.buffer().context("Empty sample")?;
+        let bytes = buffer.map_readable().context("Unreadable sample")?;
+        if let Some(avc) = avc {
+            avc.packetize(&bytes, ts, |packet| output.push(packet))?;
+        } else {
+            ensure!(!bytes.is_empty() && bytes.len() <= 65536, "Invalid AAC packet");
+            output.push(flv::audio_frame_track(&bytes, ts, 0));
+        }
+        Ok(())
+    }
+}
+
+struct Track {
+    sink: AppSink,
+    pending: Option<Sample>,
+    last: Option<ClockTime>,
+    ended: bool,
+    count: u64,
+}
+
+impl Track {
+    fn new(sink: AppSink) -> Self {
+        Self {
+            sink,
+            pending: None,
+            last: None,
+            ended: false,
+            count: 0,
+        }
+    }
+
+    fn pull(&mut self, timeout: ClockTime) -> Result<()> {
+        if self.pending.is_some() || self.ended {
+            return Ok(());
+        }
+        if let Some(sample) = self.sink.try_pull_sample(timeout) {
+            let frame = Sample::from(sample)?;
+            ensure!(
+                self.last.is_none_or(|last| frame.time >= last),
+                "Encoder timestamps regressed"
+            );
+            self.pending = Some(frame);
+        } else if self.sink.is_eos() {
+            self.ended = true;
+        }
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Option<Sample> {
+        let sample = self.pending.take()?;
+        self.last = Some(sample.time);
+        self.count += 1;
+        Some(sample)
+    }
+}
+
+struct Media {
+    video: Track,
+    audio: Track,
+    avc: Avc,
+    keyframe: Arc<AtomicBool>,
+    pad: gst::Pad,
+    outputs: Outputs,
+    opened: bool,
+}
+
+impl Media {
+    fn new(s: &Settings, graph: &Graph) -> Result<Self> {
+        let keyframe = Arc::new(AtomicBool::new(false));
+        let flag = keyframe.clone();
+        let request: KeyframeRequester = Arc::new(move |_, _| flag.store(true, Ordering::Release));
+        Ok(Self {
+            video: Track::new(graph.sink("video")?),
+            audio: Track::new(graph.sink("audio")?),
+            avc: Avc::default(),
+            keyframe,
+            pad: graph
+                .pipeline
+                .by_name("encoder")
+                .and_then(|e| e.static_pad("src"))
+                .context("Missing H.264 output")?,
+            outputs: Outputs::new(s.info(), request),
+            opened: false,
+        })
+    }
+
+    fn pump(&mut self, s: &Settings) -> Result<bool> {
+        // Keep one compressed packet per track. Wait only for the missing track,
+        // never poll an empty raw-frame queue at the desktop refresh rate.
+        const WAIT: ClockTime = ClockTime::from_mseconds(20);
+        self.video.pull(WAIT)?;
+        self.audio.pull(WAIT)?;
+        let video = match (&self.video.pending, &self.audio.pending) {
+            (Some(video), Some(audio)) => video.time <= audio.time,
+            (Some(_), None) if self.audio.ended => true,
+            (None, Some(_)) if self.video.ended => false,
+            _ => return Ok(false),
+        };
+        // Open files/streams only after the actual source and codecs negotiated.
+        if !self.opened {
+            if let Some(dir) = &s.directory {
+                self.outputs.record(dir)?;
+            }
+            if !s.destinations.is_empty() {
+                self.outputs.publish(&s.destinations)?;
+            }
+            self.opened = true;
+        }
+        if self.keyframe.swap(false, Ordering::AcqRel) && self.video.count != 0 {
+            self.pad.send_event(
+                gst_video::UpstreamForceKeyUnitEvent::builder()
+                    .all_headers(true)
+                    .build(),
+            );
+        }
+        if video {
+            self.video
+                .pop()
+                .unwrap()
+                .send(&mut self.outputs, Some(&mut self.avc))?;
+        } else {
+            self.audio.pop().unwrap().send(&mut self.outputs, None)?;
+        }
+        Ok(true)
+    }
+
+    fn status(&self, status: &mut Status) -> Result<()> {
+        status.frames = self.video.count;
+        if let Some(live) = &self.outputs.live {
+            for dest in live.statuses() {
+                status.destinations += 1;
+                status.live += usize::from(dest.state() == DestState::Live);
+                status.network_drops += dest.dropped_frames.load(Ordering::Relaxed);
+            }
+        }
+        if let Some((_, file)) = &self.outputs.file {
+            status.file_drops = file.dropped_packets();
+            if let Some(error) = file.error() {
+                bail!("{error}");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn bus_messages(bus: &gst::Bus) -> Result<bool> {
+    let mut ended = false;
+    while let Some(message) = bus.pop() {
+        match message.view() {
+            gst::MessageView::Error(error) => bail!("GStreamer · {}", error.error()),
+            gst::MessageView::Eos(_) => ended = true,
+            _ => (),
+        }
+    }
+    Ok(ended)
+}
+
+pub fn run(
+    s: Settings,
+    stop: Arc<AtomicBool>,
+    mut notify: impl FnMut(Status),
+    preview: Option<Sender<Preview>>,
+) -> Result<Report> {
+    s.validate()?;
+    let graph = Graph::new(&s, preview.is_some(), &stop)?;
+    if let Some(sender) = preview {
+        sender
+            .try_send(graph.preview()?)
+            .map_err(|_| anyhow::anyhow!("Preview unavailable"))?;
+    }
+    let pipeline = &graph.pipeline;
+    let bus = pipeline.bus().context("Missing GStreamer bus")?;
+    let mut media = graph.encoder.map(|_| Media::new(&s, &graph)).transpose()?;
+    if pipeline.set_state(gst::State::Playing).is_err() {
+        bus_messages(&bus)?;
+        bail!("Could not start capture");
+    }
+    let start = Instant::now();
+    let mut update = start;
+    let mut progress = start;
+    let mut stopping = None;
+    let mut eos = false;
+    let finite = s.source == Source::Test && !s.mic && !s.system && s.seconds.is_some();
+    loop {
+        eos |= bus_messages(&bus)?;
+        let elapsed = start.elapsed();
+        let expired = !finite && s.seconds.is_some_and(|secs| elapsed.as_secs() >= u64::from(secs));
+        if stopping.is_none() && (stop.load(Ordering::Acquire) || expired) {
+            if media.is_none() {
+                break;
+            }
+            // Let the sinks keep draining while upstream is asked to finish.
+            pipeline.call_async(|pipe| {
+                pipe.send_event(gst::event::Eos::new());
+            });
+            stopping = Some(Instant::now());
+        }
+        if let Some(since) = stopping {
+            ensure!(
+                since.elapsed() < Duration::from_secs(5),
+                "Capture shutdown timed out"
+            );
+        }
+        if update.elapsed() >= Duration::from_millis(500) {
+            let mut status = Status {
+                frames: 0,
+                elapsed,
+                encoder: graph.encoder,
+                live: 0,
+                destinations: 0,
+                network_drops: 0,
+                file_drops: 0,
+            };
+            if let Some(media) = &media {
+                media.status(&mut status)?;
+            }
+            notify(status);
+            update = Instant::now();
+        }
+        if let Some(media) = &mut media {
+            if media.pump(&s)? {
+                progress = Instant::now();
+            }
+            if media.video.ended && media.audio.ended {
+                bus_messages(&bus)?;
+                break;
+            }
+            if stopping.is_none() && !finite && (media.video.ended || media.audio.ended) {
+                bail!("A capture device stopped");
+            }
+            ensure!(
+                progress.elapsed() < Duration::from_secs(10),
+                "No frames received for 10 seconds"
+            );
+        } else {
+            if eos {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    }
+    let elapsed = start.elapsed();
+    let encoder = graph.encoder;
+    drop(graph);
+    let mut report = Report {
+        frames: 0,
+        audio: 0,
+        elapsed,
+        encoder,
+        recording: None,
+    };
+    if let Some(mut media) = media {
+        report.frames = media.video.count;
+        report.audio = media.audio.count;
+        report.recording = media.outputs.finish();
+        if let Some(error) = report.recording.as_ref().and_then(Recording::error) {
+            bail!("{error}");
+        }
+        ensure!(report.frames > 0 && report.audio > 0, "Empty recording");
+        if s.diagnostic && !stop.load(Ordering::Acquire) {
+            let expected = u64::from(s.seconds.unwrap()) * u64::from(s.fps);
+            ensure!(
+                report.frames == expected,
+                "Diagnostic frame loss. {} / {expected}",
+                report.frames
+            );
+            ensure!(
+                report
+                    .recording
+                    .as_ref()
+                    .is_some_and(|r| r.dropped_packets() == 0),
+                "Diagnostic packet loss"
+            );
+        }
+    }
+    Ok(report)
+}
