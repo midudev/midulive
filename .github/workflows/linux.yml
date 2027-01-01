@@ -65,7 +65,7 @@ jobs:
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
             dbus-x11 xvfb xauth pulseaudio pulseaudio-utils gnome-keyring \
-            ffmpeg openssl jq rpm desktop-file-utils appstream
+            ffmpeg openssl jq
       - run: rustup show active-toolchain
       - run: cargo fmt --check
       - run: cargo check --locked --no-default-features
@@ -110,8 +110,47 @@ jobs:
           test "$(find target/fixtures -name '*.mp4' -size +1k -perm 0600 | wc -l)" = 1
       - name: Compare single-source paths
         run: cargo test --locked --release -- --ignored compare_single_source_paths --nocapture
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: linux-synthetic-mp4
+          path: |
+            linux/target/diagnostic/*.mp4
+            linux/target/fixtures/*.mp4
+          if-no-files-found: error
+          retention-days: 2
+  # A binary works with the system libraries it was built against and newer ones,
+  # so the packages come from the oldest supported distribution.
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container: debian:12
+    defaults:
+      run:
+        shell: bash
+        working-directory: linux
+    steps:
+      - name: Install native build and test dependencies
+        working-directory: /
+        run: |
+          apt-get -o Acquire::Retries=2 update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=2 \
+            install -y -qq --no-install-recommends \
+            ca-certificates curl git build-essential cmake clang pkg-config \
+            libgtk-4-dev libx11-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-pipewire gstreamer1.0-pulseaudio gstreamer1.0-x \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
+            ffmpeg openssl dpkg-dev rpm desktop-file-utils appstream
+          curl -sSf --retry 2 https://sh.rustup.rs | sh -s -- -y -q --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: cargo test --locked --release -- --test-threads=1
+      - run: cargo build --locked --release
       - name: Build and check the packages
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           ./package.sh
           desktop-file-validate packaging/dev.midu.Midulive.desktop
           dpkg-deb -x target/package/*.deb target/verify
@@ -123,24 +162,23 @@ jobs:
           path: linux/target/package/*
           if-no-files-found: error
           retention-days: 7
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: linux-synthetic-mp4
-          path: |
-            linux/target/diagnostic/*.mp4
-            linux/target/fixtures/*.mp4
-          if-no-files-found: error
-          retention-days: 2
   # Dependencies differ between distributions: install each package on a clean
   # system, and record with whatever encoders it brings.
   install:
-    needs: linux
+    needs: package
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        image: ['ubuntu:24.04', 'debian:trixie-slim', 'fedora:latest']
+        image:
+          - debian:12
+          - debian:13
+          - ubuntu:24.04
+          - fedora:latest
+          - opensuse/tumbleweed
+          - opensuse/leap:16.0
+          - archlinux:latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:

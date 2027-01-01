@@ -1,5 +1,6 @@
-# Package a binary that package.sh has already built. Fedora without RPM Fusion
-# has OpenH264 in place of x264; the application uses whichever it finds.
+# Package a binary that package.sh has already built. Each alternative lists the
+# name in Fedora first and in openSUSE second. Both have OpenH264 in place of
+# x264 by default; the application uses whichever it finds.
 %global debug_package %{nil}
 %global _build_id_links none
 
@@ -9,12 +10,12 @@ Release:        %{app_release}
 Summary:        Stream and record your screen, camera and microphone
 License:        GPL-3.0-only
 URL:            https://github.com/midudev/midulive
-Requires:       gstreamer1-plugins-base
-Requires:       gstreamer1-plugins-good
-Requires:       gstreamer1-plugins-bad-free
-Requires:       pipewire-gstreamer
+Requires:       (gstreamer1-plugins-base or gstreamer-plugins-base)
+Requires:       (gstreamer1-plugins-good or gstreamer-plugins-good)
+Requires:       (gstreamer1-plugins-bad-free or gstreamer-plugins-bad)
+Requires:       (pipewire-gstreamer or gstreamer-plugin-pipewire)
 Requires:       xdg-desktop-portal
-Requires:       (gstreamer1-plugin-openh264 or gstreamer1-plugins-ugly)
+Requires:       (gstreamer1-plugin-openh264 or gstreamer1-plugins-ugly or gstreamer-plugins-bad)
 Recommends:     gnome-keyring
 
 %description

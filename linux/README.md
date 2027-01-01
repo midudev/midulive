@@ -10,12 +10,13 @@ The **linux-x64-alpha-test** artifact of a successful run has packages for x86-6
 
 | Distribution | Install |
 | --- | --- |
-| Ubuntu 24.04, Debian 13 or later | `sudo apt install ./midulive_*_amd64.deb` |
+| Debian 12, Ubuntu 24.04 or later, and derivatives | `sudo apt install ./midulive_*_amd64.deb` |
 | Fedora 43 or later | `sudo dnf install ./midulive-*.x86_64.rpm` |
+| openSUSE Leap 16 or Tumbleweed | `sudo zypper install --allow-unsigned-rpm ./midulive-*.x86_64.rpm` |
 | Arch, Omarchy and derivatives | `makepkg -si` with [this PKGBUILD](packaging/PKGBUILD) once its tag is published. Until then, use the `.tar.gz` |
-| Others with glibc 2.39 | Extract the `.tar.gz`, install the GStreamer plugins and run `./midulive` |
+| Others with glibc 2.34, GTK 4.8 and GStreamer 1.22 or later | Extract the `.tar.gz`, install the GStreamer plugins and run `./midulive` |
 
-- **Encoding.** NVIDIA (NVENC) and AMD or Intel (VA-API) are used when they work, and the CPU otherwise. Arch needs `gst-plugin-va` for VA-API. Fedora ships OpenH264 for the CPU. `gstreamer1-plugins-ugly` from RPM Fusion adds x264, with better quality at the same bitrate.
+- **Encoding.** NVIDIA (NVENC) and AMD or Intel (VA-API) are used when they work, and the CPU otherwise. Arch needs `gst-plugin-va` for VA-API. Fedora and openSUSE ship OpenH264 for the CPU. In Fedora, `gstreamer1-plugins-ugly` from RPM Fusion adds x264, with better quality at the same bitrate.
 - **Screen capture** needs the portal of your desktop, such as `xdg-desktop-portal-gnome`, `-kde`, `-hyprland` or `-wlr`.
 - **Remembering keys** needs a keyring, such as GNOME Keyring or KWallet.
 
@@ -62,15 +63,17 @@ cargo test --locked --release -- --ignored sustained_multistream_and_recording -
 cargo test --locked --release -- --ignored compare_single_source_paths --nocapture
 ```
 
-Run `target/release/midulive` to open the studio. `./package.sh` turns that binary into `.deb`, `.rpm` and `.tar.gz` packages. `./check-devices.sh` and `./check-keyring.sh` run the tests that need a microphone, a display or a keyring against disposable ones. Use `cargo build --locked --release --no-default-features` for the CLI without GTK. Wayland capture still needs a desktop session. The multistream test records 90 seconds of synthetic 1080p60 while publishing to three loopback receivers. The last test compares identical offline 1080p60 workloads after a warm-up and prints both elapsed time and process CPU time. Regenerate Rust dependency notices with `./licenses.sh` and cargo-about when the lockfile changes.
+Run `target/release/midulive` to open the studio. `./package.sh` turns that binary into `.deb`, `.rpm` and `.tar.gz` packages. Build on Debian 12 if they have to work on other distributions: a binary needs system libraries at least as new as those it was built with. `./check-devices.sh` and `./check-keyring.sh` run the tests that need a microphone, a display or a keyring against disposable ones. Use `cargo build --locked --release --no-default-features` for the CLI without GTK. Wayland capture still needs a desktop session. The multistream test records 90 seconds of synthetic 1080p60 while publishing to three loopback receivers. The last test compares identical offline 1080p60 workloads after a warm-up and prints both elapsed time and process CPU time. Regenerate Rust dependency notices with `./licenses.sh` and cargo-about when the lockfile changes.
 
 ## Español
 
 **Versión alfa para Linux.** El artefacto **linux-x64-alpha-test** de una ejecución correcta trae los paquetes para x86-64 y caduca a los siete días. No están firmados: comprueba antes `sha256sum -c SHA256SUMS`.
 
-- **Ubuntu 24.04, Debian 13 o posterior:** `sudo apt install ./midulive_*_amd64.deb`
+- **Debian 12, Ubuntu 24.04 o posterior, y derivadas:** `sudo apt install ./midulive_*_amd64.deb`
 - **Fedora 43 o posterior:** `sudo dnf install ./midulive-*.x86_64.rpm`. Trae OpenH264. Con `gstreamer1-plugins-ugly`, de RPM Fusion, se usa x264, que da más calidad con el mismo bitrate.
+- **openSUSE Leap 16 o Tumbleweed:** `sudo zypper install --allow-unsigned-rpm ./midulive-*.x86_64.rpm`
 - **Arch, Omarchy y derivadas:** `makepkg -si` con [este PKGBUILD](packaging/PKGBUILD) cuando se publique su etiqueta. Hasta entonces, usa el `.tar.gz`. Para codificar con AMD o Intel, instala `gst-plugin-va`.
+- **Otras con glibc 2.34, GTK 4.8 y GStreamer 1.22 o posterior:** extrae el `.tar.gz`, instala los complementos de GStreamer y ejecuta `./midulive`.
 
 Para capturar la pantalla hace falta el portal de tu escritorio (`xdg-desktop-portal-gnome`, `-kde`, `-hyprland` o `-wlr`). Para recordar las claves, un llavero como GNOME Keyring o KWallet.
 

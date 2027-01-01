@@ -1,6 +1,6 @@
 #!/bin/bash
 # Package a release build as .deb, .rpm and .tar.gz in target/package.
-# Build on the oldest supported distribution: glibc only works forwards.
+# Build on the oldest supported distribution, Debian 12: glibc only works forwards.
 # Usage: package.sh [BINARY]
 set -euo pipefail
 cd "$(dirname "$0")"
