@@ -218,6 +218,11 @@ impl Client {
         self.oauth.tokens()
     }
 
+    /// Con qué nombre se entra en el chat de `channel`: el de la propia cuenta.
+    pub fn nick<'a>(&'a self, channel: &'a str) -> &'a str {
+        channel
+    }
+
     pub fn access_token(&self) -> (String, u64) {
         self.oauth.access_token()
     }

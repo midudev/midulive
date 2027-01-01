@@ -209,13 +209,14 @@ fn session(
     if !valid_channel(channel) {
         bail!("{}", tr("Canal de Twitch no válido", "Invalid Twitch channel"));
     }
+    let nick = client.nick(channel);
     let (token, generation) = client.access_token();
     if !valid_token(&token) {
         bail!("{}", tr("Token de Twitch no válido", "Invalid Twitch token"));
     }
     let mut stream = crate::http::tls_connect(HOST, PORT, Duration::from_secs(10))?;
     let login = format!(
-        "CAP REQ :twitch.tv/tags twitch.tv/commands\r\nPASS oauth:{token}\r\nNICK {channel}\r\nJOIN #{channel}\r\n"
+        "CAP REQ :twitch.tv/tags twitch.tv/commands\r\nPASS oauth:{token}\r\nNICK {nick}\r\nJOIN #{channel}\r\n"
     );
     stream.write_all(login.as_bytes())?;
     stream.flush()?;
@@ -314,7 +315,7 @@ fn session(
                     let _ = events.send_blocking(ChatEvent::Notice(text));
                 }
                 _ => {
-                    if let Some(event) = to_event(&msg, channel) {
+                    if let Some(event) = to_event(&msg, nick) {
                         let _ = events.send_blocking(event);
                     }
                 }
@@ -518,12 +519,13 @@ fn moderator(msg: &IrcMessage) -> Option<(u64, u64)> {
     (local && user != 0 && room != 0 && user != room && msg.tag("mod") == Some("1")).then_some((user, room))
 }
 
-fn to_event(msg: &IrcMessage, channel: &str) -> Option<ChatEvent> {
+/// `me`: el nombre con el que se entró en el chat.
+fn to_event(msg: &IrcMessage, me: &str) -> Option<ChatEvent> {
     let display_name = |msg: &IrcMessage| {
         msg.tag("display-name").map(str::to_string).or_else(|| msg.nick.clone()).unwrap_or_default()
     };
     match msg.command.as_str() {
-        "JOIN" if msg.nick.as_deref() == Some(channel) => Some(ChatEvent::Status(ChatStatus::Connected)),
+        "JOIN" if msg.nick.as_deref() == Some(me) => Some(ChatEvent::Status(ChatStatus::Connected)),
         "PRIVMSG" => {
             let raw = msg.trailing.clone().unwrap_or_default();
             let (text, action) = match raw.strip_prefix("\u{1}ACTION ") {
@@ -563,7 +565,7 @@ fn to_event(msg: &IrcMessage, channel: &str) -> Option<ChatEvent> {
         "CLEARCHAT" => Some(ChatEvent::Clear(msg.trailing.clone())),
         "CLEARMSG" => msg.tag("target-msg-id").map(|id| ChatEvent::Delete(id.to_string())),
         "GLOBALUSERSTATE" | "USERSTATE" => Some(ChatEvent::Me {
-            display_name: msg.tag("display-name").unwrap_or(channel).to_string(),
+            display_name: msg.tag("display-name").unwrap_or(me).to_string(),
             color: parse_color(msg.tag("color")),
             badges: badges(msg.tag("badges")),
         }),
