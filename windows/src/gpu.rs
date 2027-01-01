@@ -1,6 +1,9 @@
 //! One immediate context. Screen, composed canvas and preview stay on the GPU.
 //! Only the software encoder uses staging textures.
-use crate::mf::{self, Format, Transform};
+use crate::{
+    encoder::Codec,
+    mf::{self, Format, Transform},
+};
 use anyhow::{Context, Result, ensure};
 use std::{
     cell::{Cell, RefCell},
@@ -544,7 +547,7 @@ impl Plane {
 }
 
 pub struct Video {
-    pub codec: Transform,
+    pub codec: Codec,
     pub fallback_reason: Option<String>,
     path: Input,
 }
@@ -637,7 +640,7 @@ impl Video {
             )
         };
         Ok(Self {
-            codec: Transform::h264(gpu.format, None)?,
+            codec: Codec::software(gpu.format)?,
             fallback_reason: Some(reason),
             path: Input::Software(readback, None),
         })
@@ -692,7 +695,7 @@ impl Video {
                 match Transform::h264(gpu.format, Some((&encoder, &manager))) {
                     Ok(codec) => {
                         return Ok(Self {
-                            codec,
+                            codec: Codec::hardware(codec)?,
                             path,
                             fallback_reason: None,
                         });
@@ -706,7 +709,7 @@ impl Video {
             Err(last_error.context("No hardware encoder")?).context("D3D11 encoder negotiation failed")
         }
     }
-    pub fn frame(&mut self, gpu: &Gpu, time: i64, duration: i64) -> Result<()> {
+    pub fn sample(&mut self, gpu: &Gpu) -> Result<IMFSample> {
         let sample = match &mut self.path {
             Input::Hardware(..) => self.path.hardware_sample(gpu)?,
             Input::Software(readback, cached) => {
@@ -718,14 +721,14 @@ impl Video {
                 {
                     let sample = unsafe { MFCreateSample()? };
                     unsafe { sample.AddBuffer(&*buffer)? };
-                    return self.codec.input(&sample, time, duration);
+                    return Ok(sample);
                 }
                 let sample = readback.sample(gpu)?;
                 *cached = Some((generation, unsafe { sample.GetBufferByIndex(0)? }));
                 sample
             }
         };
-        self.codec.input(&sample, time, duration)
+        Ok(sample)
     }
 }
 impl Input {

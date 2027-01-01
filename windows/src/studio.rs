@@ -305,12 +305,16 @@ fn run(
                             Command::Record(dir) => s.outputs.record(&dir)?,
                             Command::Stream(dests) => s.outputs.publish(&dests)?,
                             Command::StopRecord if s.outputs.live.is_some() => {
+                                s.flush_submitted()?;
                                 if let Some(file) = s.detach_file() {
                                     pending.push(file);
                                 }
                             }
                             Command::StopRecord => report(events, session.take().unwrap().finish()),
-                            Command::StopStream if s.outputs.file.is_some() => s.outputs.stop_stream(),
+                            Command::StopStream if s.outputs.file.is_some() => {
+                                s.flush_submitted()?;
+                                s.outputs.stop_stream();
+                            }
                             Command::StopStream => report(events, session.take().unwrap().finish()),
                             _ => {}
                         }

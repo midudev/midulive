@@ -1,6 +1,6 @@
 //! One H.264/AAC pair per session. Both outputs receive the same packets.
 use crate::{
-    avc::Avc,
+    encoder::Timing,
     engine::{
         flv::{self, StreamInfo},
         outputs::Outputs,
@@ -53,7 +53,6 @@ fn clock_sleeps_until_work_and_never_through_backpressure() {
 pub struct Session {
     video: Video,
     audio: Transform,
-    avc: Avc,
     idr: Arc<AtomicBool>,
     last_idr: u64,
     pub frames: u64,
@@ -81,14 +80,9 @@ impl Session {
         let flag = idr.clone();
         let request: KeyframeRequester = Arc::new(move |_, _| flag.store(true, Ordering::Release));
         let outputs = Outputs::new(stream_info(gpu.format), request);
-        let mut avc = Avc::default();
-        if let Some(data) = video.codec.sequence_header() {
-            avc.packetize(&data, 0, |_| {})?;
-        }
         Ok(Self {
             video,
             audio,
-            avc,
             idr,
             frames: 0,
             encoded: 0,
@@ -102,33 +96,30 @@ impl Session {
         self.video.accelerated()
     }
 
+    pub fn threaded(&self) -> bool {
+        matches!(self.video.codec, crate::encoder::Codec::Threaded(_))
+    }
+
     pub fn fallback_reason(&self) -> Option<&str> {
         self.video.fallback_reason.as_deref()
     }
 
-    fn video_output(&mut self, finish: bool) -> Result<()> {
-        let mut emit = |sample: &IMFSample| -> Result<()> {
-            let time = unsafe { sample.GetSampleTime()? }.max(0);
-            let ts = (time / 10_000) as u32;
-            mf::with_bytes(sample, |data| {
-                self.avc.packetize(data, ts, |packet| {
-                    if !packet.header {
-                        self.encoded += 1;
-                    }
-                    self.outputs.push(packet);
-                })
-            })
-        };
-        if finish {
-            self.video.codec.finish(emit)
-        } else {
-            self.video.codec.poll(&mut emit)
-        }
+    fn video_output(&mut self, wait: bool, finish: bool) -> Result<()> {
+        self.video.codec.drain(wait, finish, |packet| {
+            if !packet.header {
+                self.encoded += 1;
+            }
+            self.outputs.push(packet);
+        })
+    }
+
+    pub fn flush_submitted(&mut self) -> Result<()> {
+        self.video_output(true, false)
     }
 
     pub fn video_ready(&mut self) -> Result<bool> {
         if !self.video.codec.ready() {
-            self.video_output(false)?;
+            self.video_output(false, false)?;
         }
         Ok(self.video.codec.ready())
     }
@@ -138,14 +129,24 @@ impl Session {
             return Ok(false);
         }
         let fps = gpu.format.fps;
-        if self.idr.swap(false, Ordering::AcqRel) || index - self.last_idr >= 2 * u64::from(fps) {
-            self.video.codec.request_idr();
+        let idr = self.idr.swap(false, Ordering::AcqRel) || index - self.last_idr >= 2 * u64::from(fps);
+        if idr {
             self.last_idr = index;
         }
-        let ts = timestamp(index, fps);
-        self.video.frame(gpu, ts, timestamp(index + 1, fps) - ts)?;
+        let time = timestamp(index, fps);
+        let timing = Timing {
+            time,
+            duration: timestamp(index + 1, fps) - time,
+            idr,
+        };
+        let sample = self.video.sample(gpu)?;
+        if !self.accelerated() {
+            self.flush_submitted()?;
+        }
+        self.video.codec.input(&sample, timing)?;
         self.frames += 1;
-        self.video_output(false)?;
+        // Deliver the first keyframe before the first block of audio.
+        self.video_output(self.frames == 1, false)?;
         Ok(true)
     }
 
@@ -186,7 +187,7 @@ impl Session {
     }
 
     pub fn finish_counted(mut self) -> Result<(Option<Recording>, u64)> {
-        let video = self.video_output(true);
+        let video = self.video_output(true, true);
         let audio = self.audio_output(true);
         let result = self.outputs.finish();
         video?;

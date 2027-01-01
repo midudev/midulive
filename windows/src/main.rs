@@ -21,6 +21,7 @@ mod tls;
 #[path = "../../crates/portable/avc.rs"]
 mod avc;
 mod capture;
+mod encoder;
 mod gpu;
 mod mf;
 use engine::session;

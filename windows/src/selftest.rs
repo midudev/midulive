@@ -32,6 +32,8 @@ pub fn run(software: bool) -> Result<()> {
     session.outputs.record(folder.to_str().context("Output path")?)?;
     let encoder = if session.accelerated() {
         "hardware"
+    } else if session.threaded() {
+        "software (pipelined)"
     } else {
         "software"
     };
