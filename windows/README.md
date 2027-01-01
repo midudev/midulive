@@ -4,6 +4,8 @@
 
 > **Early beta.** Test your own computer before a live show. GPU drivers, webcams, audio devices and sustained 1080p60 still need testing on physical Windows machines. The executable is unsigned. Windows may show a SmartScreen warning. Use the official GitHub release and compare the SHA-256 against its companion file.
 
+The downloadable beta.1 predates the performance changes on `perf-native`. The [Windows test runs](https://github.com/midudev/midulive/actions/workflows/windows.yml?query=branch%3Aperf-native) include temporary builds and paired results for that branch.
+
 ## First recording
 
 1. Extract the ZIP and open **Midulive.exe**. Windows 11 N needs the Media Feature Pack. Allow desktop apps to use your camera and microphone under Windows **Settings → Privacy & security** if you plan to use them.
@@ -32,7 +34,7 @@ This beta has one horizontal canvas, a screen or window, an optional camera, mic
 
 ### Development
 
-Install stable Rust for x64 MSVC, Visual Studio Build Tools with **Desktop development with C++** and a current Windows SDK. Work from the repository's `windows` directory so Cargo picks up the isolated workspace and static CRT settings.
+Install stable Rust for x64 MSVC, CMake, Visual Studio Build Tools with **Desktop development with C++** and a current Windows SDK. Work from the repository's `windows` directory so Cargo picks up the isolated workspace and static CRT settings.
 
 ```powershell
 cd windows
@@ -48,9 +50,22 @@ cargo build --locked --release
 
 The capture test requires a desktop and opens its own temporary window. The separate monitor test only runs on a disposable GitHub runner. The package is in `target/package`. Regenerate this build's notices using `windows/licenses.sh` with cargo-about after dependency changes.
 
-Win32 owns the native controls and DXGI preview. Windows Graphics Capture feeds D3D11 textures. The camera reader accepts DXGI samples or falls back to RGB32 upload. HLSL renders the composition and converts it to BT.709 NV12. The adapter-matched hardware encoder uses a Media Foundation sample pool. The software path reads back the two planes. WASAPI microphone and loopback feed a common 48 kHz clock. The Windows workspace imports the repository's FLV, RTMP, TLS, output, MP4 and voice code directly.
+Win32 owns the native controls and DXGI preview. Windows Graphics Capture feeds D3D11 textures. The camera reader accepts DXGI samples or falls back to RGB32 upload. A moving camera over a static screen updates just its rectangle. HLSL converts the output to BT.709 NV12 for the adapter-matched Media Foundation hardware encoder. CPU encoding overlaps capture with one frame in flight. It reads back both planes on a physical GPU and uses SIMD conversion on WARP. WASAPI microphone and loopback share a 48 kHz clock. The Windows and Linux workspaces share the FLV, RTMP, TLS, output and MP4 code.
+
+### Compare two builds
+
+Extract the original beta to a separate directory. Run these commands from `windows` after building the release executable.
+
+```powershell
+./benchmark.ps1 -Baseline C:\Midulive-beta1\Midulive.exe
+cargo test --locked --release -- --ignored benchmark_camera_overlay --nocapture
+```
+
+The script alternates the order of five pairs of ten-second CPU encoder diagnostics. It writes `target/paired.json`. CPU milliseconds per frame sum the time used by all process threads, so compare them separately from elapsed time. Also compare encoded frames out of 600 and peak working set. The test build reports frame work and scheduling delay percentiles in microseconds, plus how many late frames were recovered. The overlay test isolates composition and NV12 conversion on WARP. Neither workload measures physical capture or upload quality.
 
 ## Español
+
+La beta.1 descargable es anterior a los cambios de rendimiento de `perf-native`. Para probarlos utiliza una compilación temporal de GitHub Actions o compila la rama. El apartado *Compare two builds* explica cómo comparar ambos ejecutables en el mismo equipo.
 
 **Beta inicial para Windows 11 x64.** El ejecutable no está firmado y Windows puede mostrar un aviso de SmartScreen. Descarga el ZIP oficial de GitHub, comprueba el SHA-256 y extrae el contenido. Windows 11 N necesita el paquete de características multimedia. Prueba tu equipo antes del directo.
 
