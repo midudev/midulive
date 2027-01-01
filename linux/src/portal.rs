@@ -4,10 +4,12 @@ use ashpd::desktop::{
     PersistMode, Session,
     screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType},
 };
+use futures_lite::Stream;
 use gst::{glib, prelude::*};
 use std::{
     os::fd::{AsRawFd, OwnedFd},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    task::{Context as TaskContext, Waker},
     time::Duration,
 };
 
@@ -45,7 +47,7 @@ impl Grant {
         })
     }
 
-    pub fn configure(&self, source: &gst::Element) {
+    pub fn configure(&self, source: &gst::Element, fps: u32) -> Result<()> {
         source.set_property("fd", self.fd.as_raw_fd());
         if let Some(serial) = self.serial {
             source.set_property("target-object", serial.to_string());
@@ -53,6 +55,54 @@ impl Grant {
             // Older portal versions only provide a node ID on the restricted fd.
             source.set_property("path", self.node.to_string());
         }
+        // Some portal backends alternate an initial zero PTS with absolute
+        // CLOCK_MONOTONIC timestamps. Scheduling against both in GstBaseSrc
+        // can stall the entire pipeline for the host's uptime. PipeWire already
+        // paces capture. The downstream imagefreeze element timestamps the
+        // latest converted frame against the shared audio clock.
+        source.set_property(
+            "stream-properties",
+            gst::Structure::builder("props")
+                .field("stream.is-live", "false")
+                .build(),
+        );
+        // Bound conversion *before* touching any pixels. videorate in
+        // GStreamer 1.22 can abort on a single 0/1 frame without duration.
+        let next = AtomicU64::new(0);
+        source
+            .static_pad("src")
+            .context("Missing PipeWire pad")?
+            .add_probe(gst::PadProbeType::BUFFER, move |pad, _| {
+                let Some(time) = pad.parent_element().and_then(|el| el.current_running_time()) else {
+                    return gst::PadProbeReturn::Drop;
+                };
+                let slot = (u128::from(time.nseconds()) * u128::from(fps) / 1_000_000_000) as u64;
+                if slot < next.load(Ordering::Relaxed) {
+                    return gst::PadProbeReturn::Drop;
+                }
+                next.store(slot + 1, Ordering::Relaxed);
+                gst::PadProbeReturn::Ok
+            })
+            .context("Failed to configure PipeWire timing")?;
+        Ok(())
+    }
+
+    // Both the portal and the producer may revoke a capture. A paced
+    // still image must never keep the microphone or a broadcast active
+    // after permission has ended. The media loop also drives this stream.
+    pub fn watch(&self, pipeline: &gst::Pipeline) -> Result<impl FnMut() -> bool + '_> {
+        let pad = pipeline
+            .by_name("screen")
+            .and_then(|el| el.static_pad("src"))
+            .context("Missing PipeWire pad")?;
+        let mut closed = Box::pin(glib::MainContext::new().block_on(self.session.receive_closed())?);
+        Ok(move || {
+            pad.pad_flags().contains(gst::PadFlags::EOS)
+                || closed
+                    .as_mut()
+                    .poll_next(&mut TaskContext::from_waker(Waker::noop()))
+                    .is_ready()
+        })
     }
 }
 

@@ -63,7 +63,7 @@ impl Encoder {
         let graph = Graph {
             pipeline,
             encoder: Some(self),
-            _grant: None,
+            grant: None,
         };
         let Ok(sink) = graph.sink("probe") else {
             return false;
@@ -132,7 +132,7 @@ fn audio(s: &Settings) -> String {
         }
     };
     format!(
-        "{source} ! audio/x-raw,rate=48000,channels=2,format=S16LE ! voaacenc bitrate=160000 ! aacparse ! audio/mpeg,mpegversion=4,stream-format=raw ! appsink name=audio sync=false async=false enable-last-sample=false max-buffers=32 wait-on-eos=false"
+        "{source} ! audio/x-raw,rate=48000,channels=2,format=S16LE ! voaacenc name=aac bitrate=160000 ! aacparse ! audio/mpeg,mpegversion=4,stream-format=raw ! appsink name=audio sync=false async=false enable-last-sample=false max-buffers=32 wait-on-eos=false"
     )
 }
 
@@ -178,10 +178,14 @@ fn video(s: &Settings) -> String {
         Source::X11 => format!(
             "ximagesrc name=screen use-damage=true ! video/x-raw,framerate={fps}/1 ! {LATEST} ! videoconvertscale n-threads=2 ! {caps}"
         ),
-        // Duplicate already-converted buffers when a camera has a lower
-        // frame rate or PipeWire only refreshes on screen damage.
+        // Duplicate already-converted buffers when a camera has a lower rate.
         Source::Camera => variable_rate(camera),
-        Source::Portal => variable_rate("pipewiresrc name=screen do-timestamp=true keepalive-time=100"),
+        // Pace the most recent converted frame, even on an idle desktop.
+        // A sparse keepalive also wakes pipewiresrc to notice a lost node
+        // if a portal backend crashes without sending Session.Closed.
+        Source::Portal => format!(
+            "pipewiresrc name=screen keepalive-time=500 ! {LATEST} ! videoconvertscale n-threads=2 ! video/x-raw,format={format},width={w},height={h},pixel-aspect-ratio=1/1 ! imagefreeze is-live=true allow-replace=true ! {caps}"
+        ),
     };
     // Avoid a second full-frame pass entirely when there is no overlay.
     if !s.overlay && !single_layer_compositor(s) {
@@ -216,7 +220,11 @@ fn description(s: &Settings, encoder: Option<Encoder>, preview: bool) -> String 
     };
     let preview_path = if preview {
         format!("tee name=split split. ! {LATEST} ! {PREVIEW} split. ! {NEXT} !")
-    } else if encoder == Encoder::Cpu && !s.overlay && !single_layer_compositor(s) {
+    } else if encoder == Encoder::Cpu
+        && !s.overlay
+        && s.source != Source::Portal
+        && !single_layer_compositor(s)
+    {
         // The compositor normally supplies a scheduling boundary. Without
         // one, conversion of frame N+1 would wait for H.264 of frame N.
         format!("{NEXT} !")
@@ -240,7 +248,7 @@ pub struct Graph {
     pub pipeline: gst::Pipeline,
     pub encoder: Option<Encoder>,
     // Drop only after the pipeline has released its PipeWire connection.
-    _grant: Option<Grant>,
+    pub grant: Option<Grant>,
 }
 
 impl Graph {
@@ -261,7 +269,9 @@ impl Graph {
         }
         let grant = if s.source == Source::Portal {
             let grant = Grant::request(stop)?;
-            grant.configure(&pipeline.by_name("screen").context("Missing screen source")?);
+            pipeline.use_clock(Some(&gst::SystemClock::obtain()));
+            let fps = if encoder.is_some() { s.fps } else { 15 };
+            grant.configure(&pipeline.by_name("screen").context("Missing screen source")?, fps)?;
             Some(grant)
         } else {
             None
@@ -270,7 +280,7 @@ impl Graph {
         Ok(Self {
             pipeline,
             encoder,
-            _grant: grant,
+            grant,
         })
     }
 
@@ -279,6 +289,19 @@ impl Graph {
             .by_name(name)
             .and_then(|el| el.downcast().ok())
             .context("Missing media sink")
+    }
+
+    pub fn drain(&self) -> Result<()> {
+        // A force-live audio mixer can keep producing silence past upstream
+        // EOS on GStreamer 1.24. End each codec directly and drain both
+        // compressed queues concurrently with the two serialized events.
+        for name in ["encoder", "aac"] {
+            let codec = self.pipeline.by_name(name).context("Missing encoder")?;
+            codec.call_async(|codec| {
+                codec.send_event(gst::event::Eos::new());
+            });
+        }
+        Ok(())
     }
 
     pub fn preview(&self) -> Result<Preview> {
@@ -328,6 +351,42 @@ mod tests {
     }
 
     #[test]
+    fn a_single_portal_frame_keeps_video_paced_without_more_input() -> Result<()> {
+        gst::init()?;
+        let s = Settings {
+            source: Source::Portal,
+            height: 720,
+            directory: Some("/unused".into()),
+            ..Default::default()
+        };
+        let source = video(&s).replace(
+            "pipewiresrc name=screen keepalive-time=500",
+            "videotestsrc num-buffers=1 pattern=green ! video/x-raw,format=BGRx,width=1280,height=720,framerate=0/1",
+        );
+        let text =
+            format!("{source} ! appsink name=out sync=false async=false max-buffers=1 wait-on-eos=false");
+        let graph = Graph {
+            pipeline: gst::parse::launch_full(&text, None, gst::ParseFlags::FATAL_ERRORS)?
+                .downcast::<gst::Pipeline>()
+                .unwrap(),
+            encoder: None,
+            grant: None,
+        };
+        let out = graph.sink("out")?;
+        graph.pipeline.set_state(gst::State::Playing)?;
+        let mut last = None;
+        for _ in 0..6 {
+            let frame = out
+                .try_pull_sample(ClockTime::from_seconds(2))
+                .context("Stalled desktop")?;
+            let pts = frame.buffer().unwrap().pts().unwrap();
+            assert!(last.is_none_or(|t| pts > t));
+            last = Some(pts);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn synthetic_lower_rate_camera_and_overlay_negotiate_nv12() -> Result<()> {
         gst::init()?;
         // Exercise the same filters and compositor with deterministic raw
@@ -341,8 +400,8 @@ mod tests {
             };
             let graph = video(&s)
                 .replace("v4l2src name=camera do-timestamp=true ! video/x-raw",
-                    "videotestsrc num-buffers=12 pattern=green ! video/x-raw,format=YUY2,width=640,height=480,framerate=30/1")
-                .replace("ximagesrc name=screen use-damage=true", "videotestsrc num-buffers=24 pattern=blue");
+                    "videotestsrc is-live=true num-buffers=12 pattern=green ! video/x-raw,format=YUY2,width=640,height=480,framerate=30/1")
+                .replace("ximagesrc name=screen use-damage=true", "videotestsrc is-live=true num-buffers=24 pattern=blue");
             let graph = format!("{graph} ! appsink name=out sync=false wait-on-eos=false max-buffers=1");
             let pipeline = gst::parse::launch_full(&graph, None, gst::ParseFlags::FATAL_ERRORS)?
                 .downcast::<gst::Pipeline>()
@@ -350,7 +409,7 @@ mod tests {
             let graph = Graph {
                 pipeline,
                 encoder: None,
-                _grant: None,
+                grant: None,
             };
             let sink = graph.sink("out")?;
             graph.pipeline.set_state(gst::State::Playing)?;
@@ -362,9 +421,18 @@ mod tests {
             assert_eq!((info.width(), info.height()), (1920, 1080));
             assert_eq!(info.fps(), gst::Fraction::new(60, 1));
             if overlay {
-                let plane = sample.buffer().unwrap().map_readable()?;
-                let at = |x, y| plane[y * 1920usize + x];
-                assert!(at(1660usize, 900usize) > at(300usize, 300usize));
+                // The two live inputs can start at different times. Verify
+                // the overlay is visible on several successive frames.
+                for n in 1..=8 {
+                    let frame = sink
+                        .try_pull_sample(ClockTime::from_seconds(2))
+                        .context("Missing overlay")?;
+                    if n >= 5 {
+                        let plane = frame.buffer().unwrap().map_readable()?;
+                        let at = |x, y| plane[y * 1920usize + x];
+                        assert!(at(1660usize, 900usize) > at(300usize, 300usize));
+                    }
+                }
             }
         }
         Ok(())

@@ -39,6 +39,7 @@ fn one_encode_two_local_receivers_and_private_recording() -> Result<()> {
     let report = session::run(s, Arc::default(), |_| {}, None)?;
     assert_eq!(report.frames, 120);
     assert_eq!(report.audio, 94);
+    assert_eq!((report.connected, report.destinations), (2, 2));
     let recording = report.recording.unwrap();
     assert_eq!(recording.dropped_packets(), 0);
     let bytes = std::fs::read(&recording.path)?;
@@ -60,6 +61,36 @@ fn one_encode_two_local_receivers_and_private_recording() -> Result<()> {
             assert!(packets.windows(2).all(|p| p[0].timestamp <= p[1].timestamp));
         }
     }
+    Ok(())
+}
+
+#[test]
+fn unavailable_stream_does_not_report_success_or_expose_the_key() -> Result<()> {
+    gst::init()?;
+    let dir = tempfile::tempdir()?;
+    let mut s = synthetic(dir.path());
+    s.directory = None;
+    s.seconds = Some(1);
+    let sink = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let host = format!("rtmp://{}/live", sink.local_addr()?);
+    s.destinations.push(destination(&host, "fake-local-only", true)?);
+    // Close a local connection before it can complete a handshake.
+    sink.set_nonblocking(true)?;
+    let receiver = std::thread::spawn(move || {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            if sink.accept().is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("No connection attempted");
+    });
+    let result = session::run(s, Arc::default(), |_| {}, None);
+    let error = result.err().expect("unpublished stream").to_string();
+    assert!(error.contains("No streaming destination connected"));
+    assert!(!error.contains("fake-local-only"));
+    receiver.join().unwrap();
     Ok(())
 }
 

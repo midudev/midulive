@@ -69,6 +69,8 @@ pub struct Report {
     pub elapsed: Duration,
     pub encoder: Option<Encoder>,
     pub recording: Option<Recording>,
+    pub connected: usize,
+    pub destinations: usize,
 }
 
 impl Report {
@@ -84,6 +86,17 @@ impl Report {
             self.audio,
             self.elapsed.as_secs_f64(),
         );
+        if self.destinations > 0 {
+            summary.push_str(&format!(
+                " · {}/{} {}",
+                self.connected,
+                self.destinations,
+                tr(
+                    "destinos conectados durante la sesión",
+                    "destinations connected during capture"
+                )
+            ));
+        }
         if let Some(recording) = &self.recording {
             summary.push_str(&format!(
                 " · {} {} · {}",
@@ -203,12 +216,21 @@ impl Media {
         })
     }
 
-    fn pump(&mut self, s: &Settings) -> Result<bool> {
+    fn pump(&mut self, s: &Settings, until: Option<ClockTime>) -> Result<bool> {
         // Keep one compressed packet per track. Wait only for the missing track,
         // never poll an empty raw-frame queue at the desktop refresh rate.
         const WAIT: ClockTime = ClockTime::from_mseconds(20);
         self.video.pull(WAIT)?;
         self.audio.pull(WAIT)?;
+        // A live source may produce a frame exactly on the deadline while
+        // the encoders are draining. Keep the requested interval half-open.
+        if let Some(end) = until {
+            for track in [&mut self.video, &mut self.audio] {
+                if track.pending.as_ref().is_some_and(|p| p.time >= end) {
+                    track.pending = None;
+                }
+            }
+        }
         let video = match (&self.video.pending, &self.audio.pending) {
             (Some(video), Some(audio)) => video.time <= audio.time,
             (Some(_), None) if self.audio.ended => true,
@@ -287,9 +309,76 @@ pub fn run(
             .try_send(graph.preview()?)
             .map_err(|_| anyhow::anyhow!("Preview unavailable"))?;
     }
+    let encoder = graph.encoder;
+    let mut media = encoder.map(|_| Media::new(&s, &graph)).transpose()?;
+    // Release every device and the portal grant before waiting for a slow
+    // network writer, including on error or permission revocation.
+    let elapsed = capture(graph, &s, &stop, &mut notify, &mut media)?;
+    let mut report = Report {
+        frames: 0,
+        audio: 0,
+        elapsed,
+        encoder,
+        recording: None,
+        connected: 0,
+        destinations: s.destinations.len(),
+    };
+    if let Some(mut media) = media {
+        report.frames = media.video.count;
+        report.audio = media.audio.count;
+        if let Some(live) = &media.outputs.live {
+            // total_frames is incremented only while the connection is Live.
+            report.connected = live
+                .statuses()
+                .iter()
+                .filter(|status| status.total_frames.load(Ordering::Relaxed) != 0)
+                .count();
+        }
+        report.recording = media.outputs.finish();
+        if let Some(error) = report.recording.as_ref().and_then(Recording::error) {
+            bail!("{error}");
+        }
+        ensure!(
+            report.frames > 0 && report.audio > 0,
+            "No audio or video captured"
+        );
+        ensure!(
+            report.recording.is_some() || report.connected > 0,
+            "No streaming destination connected"
+        );
+        if s.diagnostic && !stop.load(Ordering::Acquire) {
+            let expected = u64::from(s.seconds.unwrap()) * u64::from(s.fps);
+            ensure!(
+                report.frames == expected,
+                "Diagnostic frame loss. {} / {expected}",
+                report.frames
+            );
+            ensure!(
+                report
+                    .recording
+                    .as_ref()
+                    .is_some_and(|r| r.dropped_packets() == 0),
+                "Diagnostic packet loss"
+            );
+        }
+    }
+    Ok(report)
+}
+
+fn capture(
+    graph: Graph,
+    s: &Settings,
+    stop: &AtomicBool,
+    notify: &mut impl FnMut(Status),
+    media: &mut Option<Media>,
+) -> Result<Duration> {
     let pipeline = &graph.pipeline;
+    let mut revoked = graph
+        .grant
+        .as_ref()
+        .map(|grant| grant.watch(pipeline))
+        .transpose()?;
     let bus = pipeline.bus().context("Missing GStreamer bus")?;
-    let mut media = graph.encoder.map(|_| Media::new(&s, &graph)).transpose()?;
     if pipeline.set_state(gst::State::Playing).is_err() {
         bus_messages(&bus)?;
         bail!("Could not start capture");
@@ -298,20 +387,23 @@ pub fn run(
     let mut update = start;
     let mut progress = start;
     let mut stopping = None;
+    let mut until = s.seconds.map(|secs| ClockTime::from_seconds(u64::from(secs)));
     let mut eos = false;
     let finite = s.source == Source::Test && !s.mic && !s.system && s.seconds.is_some();
     loop {
         eos |= bus_messages(&bus)?;
         let elapsed = start.elapsed();
         let expired = !finite && s.seconds.is_some_and(|secs| elapsed.as_secs() >= u64::from(secs));
-        if stopping.is_none() && (stop.load(Ordering::Acquire) || expired) {
-            if media.is_none() {
+        if stopping.is_none()
+            && (stop.load(Ordering::Acquire) || expired || revoked.as_mut().is_some_and(|f| f()))
+        {
+            if media.as_ref().is_none_or(|m| !m.opened) {
                 break;
             }
-            // Let the sinks keep draining while upstream is asked to finish.
-            pipeline.call_async(|pipe| {
-                pipe.send_event(gst::event::Eos::new());
-            });
+            if !expired {
+                until = pipeline.current_running_time();
+            }
+            graph.drain()?;
             stopping = Some(Instant::now());
         }
         if let Some(since) = stopping {
@@ -330,14 +422,14 @@ pub fn run(
                 network_drops: 0,
                 file_drops: 0,
             };
-            if let Some(media) = &media {
+            if let Some(media) = media.as_ref() {
                 media.status(&mut status)?;
             }
             notify(status);
             update = Instant::now();
         }
-        if let Some(media) = &mut media {
-            if media.pump(&s)? {
+        if let Some(media) = media.as_mut() {
+            if media.pump(s, until)? {
                 progress = Instant::now();
             }
             if media.video.ended && media.audio.ended {
@@ -358,39 +450,5 @@ pub fn run(
             std::thread::sleep(Duration::from_millis(80));
         }
     }
-    let elapsed = start.elapsed();
-    let encoder = graph.encoder;
-    drop(graph);
-    let mut report = Report {
-        frames: 0,
-        audio: 0,
-        elapsed,
-        encoder,
-        recording: None,
-    };
-    if let Some(mut media) = media {
-        report.frames = media.video.count;
-        report.audio = media.audio.count;
-        report.recording = media.outputs.finish();
-        if let Some(error) = report.recording.as_ref().and_then(Recording::error) {
-            bail!("{error}");
-        }
-        ensure!(report.frames > 0 && report.audio > 0, "Empty recording");
-        if s.diagnostic && !stop.load(Ordering::Acquire) {
-            let expected = u64::from(s.seconds.unwrap()) * u64::from(s.fps);
-            ensure!(
-                report.frames == expected,
-                "Diagnostic frame loss. {} / {expected}",
-                report.frames
-            );
-            ensure!(
-                report
-                    .recording
-                    .as_ref()
-                    .is_some_and(|r| r.dropped_packets() == 0),
-                "Diagnostic packet loss"
-            );
-        }
-    }
-    Ok(report)
+    Ok(start.elapsed())
 }
