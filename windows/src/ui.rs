@@ -33,6 +33,8 @@ const SERVER: i32 = 50;
 const KEY: i32 = 60;
 const ENABLED: i32 = 70;
 const STATE: i32 = 80;
+const URL_LABEL: i32 = 211;
+const KEY_LABEL: i32 = 214;
 
 const GAIN: [u32; 6] = [0, 25, 50, 75, 100, 125];
 const RATE: [u32; 5] = [2500, 4000, 6000, 8000, 12000];
@@ -59,7 +61,7 @@ struct App {
 impl App {
     fn new() -> Result<Self> {
         let win = Window::new()?;
-        win.label(200, tr("VISTA PREVIA", "PREVIEW"), 1)?;
+        win.label(200, "Midulive", 2)?;
         win.label(BADGE, "WINDOWS   BETA", 1)?;
         win.label(SUMMARY, "", 0)?;
         win.label(
@@ -129,11 +131,14 @@ impl App {
             let name = SLOTS[i].label();
             win.toggle(ENABLED + id, name, false)?;
             win.label(STATE + id, "", 1)?;
+            // Some Windows themes do not draw cue banners on password fields.
+            win.label(URL_LABEL + id, "URL", 0)?;
             win.input(
                 SERVER + id,
                 tr("Servidor RTMP o RTMPS", "RTMP or RTMPS server"),
                 false,
             )?;
+            win.label(KEY_LABEL + id, tr("Clave", "Key"), 0)?;
             win.input(KEY + id, tr("Clave de emisión", "Stream key"), true)?;
             let stored = if cfg!(test) {
                 Ok(None)
@@ -181,8 +186,8 @@ impl App {
         let x = width - side - 20;
         let left = x - 44;
         let bottom = height - 199;
-        w.place(200, 20, 10, 110, 27);
-        w.place(BADGE, 133, 10, 130, 27);
+        w.place(200, 20, 9, 94, 29);
+        w.place(BADGE, 116, 10, 130, 27);
         w.place(ABOUT, x + side - 100, 10, 100, 28);
         w.place(FILES, x + side - 231, 10, 122, 28);
         let vw = left.min((bottom - 58) * 16 / 9).max(16);
@@ -216,8 +221,10 @@ impl App {
             let y = 86 + i * step;
             w.place(ENABLED + i, x, y, 145, 24);
             w.place(STATE + i, x + 146, y, side - 146, 24);
-            w.place(SERVER + i, x, y + 28, side, 23);
-            w.place(KEY + i, x, y + 56, side, 23);
+            w.place(URL_LABEL + i, x, y + 28, 44, 23);
+            w.place(KEY_LABEL + i, x, y + 56, 44, 23);
+            w.place(SERVER + i, x + 47, y + 28, side - 47, 23);
+            w.place(KEY + i, x + 47, y + 56, side - 47, 23);
         }
         let y = 86 + 3 * step;
         w.place(204, x, y, 100, 25);
@@ -685,8 +692,8 @@ fn studio_layout() -> Result<()> {
         let _ = ShowWindow(window, SW_SHOW);
         let _ = UpdateWindow(window);
         let mut r = RECT::default();
-        GetClientRect(window, &mut r)?;
-        let (w, h) = (r.right, r.bottom);
+        GetWindowRect(window, &mut r)?;
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
         let screen = GetDC(Some(window));
         let mem = CreateCompatibleDC(Some(screen));
         let bitmap = CreateCompatibleBitmap(screen, w, h);
@@ -695,16 +702,18 @@ fn studio_layout() -> Result<()> {
             window,
             WM_PRINT,
             mem.0 as usize,
-            (PRF_CLIENT | PRF_CHILDREN | PRF_ERASEBKGND) as isize,
+            (PRF_CLIENT | PRF_CHILDREN | PRF_ERASEBKGND | PRF_NONCLIENT) as isize,
         );
         SelectObject(mem, previous);
-        let mut info = BITMAPINFO::default();
-        info.bmiHeader = BITMAPINFOHEADER {
-            biSize: 40,
-            biWidth: w,
-            biHeight: h,
-            biPlanes: 1,
-            biBitCount: 32,
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: 40,
+                biWidth: w,
+                biHeight: h,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut data = vec![0u8; 54 + (w * h * 4) as usize];

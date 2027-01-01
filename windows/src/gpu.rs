@@ -66,6 +66,7 @@ pub struct Gpu {
     target: ID3D11RenderTargetView,
     preview: Option<IDXGISwapChain1>,
     pub warp: bool,
+    pub adapter: String,
 }
 
 fn texture(
@@ -178,6 +179,20 @@ impl Gpu {
             }
             let device = dev.context("D3D11 device")?;
             let context = ctx.context("D3D11 context")?;
+            // A VM can report a successful HARDWARE device backed by Basic Render.
+            let desc = device
+                .cast::<IDXGIDevice>()?
+                .GetAdapter()?
+                .cast::<IDXGIAdapter1>()?
+                .GetDesc1()?;
+            let warp = warp || desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+            let name = desc.Description.split(|ch| *ch == 0).next().unwrap_or_default();
+            let adapter = format!(
+                "{} ({:04x}:{:04x})",
+                String::from_utf16_lossy(name),
+                desc.VendorId,
+                desc.DeviceId
+            );
             let _ = context.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
             let (mut vs, mut sampler) = (None, None);
             device.CreateVertexShader(&shader(s!("vertexMain"), s!("vs_5_0"))?, None, Some(&mut vs))?;
@@ -230,6 +245,7 @@ impl Gpu {
                 target,
                 preview,
                 warp,
+                adapter,
             })
         }
     }
@@ -402,13 +418,24 @@ impl Plane {
             rows: size.1,
         })
     }
-    fn read(&self, context: &ID3D11DeviceContext, width: usize, data: &mut Vec<u8>) -> Result<()> {
+    fn read(
+        &self,
+        context: &ID3D11DeviceContext,
+        width: usize,
+        data: &mut [std::mem::MaybeUninit<u8>],
+    ) -> Result<()> {
+        ensure!(data.len() == width * self.rows as usize, "Invalid NV12 plane");
         unsafe {
             let mut map = Default::default();
             context.Map(&self.cpu, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
-            for row in 0..self.rows {
-                let start = map.pData.cast::<u8>().add(row as usize * map.RowPitch as usize);
-                data.extend_from_slice(std::slice::from_raw_parts(start, width));
+            let pitch = map.RowPitch as usize;
+            let start = map.pData.cast::<u8>();
+            if pitch == width {
+                data.write_copy_of_slice(std::slice::from_raw_parts(start, data.len()));
+            } else {
+                for (i, row) in data.chunks_exact_mut(width).enumerate() {
+                    row.write_copy_of_slice(std::slice::from_raw_parts(start.add(i * pitch), width));
+                }
             }
             context.Unmap(&self.cpu, 0);
         }
@@ -422,7 +449,7 @@ pub struct Video {
 }
 enum Input {
     Hardware(IMFVideoSampleAllocatorEx, IMFDXGIDeviceManager),
-    Software(Plane, Plane, Vec<u8>),
+    Software(Plane, Plane),
 }
 
 impl Video {
@@ -438,7 +465,7 @@ impl Video {
         let uv = Plane::new(&gpu.device, (w / 2, h / 2), DXGI_FORMAT_R8G8_UNORM)?;
         Ok(Self {
             codec: Transform::h264(gpu.format, None)?,
-            path: Input::Software(y, uv, Vec::with_capacity((w * h * 3 / 2) as usize)),
+            path: Input::Software(y, uv),
         })
     }
     pub fn accelerated(&self) -> bool {
@@ -500,17 +527,19 @@ impl Video {
     pub fn frame(&mut self, gpu: &Gpu, time: i64, duration: i64) -> Result<()> {
         let sample = match &mut self.path {
             Input::Hardware(..) => self.path.hardware_sample(gpu)?,
-            Input::Software(y, uv, data) => {
+            Input::Software(y, uv) => {
                 gpu.convert(&y.view, &uv.view);
-                data.clear();
                 unsafe {
                     gpu.context.CopyResource(&y.cpu, &y.gpu);
                     gpu.context.CopyResource(&uv.cpu, &uv.gpu);
                 }
-                for plane in [y, uv] {
-                    plane.read(&gpu.context, gpu.format.width as usize, data)?;
-                }
-                mf::sample(data)?
+                let width = gpu.format.width as usize;
+                let pixels = width * gpu.format.height as usize;
+                mf::sample_with(pixels * 3 / 2, |data| {
+                    let (luma, chroma) = data.split_at_mut(pixels);
+                    y.read(&gpu.context, width, luma)?;
+                    uv.read(&gpu.context, width, chroma)
+                })?
             }
         };
         self.codec.input(&sample, time, duration)

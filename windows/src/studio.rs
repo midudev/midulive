@@ -260,8 +260,19 @@ fn run(
     let mut pending: Vec<Recording> = Vec::new();
     let result = (|| -> Result<()> {
         loop {
-            let active = session.is_some();
-            let wait = if active { 2 } else { 10 };
+            // A synchronous encoder can consume the whole frame budget. Poll
+            // commands without an extra timer sleep if the next frame is due.
+            let wait = match &session {
+                None => 10,
+                Some(s)
+                    if !s.accelerated()
+                        && s.started.elapsed().as_nanos() * u128::from(format.fps)
+                            >= u128::from(next) * 1_000_000_000 =>
+                {
+                    0
+                }
+                Some(_) => 2,
+            };
             match commands.recv_timeout(Duration::from_millis(wait)) {
                 Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(Command::Scene(scene)) => {

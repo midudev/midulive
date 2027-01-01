@@ -66,7 +66,9 @@ pub fn run(software: bool) -> Result<()> {
         while session.audio_samples + BLOCK as u64 <= audio_due {
             session.audio(&[0; BLOCK * 2])?;
         }
-        std::thread::sleep(Duration::from_millis(1));
+        if session.started.elapsed().as_nanos() * 60 < u128::from(next) * 1_000_000_000 || next <= tick {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
     let frames = session.frames;
     let elapsed = session.started.elapsed().as_secs_f64();
@@ -80,6 +82,7 @@ pub fn run(software: bool) -> Result<()> {
         "Synthetic layers only. No desktop, camera, microphone or network."
     )?;
     writeln!(report, "1920x1080 60 fps, H.264 6000 kbps, AAC 48 kHz stereo")?;
+    writeln!(report, "Adapter: {}", gpu.adapter)?;
     writeln!(
         report,
         "D3D11: {}  H.264: {encoder}",

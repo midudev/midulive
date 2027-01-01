@@ -1,7 +1,7 @@
 //! COM and Media Foundation lifetimes, plus the synchronous and asynchronous MFT protocols.
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    mem::ManuallyDrop,
+    mem::{ManuallyDrop, MaybeUninit},
     ptr,
     time::{Duration, Instant},
 };
@@ -83,13 +83,25 @@ pub fn bytes(sample: &IMFSample) -> Result<Vec<u8>> {
 }
 
 pub fn sample(data: &[u8]) -> Result<IMFSample> {
+    sample_with(data.len(), |out| {
+        out.write_copy_of_slice(data);
+        Ok(())
+    })
+}
+
+/// Fill the MFT's buffer directly. Never publish a partially written sample.
+pub fn sample_with(
+    size: usize,
+    fill: impl FnOnce(&mut [MaybeUninit<u8>]) -> Result<()>,
+) -> Result<IMFSample> {
     unsafe {
-        let len = data.len().try_into()?;
+        let len = size.try_into()?;
         let buf = MFCreateMemoryBuffer(len)?;
         let mut dest = ptr::null_mut();
         buf.Lock(&mut dest, None, None)?;
-        ptr::copy_nonoverlapping(data.as_ptr(), dest, data.len());
+        let filled = fill(std::slice::from_raw_parts_mut(dest.cast(), size));
         buf.Unlock()?;
+        filled?;
         buf.SetCurrentLength(len)?;
         let sample = MFCreateSample()?;
         sample.AddBuffer(&buf)?;
@@ -198,6 +210,11 @@ impl Transform {
                 CoCreateInstance(&CLSID_MSH264EncoderMFT, None, CLSCTX_INPROC_SERVER)?
             };
             let codec: ICodecAPI = mft.cast()?;
+            // The CPU encoder's realtime preset leaves headroom for capture and
+            // compositing at 1080p60. Keep the driver's default on hardware.
+            if hardware.is_none() && format.width >= 1920 && format.fps >= 60 {
+                let _ = codec.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(33u32));
+            }
             for (key, value) in [
                 (CODECAPI_AVLowLatencyMode, VARIANT::from(true)),
                 (CODECAPI_AVEncCommonRateControlMode, VARIANT::from(0u32)),
