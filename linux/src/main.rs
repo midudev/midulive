@@ -19,6 +19,7 @@ mod tls;
 mod avc;
 
 mod cli;
+mod desktop_cache;
 mod graph;
 mod portal;
 mod session;

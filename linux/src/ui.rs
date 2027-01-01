@@ -274,14 +274,25 @@ impl Studio {
         let thread = std::thread::Builder::new()
             .name("midulive-media".into())
             .spawn(move || {
-                session::run(
+                let result = session::run(
                     s,
                     flag,
                     |s| {
                         let _ = updates.try_send(s);
                     },
                     Some(sender),
-                )
+                );
+                // The encoder and conversion threads can leave large free
+                // regions in glibc arenas. Return them once, off the GTK
+                // thread, only after this media session has ended.
+                #[cfg(target_env = "gnu")]
+                unsafe {
+                    unsafe extern "C" {
+                        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+                    }
+                    malloc_trim(0);
+                }
+                result
             });
         let mut worker = match thread {
             Ok(handle) => Some(handle),

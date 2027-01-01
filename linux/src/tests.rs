@@ -129,6 +129,45 @@ fn graceful_stop_flushes_the_file_and_exits() -> Result<()> {
 }
 
 #[test]
+#[ignore = "Only on a disposable Xvfb desktop"]
+fn x11_recordings_release_shared_images() -> Result<()> {
+    anyhow::ensure!(
+        std::env::var("MIDULIVE_TEST_XVFB").as_deref() == Ok("1"),
+        "Use an isolated Xvfb display for the capture test"
+    );
+    crate::init()?;
+    let segments = || -> Result<usize> {
+        Ok(std::fs::read_to_string("/proc/self/maps")?
+            .lines()
+            .filter(|l| l.contains("/SYSV"))
+            .count())
+    };
+    let initial = segments()?;
+    let dir = tempfile::tempdir()?;
+    for _ in 0..5 {
+        let mut s = synthetic(dir.path());
+        s.source = Source::X11;
+        s.seconds = None;
+        let stop = Arc::new(AtomicBool::new(false));
+        let flags = stop.clone();
+        let report = session::run(
+            s,
+            stop,
+            move |status| {
+                if status.frames > 0 {
+                    flags.store(true, std::sync::atomic::Ordering::Release);
+                }
+            },
+            None,
+        )?;
+        assert!(report.frames > 0 && report.audio > 0);
+        assert_eq!(report.recording.unwrap().dropped_packets(), 0);
+        assert_eq!(segments()?, initial, "X11 image held after recording");
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "Requires a release build and an idle machine"]
 fn compare_single_source_paths() -> Result<()> {
     let cpu = || {

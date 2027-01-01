@@ -64,6 +64,7 @@ impl Encoder {
             pipeline,
             encoder: Some(self),
             grant: None,
+            desktop_cache: None,
         };
         let Ok(sink) = graph.sink("probe") else {
             return false;
@@ -182,7 +183,7 @@ fn video(s: &Settings) -> String {
             format!("{source} ! {caps}")
         }
         Source::X11 => format!(
-            "ximagesrc name=screen use-damage=true ! video/x-raw,framerate={fps}/1 ! {LATEST} ! videoconvertscale n-threads=2 ! {caps}"
+            "ximagesrc name=screen use-damage=true ! video/x-raw,framerate={fps}/1 ! {LATEST} ! videoconvertscale name=desktop_convert n-threads=2 ! {caps}"
         ),
         // Duplicate already-converted buffers when a camera has a lower rate.
         Source::Camera => variable_rate(camera),
@@ -251,6 +252,7 @@ pub struct Graph {
     pub encoder: Option<Encoder>,
     // Drop only after the pipeline has released its PipeWire connection.
     pub grant: Option<Grant>,
+    pub desktop_cache: Option<crate::desktop_cache::Handle>,
 }
 
 impl Graph {
@@ -269,6 +271,9 @@ impl Graph {
         if let Some(camera) = pipeline.by_name("camera") {
             camera.set_property("device", format!("/dev/video{}", s.camera));
         }
+        let desktop_cache = (s.source == Source::X11)
+            .then(|| crate::desktop_cache::install(&pipeline))
+            .transpose()?;
         let grant = if s.source == Source::Portal {
             let grant = Grant::request(stop)?;
             pipeline.use_clock(Some(&gst::SystemClock::obtain()));
@@ -283,6 +288,7 @@ impl Graph {
             pipeline,
             encoder,
             grant,
+            desktop_cache,
         })
     }
 
@@ -315,6 +321,7 @@ impl Graph {
 }
 impl Drop for Graph {
     fn drop(&mut self) {
+        self.desktop_cache.take();
         let _ = self.pipeline.set_state(gst::State::Null);
     }
 }
@@ -373,6 +380,7 @@ mod tests {
                 .unwrap(),
             encoder: None,
             grant: None,
+            desktop_cache: None,
         };
         let out = graph.sink("out")?;
         graph.pipeline.set_state(gst::State::Playing)?;
@@ -412,6 +420,7 @@ mod tests {
                 pipeline,
                 encoder: None,
                 grant: None,
+                desktop_cache: None,
             };
             let sink = graph.sink("out")?;
             graph.pipeline.set_state(gst::State::Playing)?;

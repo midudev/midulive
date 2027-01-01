@@ -66,6 +66,10 @@ jobs:
           GDK_BACKEND: x11
           GTK_A11Y: none
         run: dbus-run-session -- xvfb-run -a cargo test --locked --release -- --ignored gtk_preview_stop_and_close_recording
+      - name: Check that five X11 sessions release their shared images
+        env:
+          MIDULIVE_TEST_XVFB: '1'
+        run: timeout 60s xvfb-run -a -s '-screen 0 1280x720x24' cargo test --locked --release -- --ignored x11_recordings_release_shared_images
       - run: cargo build --locked --release
       - name: Real-time synthetic 1080p60
         run: timeout 60s target/release/midulive --selftest --encoder cpu --output target/diagnostic
