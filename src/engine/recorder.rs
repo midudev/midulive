@@ -25,6 +25,11 @@ const BATCH: usize = 16;
 #[derive(Default)]
 struct RecorderDelivery {
     pending_headers: PendingHeaders,
+    /// Pertenece al archivo y sobrevive al cierre del canal hasta que se
+    /// haya escrito el índice y se pueda comunicar el resultado.
+    dropped: u64,
+    last_video_ms: Option<u32>,
+    last_frame_duration: Option<u32>,
     /// Se perdió vídeo con la cola llena (disco atascado): los frames que
     /// dependen de él se descartan hasta el siguiente keyframe.
     awaiting_keyframe: bool,
@@ -60,7 +65,6 @@ pub struct Recorder {
     /// Hay una tanda que escribir. Al soltarlo, la grabación se cierra.
     wake: Sender<()>,
     pub bytes: Arc<AtomicU64>,
-    pub dropped: AtomicU64,
     delivery: Arc<Mutex<RecorderDelivery>>,
 }
 
@@ -69,11 +73,16 @@ pub struct Recorder {
 #[derive(Clone)]
 pub struct Recording {
     pub path: PathBuf,
+    delivery: Arc<Mutex<RecorderDelivery>>,
     result: Arc<Mutex<Option<Result<(), String>>>>,
     done: async_channel::Receiver<()>,
 }
 
 impl Recording {
+    pub fn dropped_packets(&self) -> u64 {
+        self.delivery.lock().dropped
+    }
+
     fn result(&self) -> Option<Result<(), String>> {
         let result = self.result.lock();
         if result.is_none() && self.done.is_closed() {
@@ -106,7 +115,7 @@ impl Recorder {
         check_free_space(dir_path)?;
         let path = unique_path(dir_path, "mp4");
         let file = File::create(&path).with_context(|| trf!("No se pudo crear {}", "Could not create {}", path.display()))?;
-        Self::start_file(file, path, info, headers, request_keyframe, workers)
+        Self::start_file(file, path, info, headers, request_keyframe, workers, RECORD_QUEUE_CAPACITY)
     }
 
     fn start_file(
@@ -116,17 +125,18 @@ impl Recorder {
         headers: Headers,
         request_keyframe: super::video_encoder::KeyframeRequester,
         workers: &OutputWorkers,
+        capacity: usize,
     ) -> Result<(Self, Recording)> {
         let space_dir = path.parent().context("MP4 sin carpeta")?.to_owned();
         let writer = BufWriter::with_capacity(1 << 20, file);
         let mut container = Mp4Writer::new(writer, &info)?;
-        let (tx, rx) = bounded::<MediaPacket>(RECORD_QUEUE_CAPACITY);
+        let (tx, rx) = bounded::<MediaPacket>(capacity);
         let (wake, woken) = bounded::<()>(1);
         let bytes = Arc::new(AtomicU64::new(0));
         let (done, receiver) = async_channel::bounded(1);
         let result = Arc::new(Mutex::new(None));
-        let recording = Recording { path, result: result.clone(), done: receiver };
         let delivery = Arc::new(Mutex::new(RecorderDelivery::default()));
+        let recording = Recording { path, delivery: delivery.clone(), result: result.clone(), done: receiver };
         let (bytes2, delivery2) = (bytes.clone(), delivery.clone());
         let worker = std::thread::Builder::new()
             .name("midulive-record".into())
@@ -135,14 +145,32 @@ impl Recorder {
                 let mut next_space_check = std::time::Instant::now();
                 let mut last_checkpoint = std::time::Instant::now();
                 let mut run = || -> std::io::Result<()> {
+                    let mut next_video = Vec::new();
                     for pkt in headers.video.iter().filter(|p| p.track == 0).chain(&headers.audio) {
                         state.feed(pkt, &mut container)?;
                     }
                     write_batches(&rx, &woken, |pkt| {
+                        let now = std::time::Instant::now();
+                        if container.checkpoint_due(now.saturating_duration_since(last_checkpoint)) {
+                            // El AAC llega unos bloques después del vídeo. Deja
+                            // los fotogramas siguientes para el próximo mdat,
+                            // como máximo una tanda si se interrumpe el audio.
+                            if next_video.len() < BATCH && container.index.waiting_for_audio() {
+                                if pkt.kind == PacketKind::Video {
+                                    next_video.push(pkt);
+                                    return Ok(());
+                                }
+                            } else {
+                                last_checkpoint = now;
+                                container.checkpoint()?;
+                                for frame in next_video.drain(..) {
+                                    state.feed(&frame, &mut container)?;
+                                }
+                            }
+                        }
                         state.feed(&pkt, &mut container)?;
                         bytes2.store(container.bytes_written(), Ordering::Relaxed);
-                        let now = std::time::Instant::now();
-                        if rx.len() <= RECORD_QUEUE_CAPACITY / 4 {
+                        if rx.len() <= capacity / 4 {
                             let ask = {
                                 let mut d = delivery2.lock();
                                 if d.awaiting_keyframe
@@ -165,16 +193,17 @@ impl Recorder {
                             next_space_check = now + SPACE_CHECK_INTERVAL;
                             // Incluso con una escena estática, no ocultar un fallo de
                             // escritura hasta llenar el búfer de 1 MiB.
-                            container.w.flush()?;
+                            container.flush_data()?;
                             check_output(container.w.get_ref())?;
                             check_free_space(&space_dir)?;
                         }
-                        if container.checkpoint_due(now.saturating_duration_since(last_checkpoint)) {
-                            last_checkpoint = now;
-                            container.checkpoint()?;
-                        }
                         Ok(())
-                    })
+                    })?;
+                    // Si se pulsó «Detener» justo al preparar el índice.
+                    for frame in next_video {
+                        state.feed(&frame, &mut container)?;
+                    }
+                    Ok(())
                 };
                 if let Err(error) = run() {
                     // Parar REC antes de intentar rescatar el índice: el disco puede tardar.
@@ -186,22 +215,62 @@ impl Recorder {
                     }
                     return;
                 }
+                let (dropped, last_frame_duration) = {
+                    let delivery = delivery2.lock();
+                    (delivery.dropped, delivery.last_frame_duration)
+                };
+                container.index.last_frame_duration = last_frame_duration;
                 let finished = container.finish().and_then(|()| {
                     if container.index.video_config.is_empty() || container.index.video.count == 0 {
                         return Err(std::io::Error::other(tr("El MP4 no contiene vídeo", "The MP4 contains no video")));
                     }
                     check_output(container.w.get_ref())
                 });
+                let missing_audio = container.index.missing_audio_tail();
                 drop(container);
                 if let Err(error) = &finished {
                     log::error!("No se pudo finalizar el MP4: {error}");
                 }
-                *result.lock() = Some(finished.map_err(|e| e.to_string()));
+                let outcome = match finished {
+                    Err(error) => Err(error.to_string()),
+                    Ok(()) if dropped > 0 => {
+                        log::warn!("Grabación incompleta: {dropped} paquetes perdidos");
+                        Err(trf!(
+                            "Se perdieron {dropped} paquetes al grabar. El MP4 puede tener cortes.",
+                            "{dropped} packets were dropped while recording. The MP4 may have gaps."
+                        ))
+                    }
+                    Ok(()) if missing_audio => {
+                        log::warn!("Grabación incompleta: falta el final del audio");
+                        Err(tr("Falta el final del audio en el MP4.", "The end of the audio is missing from the MP4.").into())
+                    }
+                    Ok(()) => Ok(()),
+                };
+                *result.lock() = Some(outcome);
                 done.close();
             })
             .context(tr("No se pudo iniciar el hilo de grabación", "Could not start the recording thread"))?;
         workers.track(worker);
-        Ok((Self { tx, wake, bytes, dropped: AtomicU64::new(0), delivery }, recording))
+        Ok((Self { tx, wake, bytes, delivery }, recording))
+    }
+
+    #[cfg(test)]
+    pub fn dropped(&self) -> u64 {
+        self.delivery.lock().dropped
+    }
+
+    /// Una vez desconectado el vídeo, conserva sólo el AAC que corresponde
+    /// al último fotograma, como mucho hasta que se pulsó «Detener».
+    pub(super) fn finish_audio(self, now_ms: u32, fps: u32) -> Option<(u32, super::audio::AudioSinkFn)> {
+        let end_ms = {
+            let mut delivery = self.delivery.lock();
+            let last = delivery.last_video_ms?;
+            let elapsed = now_ms.wrapping_sub(last) as i32;
+            let duration = (elapsed.max(1) as u32).min((VIDEO_TIMESCALE / fps.max(1)).max(1));
+            delivery.last_frame_duration = Some(duration);
+            last.wrapping_add(duration)
+        };
+        Some((end_ms, Box::new(move |pkt| self.push(&pkt))))
     }
 
     pub fn push(&self, pkt: &MediaPacket) {
@@ -225,11 +294,11 @@ impl Recorder {
         }
         let video_frame = pkt.kind == PacketKind::Video;
         if video_frame && !pkt.keyframe && delivery.awaiting_keyframe {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+            delivery.dropped += 1;
             return;
         }
         if delivery.flush_headers(&self.tx).is_err() {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+            delivery.dropped += 1;
             if video_frame {
                 delivery.awaiting_keyframe = true;
             }
@@ -239,18 +308,21 @@ impl Recorder {
             if cap > RECORD_VIDEO_HEADROOM * 2 { cap - RECORD_VIDEO_HEADROOM } else { cap }
         });
         if video_frame && !pkt.keyframe && self.tx.len() >= video_limit {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+            delivery.dropped += 1;
             delivery.awaiting_keyframe = true;
             return;
         }
         match self.tx.try_send(pkt.clone()) {
-            Ok(()) if video_frame && pkt.keyframe => {
-                delivery.awaiting_keyframe = false;
-                delivery.last_keyframe_req = None;
+            Ok(()) if video_frame => {
+                delivery.last_video_ms = Some(pkt.ts_ms);
+                if pkt.keyframe {
+                    delivery.awaiting_keyframe = false;
+                    delivery.last_keyframe_req = None;
+                }
             }
             Ok(()) => {}
             Err(_) => {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
+                delivery.dropped += 1;
                 if video_frame {
                     delivery.awaiting_keyframe = true;
                 }
@@ -355,12 +427,21 @@ trait Container: Send {
 
 /// Salida que se puede asegurar en disco (en los tests, en memoria).
 trait Durable: Write {
+    /// La próxima muestra puede hacer que se escriba el búfer en disco.
+    fn may_flush(&self, _bytes: usize) -> bool {
+        false
+    }
+
     fn sync(&mut self) -> std::io::Result<()>;
     /// Recorta (o alarga) la salida a `len` bytes.
     fn set_len(&mut self, len: u64) -> std::io::Result<()>;
 }
 
 impl Durable for BufWriter<File> {
+    fn may_flush(&self, bytes: usize) -> bool {
+        bytes >= self.capacity() - self.buffer().len()
+    }
+
     fn sync(&mut self) -> std::io::Result<()> {
         self.flush()?;
         match self.get_ref().sync_data() {
@@ -467,6 +548,7 @@ struct MovieIndex {
     audio: TrackIndex,
     video_previous: Option<u32>,
     video_duration: u64,
+    last_frame_duration: Option<u32>,
     cts: Runs,
     has_cts: bool,
     keyframes: Table,
@@ -509,6 +591,7 @@ impl<W: Write + Seek> Mp4Writer<W> {
                 audio: TrackIndex::default(),
                 video_previous: None,
                 video_duration: 0,
+                last_frame_duration: None,
                 cts: Runs::default(),
                 has_cts: false,
                 keyframes: Table::default(),
@@ -526,11 +609,18 @@ impl<W: Write + Seek> Mp4Writer<W> {
 const OPEN_MDAT: [u8; 16] = [0, 0, 0, 0, b'm', b'd', b'a', b't', 0, 0, 0, 0, 0, 0, 0, 0];
 
 impl<W: Write + Seek + Durable> Mp4Writer<W> {
-    /// Pone su tamaño real al mdat abierto.
-    fn close_mdat(&mut self) -> std::io::Result<()> {
-        if !self.mdat_open {
-            return Ok(());
+    /// Tras el primer índice, AVFoundation puede rechazar el archivo entero
+    /// si encuentra detrás un mdat grande de tamaño 0. Al volcar el búfer se
+    /// publica su tamaño real, sin esperar al próximo punto de control.
+    fn flush_data(&mut self) -> std::io::Result<()> {
+        if self.checkpoint.is_some() && self.mdat_open {
+            self.write_mdat_size()
+        } else {
+            self.w.flush()
         }
+    }
+
+    fn write_mdat_size(&mut self) -> std::io::Result<()> {
         let size = self.pos - self.mdat_start;
         let mut header = [0u8; 16];
         header[..4].copy_from_slice(&1u32.to_be_bytes());
@@ -539,7 +629,14 @@ impl<W: Write + Seek + Durable> Mp4Writer<W> {
         self.w.seek(SeekFrom::Start(self.mdat_start))?;
         self.w.write_all(&header)?;
         self.w.seek(SeekFrom::Start(self.pos))?;
-        self.mdat_open = false;
+        Ok(())
+    }
+
+    fn close_mdat(&mut self) -> std::io::Result<()> {
+        if self.mdat_open {
+            self.write_mdat_size()?;
+            self.mdat_open = false;
+        }
         Ok(())
     }
 
@@ -594,15 +691,44 @@ impl<W: Write + Seek + Durable> Mp4Writer<W> {
 }
 
 impl MovieIndex {
+    fn pending_video_duration(&self) -> u32 {
+        (VIDEO_TIMESCALE / self.fps).max(1)
+    }
+
+    fn video_end_samples(&self, pending: bool) -> u64 {
+        let last = if pending { self.pending_video_duration() } else { 0 };
+        (self.video_duration + u64::from(last)) * u64::from(AUDIO_TIMESCALE) / u64::from(VIDEO_TIMESCALE)
+    }
+
+    fn waiting_for_audio(&self) -> bool {
+        self.audio.count > 0 && self.video_end_samples(true) > self.audio_last + 1024
+    }
+
+    /// Si el mezclador agotó la espera sin entregar el último bloque, el
+    /// archivo sigue siendo legible. Se tolera el redondeo de los PTS a ms.
+    fn missing_audio_tail(&self) -> bool {
+        self.last_frame_duration.is_some()
+            && self.video_end_samples(false) > self.audio_last + 1024 + u64::from(AUDIO_TIMESCALE / 1000)
+    }
+
+    /// El último bloque AAC se decodifica entero, pero sólo se reproduce
+    /// hasta el corte. No se estiran muestras para cubrir audio ausente.
+    fn last_audio_samples(&self, pending: bool) -> u32 {
+        if pending || self.last_frame_duration.is_some() {
+            return self.video_end_samples(pending).saturating_sub(self.audio_last).clamp(1, 1024) as u32;
+        }
+        1024
+    }
+
     // Completa la duración de la última muestra de cada pista una sola vez.
     fn finish_timing(&mut self) -> std::io::Result<()> {
         if self.video.count != 0 {
-            let last = (VIDEO_TIMESCALE / self.fps).max(1);
+            let last = self.last_frame_duration.unwrap_or_else(|| self.pending_video_duration());
             self.video.timing.push(last)?;
             self.video_duration += u64::from(last);
         }
         if self.audio.count != 0 {
-            self.audio.timing.push(1024)?;
+            self.audio.timing.push(self.last_audio_samples(false))?;
         }
         Ok(())
     }
@@ -614,11 +740,12 @@ impl MovieIndex {
     /// `pending`: índice intermedio, sin `finish_timing` (se cuenta la duración
     /// de la última muestra de cada pista sin añadirla).
     fn build_moov_at(&self, pending: bool) -> Boxes<'_> {
-        let video_extra = (pending && self.video.count != 0).then(|| (VIDEO_TIMESCALE / self.fps.max(1)).max(1));
-        let audio_extra = (pending && self.audio.count != 0).then_some(1024);
+        let video_extra = (pending && self.video.count != 0).then(|| self.pending_video_duration());
+        let last_audio = self.last_audio_samples(pending);
+        let audio_extra = (pending && self.audio.count != 0).then_some(last_audio);
         let video_duration = self.video_duration + u64::from(video_extra.unwrap_or(0));
         let audio_first = self.audio_first.unwrap_or(0);
-        let audio_duration = self.audio_first.map_or(0, |first| self.audio_last + 1024 - first);
+        let audio_duration = self.audio_first.map_or(0, |first| self.audio_last + u64::from(last_audio) - first);
         let audio_duration_ms = (audio_duration * 1000).div_ceil(u64::from(AUDIO_TIMESCALE));
         let audio_start = (audio_first * 1000 / u64::from(AUDIO_TIMESCALE)) as u32;
         let audio_end = u64::from(audio_start) + audio_duration_ms;
@@ -775,8 +902,12 @@ impl<W: Write + Seek + Send + Durable> Container for Mp4Writer<W> {
         })?;
         self.ensure_mdat_open()?;
         let offset = self.pos;
+        let flush = self.checkpoint.is_some() && self.w.may_flush(data.len());
         self.w.write_all(data)?;
         self.pos += u64::from(size);
+        if flush {
+            self.flush_data()?;
+        }
         if let Err(e) = self.index.add(ts_ms, pkt, at, offset, size) {
             self.index_broken = true;
             return Err(e);
@@ -1016,7 +1147,7 @@ mod tests {
             let workers = OutputWorkers::default();
             let info = StreamInfo { width: 320, height: 180, fps: 30, video_kbps: 800, audio_kbps: 128, hevc: false };
             let (recorder, recording) = Recorder::start_file(
-                file, tmp.path().to_owned(), info, Headers::default(), Arc::new(|_, _| {}), &workers,
+                file, tmp.path().to_owned(), info, Headers::default(), Arc::new(|_, _| {}), &workers, RECORD_QUEUE_CAPACITY,
             ).unwrap();
             assert!(recording.result().is_none());
             if during_recording {
@@ -1065,6 +1196,52 @@ mod tests {
         mp4_box(&mut b, b"moov", |b| full_box(b, b"mvhd", 0, 0, |b| put32(b, 7)));
         assert_eq!(&b.bytes[..8], &[0, 0, 0, 24, b'm', b'o', b'o', b'v']);
         assert_eq!(&b.bytes[8..12], &16u32.to_be_bytes());
+    }
+
+    #[test]
+    fn a_checkpoint_trims_the_pending_aac_block_without_changing_later_timing() {
+        let info = StreamInfo { width: 320, height: 180, fps: 30, video_kbps: 800, audio_kbps: 128, hevc: false };
+        let mut mp4 = Mp4Writer::new(std::io::Cursor::new(Vec::new()), &info).unwrap();
+        for ts in [0, 33, 66] {
+            mp4.packet(ts, &flv::video_frame(&[1], ts == 0, ts, 0, false)).unwrap();
+        }
+        for ts in [5, 26, 47, 69] {
+            mp4.packet(ts, &flv::audio_frame(&[1], ts)).unwrap();
+        }
+        assert!(mp4.index.waiting_for_audio());
+        mp4.packet(90, &flv::audio_frame(&[1], 90)).unwrap();
+        assert!(!mp4.index.waiting_for_audio());
+        let mut moov = Vec::new();
+        mp4.index.build_moov_at(true).write_to(&mut moov).unwrap();
+        let times: Vec<_> = moov.windows(4).enumerate().filter(|(_, tag)| *tag == b"tkhd")
+            .map(|(i, _)| u32::from_be_bytes(moov[i + 24..i + 28].try_into().unwrap())).collect();
+        assert_eq!(times, [99, 99]);
+        let last = mp4.index.audio_last;
+        mp4.packet(112, &flv::audio_frame(&[1], 112)).unwrap();
+        assert_eq!(mp4.index.audio_last - last, 1024);
+    }
+
+    #[test]
+    fn mp4_trims_only_the_last_aac_block_at_the_stop_time() {
+        let info = StreamInfo { width: 320, height: 180, fps: 30, video_kbps: 800, audio_kbps: 128, hevc: false };
+        let mut mp4 = Mp4Writer::new(std::io::Cursor::new(Vec::new()), &info).unwrap();
+        for ts in [0, 33, 66] {
+            mp4.packet(ts, &flv::video_frame(&[1], ts == 0, ts, 0, false)).unwrap();
+        }
+        for ts in [5, 26, 47, 69] {
+            mp4.packet(ts, &flv::audio_frame(&[1], ts)).unwrap();
+        }
+        mp4.index.last_frame_duration = Some(12);
+        mp4.finish().unwrap();
+        let bytes = mp4.w.into_inner();
+        let u32_at = |i: usize| u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap());
+        let tracks: Vec<_> = bytes.windows(4).enumerate().filter(|(_, tag)| *tag == b"tkhd")
+            .map(|(i, _)| u32_at(i + 24)).collect();
+        assert_eq!(tracks, [78, 78]);
+        let audio = bytes.windows(4).rposition(|tag| tag == b"mdhd").unwrap();
+        assert_eq!(u32_at(audio + 20), (78 - 5) * 48);
+        let stts = bytes.windows(4).rposition(|tag| tag == b"stts").unwrap();
+        assert_eq!([8, 12, 16, 20, 24].map(|i| u32_at(stts + i)), [2, 3, 1024, 1, 432]);
     }
 
     #[test]
@@ -1182,14 +1359,24 @@ mod tests {
         feed(&mut mp4, 90);
         mp4.checkpoint().unwrap();
         feed(&mut mp4, 60);
+        // El propio BufWriter ya ha volcado al menos una tanda, antes
+        // del flush periódico. El tamaño visible llega hasta el fin real.
+        let visible = read(&file);
+        let (_, start, len) = top_level_boxes(&visible).pop().unwrap();
+        assert_eq!(&visible[start as usize + 4..start as usize + 8], b"mdat");
+        assert_eq!(&visible[start as usize..start as usize + 4], &1u32.to_be_bytes());
+        assert_eq!(start + len, visible.len() as u64);
         mp4.checkpoint().unwrap();
         feed(&mut mp4, 30);
-        mp4.w.flush().unwrap();
+        mp4.flush_data().unwrap();
         // La app muere aquí: hay un índice válido con las 150 primeras muestras.
         let bytes = read(&file);
         let boxes = top_level_boxes(&bytes);
         let kinds: Vec<_> = boxes.iter().map(|(k, ..)| k.as_str()).collect();
         assert_eq!(kinds, ["ftyp", "mdat", "free", "mdat", "moov", "mdat"]);
+        let last = boxes[5].1 as usize;
+        assert_eq!(&bytes[last..last + 4], &1u32.to_be_bytes());
+        assert_eq!(boxes[5].1 + boxes[5].2, bytes.len() as u64);
         assert_eq!(video_samples_in_moov(&bytes, boxes[4].1), 150);
         // Cada muestra que cita el índice está dentro de un mdat cerrado.
         let last_mdat = &boxes[3];
@@ -1282,11 +1469,53 @@ mod tests {
     }
 
     #[test]
+    fn missing_final_audio_is_reported_instead_of_stretching_the_last_packet() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let workers = OutputWorkers::default();
+        let info = StreamInfo { width: 320, height: 180, fps: 30, video_kbps: 800, audio_kbps: 128, hevc: false };
+        let (recorder, recording) = Recorder::start_file(
+            tmp.reopen().unwrap(), tmp.path().to_owned(), info, Headers::default(), Arc::new(|_, _| {}), &workers, RECORD_QUEUE_CAPACITY,
+        ).unwrap();
+        recorder.push(&flv::video_sequence_header_track(&[1, 0x64, 0, 0x1f, 0xff], false, 0));
+        recorder.push(&flv::video_frame(&[1; 16], true, 500, 0, false));
+        recorder.push(&flv::audio_frame(&[3; 8], 510));
+        recorder.push(&flv::video_frame(&[1; 16], false, 566, 0, false));
+        let (end, tail) = recorder.finish_audio(595, 30).unwrap();
+        assert_eq!(end, 595);
+        drop(tail); // El codificador no llegó a entregar los paquetes pendientes.
+        workers.wait();
+        assert!(recording.error().unwrap().contains("audio"));
+    }
+
+    #[test]
+    fn a_full_queue_finalizes_the_mp4_but_reports_packet_loss() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let workers = OutputWorkers::default();
+        let info = StreamInfo { width: 320, height: 180, fps: 30, video_kbps: 800, audio_kbps: 128, hevc: false };
+        // Menos de una tanda: el escritor no despertará hasta cerrar el canal.
+        let (recorder, recording) = Recorder::start_file(
+            tmp.reopen().unwrap(), tmp.path().to_owned(), info, Headers::default(), Arc::new(|_, _| {}), &workers, 2,
+        ).unwrap();
+        recorder.push(&flv::video_sequence_header_track(&[1, 0x64, 0, 0x1f, 0xff], false, 0));
+        recorder.push(&flv::video_frame(&[1; 16], true, 0, 0, false));
+        recorder.push(&flv::audio_frame(&[3; 8], 10));
+        recorder.push(&flv::video_frame(&[1; 16], false, 33, 0, false));
+        assert_eq!(recorder.dropped(), 2);
+        assert!(recording.result().is_none(), "los descartes no deben parar la grabación");
+        drop(recorder);
+        workers.wait();
+        assert_eq!(recording.dropped_packets(), 2, "el resultado sobrevive al cierre de la cola");
+        assert!(recording.error().unwrap().contains("2 paquetes"));
+        let bytes = std::fs::read(tmp.path()).unwrap();
+        assert_eq!(top_level_boxes(&bytes).last().unwrap().0, "moov");
+    }
+
+    #[test]
     fn after_a_full_queue_video_waits_for_the_next_keyframe() {
         let (tx, rx) = bounded(1);
         let recorder = Recorder {
             tx, wake: bounded(1).0, bytes: Arc::default(),
-            dropped: AtomicU64::new(0), delivery: Arc::default(),
+            delivery: Arc::default(),
         };
         let frame = |key: bool, ts: u32| flv::video_frame(&[1; 10], key, ts, 0, false);
         let header = flv::video_sequence_header_track(&[1, 0x64, 0, 0x1f, 0xff], false, 0);
@@ -1303,7 +1532,7 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap().ts_ms, 99);
         recorder.push(&frame(false, 132));
         assert_eq!(rx.try_recv().unwrap().ts_ms, 132);
-        assert_eq!(recorder.dropped.load(Ordering::Relaxed), 3);
+        assert_eq!(recorder.dropped(), 3);
     }
 
     /// Sólo se avisa con una tanda completa, y al cerrar se escribe también la que
@@ -1314,7 +1543,7 @@ mod tests {
         let (wake, woken) = bounded(1);
         let recorder = Recorder {
             tx, wake, bytes: Arc::default(),
-            dropped: AtomicU64::new(0), delivery: Arc::default(),
+            delivery: Arc::default(),
         };
         let push = |ts: usize| recorder.push(&flv::audio_frame(&[3; 8], ts as u32));
         (0..BATCH - 1).for_each(push);
