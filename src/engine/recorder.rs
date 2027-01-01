@@ -336,6 +336,7 @@ impl Recorder {
 const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const SPACE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
+#[cfg(unix)]
 fn check_output(file: &File) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     // macOS permite seguir escribiendo en un archivo eliminado hasta cerrarlo.
@@ -345,9 +346,16 @@ fn check_output(file: &File) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+use crate::disk::check_output;
+
 fn check_free_space(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
     let Ok(stats) = rustix::fs::statvfs(dir) else { return Ok(()) };
+    #[cfg(unix)]
     let free = stats.f_bavail.saturating_mul(stats.f_frsize);
+    #[cfg(windows)]
+    let free = crate::disk::free_bytes(dir)?;
     if free < MIN_FREE_BYTES {
         let gb = free as f64 / 1e9;
         return Err(std::io::Error::other(trf!(
@@ -483,6 +491,7 @@ const CHECKPOINT_SMALL: u64 = 256 * 1024;
 
 // ---------- MP4 ----------
 
+#[cfg_attr(windows, path = "recorder/index.rs")]
 mod index;
 use index::{Boxes, Runs, Table};
 
@@ -1430,6 +1439,7 @@ mod tests {
     /// SPS) en el mismo MP4. `MIDULIVE_MP4_OUT` guarda el archivo para
     /// decodificarlo (p. ej. `ffmpeg -v error -i ARCHIVO -f null -`).
     #[test]
+    #[cfg(target_os = "macos")]
     #[ignore = "VideoToolbox; deja el MP4 en MIDULIVE_MP4_OUT"]
     fn codec_change_mid_recording_with_real_encoders() {
         use crate::config::{EncoderKind, H264Profile, RateControl};

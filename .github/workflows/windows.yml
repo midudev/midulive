@@ -1,0 +1,32 @@
+name: Windows beta
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'windows/**'
+      - '.github/workflows/windows.yml'
+      - 'src/engine/**'
+      - 'src/config/output.rs'
+      - 'src/i18n.rs'
+      - 'src/tls.rs'
+  pull_request:
+    paths:
+      - 'windows/**'
+      - '.github/workflows/windows.yml'
+      - 'src/engine/**'
+      - 'src/config/output.rs'
+      - 'src/i18n.rs'
+      - 'src/tls.rs'
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain
+      - run: cargo test --locked --release -- --test-threads=1

@@ -1,0 +1,54 @@
+[package]
+name = "midulive-windows"
+version = "0.7.0-beta.1"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+# Independent dependency resolution, target directory and distribution profile.
+[workspace]
+
+[[bin]]
+name = "Midulive"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.104"
+async-channel = "2.5.0"
+bytes = "1.12.1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+crossbeam-channel = "0.5.17"
+dirs = "7.0.0"
+log = "0.4.35"
+parking_lot = "0.13.0"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+serde = { version = "1.0.229", features = ["derive"] }
+tempfile = "3.27.0"
+webpki-roots = "1.0.12"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+  "Foundation", "Graphics_Capture", "Graphics_DirectX_Direct3D11",
+  "Win32_Foundation", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D_Fxc",
+  "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi",
+  "Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_Media_Multimedia",
+  "Win32_Security_Credentials", "Win32_Storage_FileSystem",
+  "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Ole",
+  "Win32_System_Threading", "Win32_System_Variant", "Win32_System_WinRT_Direct3D11",
+  "Win32_System_WinRT_Graphics_Capture", "Win32_UI_Controls", "Win32_UI_HiDpi",
+  "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Globalization"
+] }
+
+[profile.iterate]
+inherits = "dev"
+incremental = true
+opt-level = 1
+debug = false
+
+[profile.iterate.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
