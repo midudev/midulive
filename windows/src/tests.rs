@@ -60,7 +60,7 @@ fn warp_to_two_rtmp_receivers_and_mp4() -> Result<()> {
         assert!(bytes.windows(4).any(|s| s == tag));
     }
     for rx in receivers {
-        let messages: Vec<_> = rx.try_iter().collect();
+        let messages: Vec<_> = rx.iter().collect();
         let count = |id| {
             messages
                 .iter()
@@ -174,5 +174,74 @@ fn capture_window_resize_preview_and_record() -> Result<()> {
         DestroyWindow(preview)?;
         assert!(saved && resized);
     }
+    Ok(())
+}
+
+#[test]
+fn reconnect_and_stop_recording_without_interrupting_a_healthy_stream() -> Result<()> {
+    use crate::engine::core::{fake_publications, local_output};
+    let _com = Apartment::new()?;
+    let _media = Media::start()?;
+    let gpu = Gpu::new(
+        Format {
+            width: 320,
+            height: 180,
+            fps: 30,
+            kbps: 700,
+        },
+        None,
+        true,
+    )?;
+    let dir = tempfile::tempdir()?;
+    let (healthy, receiver) = local_output(Platform::Custom, crate::config::Canvas::Main);
+    let (port, restarted, cut) = fake_publications(None, 1);
+    let mut shaky = Destination::new(Platform::Custom);
+    shaky.server = format!("rtmp://127.0.0.1:{port}/live");
+    shaky.key = "local".into();
+    let mut session = Session::new(&gpu, true)?;
+    session.outputs.publish(&[healthy, shaky])?;
+    session.outputs.record(dir.path().to_str().unwrap())?;
+    let statuses = session.outputs.live.as_ref().unwrap().statuses();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !statuses.iter().all(|s| s.state() == DestState::Live) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut file = None;
+    let mut layer = None;
+    let started = Instant::now();
+    for index in 0..105 {
+        let due = started + Duration::from_nanos(index * 1_000_000_000 / 30);
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        if index == 15 {
+            cut.send(())?;
+        }
+        if index == 65 {
+            file = session.detach_file();
+        }
+        gpu.upload(&mut layer, (1, 1), &[20, 100, (index * 2) as u8, 255])?;
+        gpu.compose(layer.as_ref(), None, 0)?;
+        assert!(session.video(&gpu, index)?);
+        while session.audio_samples < (index + 1) * 1600 {
+            session.audio(&[0; BLOCK * 2])?;
+        }
+    }
+    session.finish()?;
+    let file = file.unwrap();
+    assert!(file.error().is_none(), "{:?}", file.error());
+    assert_eq!(file.dropped_packets(), 0);
+    assert!(std::fs::metadata(file.path)?.len() > 4096);
+    let video = |m: &&crate::engine::rtmp::Message| m.type_id == 9 && m.payload.get(1) == Some(&1);
+    let connected = receiver.iter().collect::<Vec<_>>();
+    assert_eq!(connected.iter().filter(video).count(), 105);
+    let recovered = restarted.iter().collect::<Vec<_>>();
+    assert_eq!(recovered.iter().filter(|m| m.type_id == 0).count(), 2);
+    let last_publish = recovered.iter().rposition(|m| m.type_id == 0).unwrap();
+    let first = recovered[last_publish + 1..]
+        .iter()
+        .find(video)
+        .expect("no frames after reconnect");
+    assert_eq!(first.timestamp, 0);
+    assert_eq!(first.payload[0] >> 4, 1, "restarted without an IDR");
     Ok(())
 }

@@ -35,3 +35,7 @@ pub mod voice;
 
 #[path = "engine_session.rs"]
 pub mod session;
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;

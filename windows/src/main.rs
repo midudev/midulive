@@ -20,8 +20,6 @@ mod credentials;
 mod selftest;
 mod sound;
 mod studio;
-#[cfg(test)]
-mod tests;
 mod ui;
 fn launch() -> anyhow::Result<()> {
     i18n::apply(i18n::Language::System);
