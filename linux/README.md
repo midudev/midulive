@@ -1,6 +1,6 @@
 # Midulive for Linux · ALPHA
 
-[Español](#español) · [Test builds](https://github.com/midudev/midulive/actions/workflows/linux.yml?query=branch%3Aperf-native)
+[Español](#español) · [Test builds](https://github.com/midudev/midulive/actions/workflows/linux.yml?query=branch%3Amain)
 
 A native GTK 4 studio with a command-line mode. It uses GStreamer and the same Rust RTMP, FLV and MP4 code as the other platforms. The separate Cargo workspace leaves the Mac and Windows build graphs independent.
 
