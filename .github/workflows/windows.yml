@@ -27,6 +27,6 @@ jobs:
       run:
         working-directory: windows
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: rustup show active-toolchain
       - run: cargo test --locked --release -- --test-threads=1

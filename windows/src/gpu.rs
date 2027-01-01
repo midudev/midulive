@@ -1,0 +1,479 @@
+//! One immediate context. Screen, composed canvas and preview stay on the GPU.
+//! Only the software encoder uses staging textures.
+use crate::mf::{self, Format, Transform};
+use anyhow::{Context, Result, ensure};
+use std::ptr;
+use windows::{
+    Win32::{
+        Foundation::HWND,
+        Graphics::{
+            Direct3D::{Fxc::D3DCompile, *},
+            Direct3D11::*,
+            Dxgi::{Common::*, *},
+        },
+        Media::MediaFoundation::*,
+    },
+    core::{Interface, PCSTR, s},
+};
+
+fn shader(entry: PCSTR, profile: PCSTR) -> Result<Vec<u8>> {
+    const SOURCE: &[u8] = include_bytes!("scene.hlsl");
+    unsafe {
+        let (mut code, mut diagnostics) = (None, None);
+        let result = D3DCompile(
+            SOURCE.as_ptr().cast(),
+            SOURCE.len(),
+            None,
+            None,
+            None,
+            entry,
+            profile,
+            0,
+            0,
+            &mut code,
+            Some(&mut diagnostics),
+        );
+        let read = |b: ID3DBlob| {
+            std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()).to_vec()
+        };
+        result.with_context(|| {
+            diagnostics
+                .map(|b| String::from_utf8_lossy(&read(b)).into_owned())
+                .unwrap_or_default()
+        })?;
+        Ok(read(code.context("No compiled shader")?))
+    }
+}
+const BGRA: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
+const ONE: DXGI_SAMPLE_DESC = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+
+pub struct Layer {
+    texture: ID3D11Texture2D,
+    view: ID3D11ShaderResourceView,
+    size: (u32, u32),
+}
+pub struct Gpu {
+    pub device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    vs: ID3D11VertexShader,
+    copy: ID3D11PixelShader,
+    y: ID3D11PixelShader,
+    uv: ID3D11PixelShader,
+    sampler: ID3D11SamplerState,
+    pub format: Format,
+    canvas: Layer,
+    target: ID3D11RenderTargetView,
+    preview: Option<IDXGISwapChain1>,
+    pub warp: bool,
+}
+
+fn texture(
+    device: &ID3D11Device,
+    size: (u32, u32),
+    format: DXGI_FORMAT,
+    bind: u32,
+) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: size.0,
+        Height: size.1,
+        Format: format,
+        ArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: ONE,
+        BindFlags: bind,
+        Usage: if bind == 0 {
+            D3D11_USAGE_STAGING
+        } else {
+            D3D11_USAGE_DEFAULT
+        },
+        CPUAccessFlags: if bind == 0 {
+            D3D11_CPU_ACCESS_READ.0 as _
+        } else {
+            0
+        },
+        ..Default::default()
+    };
+    let mut tex = None;
+    unsafe {
+        device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+    }
+    tex.context("CreateTexture2D")
+}
+fn target(
+    device: &ID3D11Device,
+    tex: &ID3D11Texture2D,
+    format: DXGI_FORMAT,
+) -> Result<ID3D11RenderTargetView> {
+    let desc = D3D11_RENDER_TARGET_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+        ..Default::default()
+    };
+    let mut view = None;
+    unsafe {
+        device.CreateRenderTargetView(tex, Some(&desc), Some(&mut view))?;
+    }
+    view.context("CreateRenderTargetView")
+}
+impl Layer {
+    fn new(device: &ID3D11Device, size: (u32, u32)) -> Result<Self> {
+        let texture = texture(
+            device,
+            size,
+            BGRA,
+            (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as _,
+        )?;
+        let mut view = None;
+        unsafe {
+            device.CreateShaderResourceView(&texture, None, Some(&mut view))?;
+        }
+        Ok(Self {
+            texture,
+            view: view.context("CreateShaderResourceView")?,
+            size,
+        })
+    }
+}
+fn viewport(x: f32, y: f32, width: f32, height: f32) -> D3D11_VIEWPORT {
+    D3D11_VIEWPORT {
+        TopLeftX: x,
+        TopLeftY: y,
+        Width: width,
+        Height: height,
+        MinDepth: 0.,
+        MaxDepth: 1.,
+    }
+}
+fn fit((w, h): (u32, u32), width: f32, height: f32) -> D3D11_VIEWPORT {
+    let scale = (width / w as f32).min(height / h as f32);
+    let (a, b) = (w as f32 * scale, h as f32 * scale);
+    viewport((width - a) * 0.5, (height - b) * 0.5, a, b)
+}
+
+impl Gpu {
+    pub fn new(format: Format, hwnd: Option<HWND>, software: bool) -> Result<Self> {
+        unsafe {
+            let (mut dev, mut ctx) = (None, None);
+            let mut create = |driver| {
+                D3D11CreateDevice(
+                    None,
+                    driver,
+                    Default::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&[D3D_FEATURE_LEVEL_11_0]),
+                    D3D11_SDK_VERSION,
+                    Some(&mut dev),
+                    None,
+                    Some(&mut ctx),
+                )
+            };
+            let warp = software || create(D3D_DRIVER_TYPE_HARDWARE).is_err();
+            if warp {
+                create(D3D_DRIVER_TYPE_WARP)?;
+            }
+            let device = dev.context("D3D11 device")?;
+            let context = ctx.context("D3D11 context")?;
+            let _ = context.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
+            let (mut vs, mut sampler) = (None, None);
+            device.CreateVertexShader(&shader(s!("triangle"), s!("vs_5_0"))?, None, Some(&mut vs))?;
+            let pixel = |name| -> Result<_> {
+                let mut ps = None;
+                device.CreatePixelShader(&shader(name, s!("ps_5_0"))?, None, Some(&mut ps))?;
+                ps.context("pixel shader")
+            };
+            let (copy, y, uv) = (pixel(s!("copyColor"))?, pixel(s!("luma"))?, pixel(s!("chroma"))?);
+            let desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                ComparisonFunc: D3D11_COMPARISON_NEVER,
+                MaxAnisotropy: 1,
+                MaxLOD: f32::MAX,
+                ..Default::default()
+            };
+            device.CreateSamplerState(&desc, Some(&mut sampler))?;
+            let canvas = Layer::new(&device, (format.width, format.height))?;
+            let target = target(&device, &canvas.texture, BGRA)?;
+            let preview = if let Some(window) = hwnd {
+                let factory: IDXGIFactory2 = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
+                let desc = DXGI_SWAP_CHAIN_DESC1 {
+                    Width: format.width,
+                    Height: format.height,
+                    Format: BGRA,
+                    SampleDesc: ONE,
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    BufferCount: 2,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                    Scaling: DXGI_SCALING_STRETCH,
+                    ..Default::default()
+                };
+                Some(factory.CreateSwapChainForHwnd(&device, window, &desc, None, None)?)
+            } else {
+                None
+            };
+            Ok(Self {
+                device,
+                context,
+                vs: vs.context("vertex shader")?,
+                copy,
+                y,
+                uv,
+                sampler: sampler.context("sampler")?,
+                format,
+                canvas,
+                target,
+                preview,
+                warp,
+            })
+        }
+    }
+
+    fn draw(
+        &self,
+        source: &Layer,
+        dest: &ID3D11RenderTargetView,
+        rect: D3D11_VIEWPORT,
+        ps: &ID3D11PixelShader,
+    ) {
+        unsafe {
+            let c = &self.context;
+            c.OMSetRenderTargets(Some(&[Some(dest.clone())]), None);
+            c.RSSetViewports(Some(&[rect]));
+            c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            c.VSSetShader(&self.vs, None);
+            c.PSSetShader(ps, None);
+            c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            c.PSSetShaderResources(0, Some(&[Some(source.view.clone())]));
+            c.Draw(3, 0);
+            c.PSSetShaderResources(0, Some(&[None]));
+            c.OMSetRenderTargets(None, None);
+        }
+    }
+    fn layer<'a>(&self, slot: &'a mut Option<Layer>, size: (u32, u32)) -> Result<&'a Layer> {
+        if slot.as_ref().is_none_or(|l| l.size != size) {
+            *slot = Some(Layer::new(&self.device, size)?);
+        }
+        Ok(slot.as_ref().unwrap())
+    }
+    pub fn screen(&self, slot: &mut Option<Layer>, source: &ID3D11Texture2D) -> Result<()> {
+        unsafe {
+            let mut desc = Default::default();
+            source.GetDesc(&mut desc);
+            let dest = self.layer(slot, (desc.Width, desc.Height))?;
+            self.context.CopyResource(&dest.texture, source);
+        }
+        Ok(())
+    }
+    pub fn upload(&self, slot: &mut Option<Layer>, size: (u32, u32), pixels: &[u8]) -> Result<()> {
+        ensure!(
+            pixels.len() == size.0 as usize * size.1 as usize * 4,
+            "Invalid camera buffer"
+        );
+        let layer = self.layer(slot, size)?;
+        unsafe {
+            self.context
+                .UpdateSubresource(&layer.texture, 0, None, pixels.as_ptr().cast(), size.0 * 4, 0);
+        }
+        Ok(())
+    }
+    pub fn compose(&self, screen: Option<&Layer>, camera: Option<&Layer>, corner: usize) -> Result<()> {
+        let (w, h) = (self.format.width as f32, self.format.height as f32);
+        unsafe {
+            self.context
+                .ClearRenderTargetView(&self.target, &[0.018, 0.022, 0.035, 1.]);
+        }
+        if let Some(layer) = screen {
+            self.draw(layer, &self.target, fit(layer.size, w, h), &self.copy);
+        }
+        if let Some(layer) = camera {
+            let mut rect = fit(layer.size, w, h);
+            if screen.is_some() {
+                rect.Width *= 0.26;
+                rect.Height *= 0.26;
+                let gap = h * 0.035;
+                rect.TopLeftX = if corner % 2 == 0 {
+                    w - rect.Width - gap
+                } else {
+                    gap
+                };
+                rect.TopLeftY = if corner < 2 { h - rect.Height - gap } else { gap };
+            }
+            self.draw(layer, &self.target, rect, &self.copy);
+        }
+        if let Some(swap) = &self.preview {
+            unsafe {
+                let back: ID3D11Texture2D = swap.GetBuffer(0)?;
+                self.context.CopyResource(&back, &self.canvas.texture);
+                let result = swap.Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+                if result != DXGI_ERROR_WAS_STILL_DRAWING {
+                    result.ok()?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn convert(&self, y: &ID3D11RenderTargetView, uv: &ID3D11RenderTargetView) {
+        let (w, h) = (self.format.width as f32, self.format.height as f32);
+        self.draw(&self.canvas, y, viewport(0., 0., w, h), &self.y);
+        self.draw(&self.canvas, uv, viewport(0., 0., w / 2., h / 2.), &self.uv);
+    }
+}
+
+struct Plane {
+    gpu: ID3D11Texture2D,
+    cpu: ID3D11Texture2D,
+    view: ID3D11RenderTargetView,
+    rows: u32,
+}
+impl Plane {
+    fn new(device: &ID3D11Device, size: (u32, u32), format: DXGI_FORMAT) -> Result<Self> {
+        let gpu = texture(device, size, format, D3D11_BIND_RENDER_TARGET.0 as _)?;
+        let cpu = texture(device, size, format, 0)?;
+        let view = target(device, &gpu, format)?;
+        Ok(Self {
+            gpu,
+            cpu,
+            view,
+            rows: size.1,
+        })
+    }
+    fn read(&self, context: &ID3D11DeviceContext, width: usize, data: &mut Vec<u8>) -> Result<()> {
+        unsafe {
+            let mut map = Default::default();
+            context.Map(&self.cpu, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+            for row in 0..self.rows {
+                let start = map.pData.cast::<u8>().add(row as usize * map.RowPitch as usize);
+                data.extend_from_slice(std::slice::from_raw_parts(start, width));
+            }
+            context.Unmap(&self.cpu, 0);
+        }
+        Ok(())
+    }
+}
+
+pub struct Video {
+    pub codec: Transform,
+    path: Input,
+}
+enum Input {
+    Hardware(IMFVideoSampleAllocatorEx, IMFDXGIDeviceManager),
+    Software(Plane, Plane, Vec<u8>),
+}
+
+impl Video {
+    pub fn new(gpu: &Gpu, software: bool) -> Result<Self> {
+        if !software && !gpu.warp {
+            if let Ok(hw) = Self::hardware(gpu) {
+                return Ok(hw);
+            }
+        }
+        let (w, h) = (gpu.format.width, gpu.format.height);
+        let y = Plane::new(&gpu.device, (w, h), DXGI_FORMAT_R8_UNORM)?;
+        let uv = Plane::new(&gpu.device, (w / 2, h / 2), DXGI_FORMAT_R8G8_UNORM)?;
+        Ok(Self {
+            codec: Transform::h264(gpu.format, None)?,
+            path: Input::Software(y, uv, Vec::with_capacity((w * h * 3 / 2) as usize)),
+        })
+    }
+    pub fn accelerated(&self) -> bool {
+        matches!(self.path, Input::Hardware(..))
+    }
+
+    fn hardware(gpu: &Gpu) -> Result<Self> {
+        unsafe {
+            let mut manager = None;
+            let mut token = 0;
+            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+            let manager = manager.context("DXGI manager")?;
+            manager.ResetDevice(&gpu.device, token)?;
+            let adapter = gpu
+                .device
+                .cast::<IDXGIDevice>()?
+                .GetAdapter()?
+                .GetDesc()?
+                .AdapterLuid;
+            let attrs = mf::attributes()?;
+            attrs.SetBlob(
+                &MFT_ENUM_ADAPTER_LUID,
+                &mf::pack(adapter.HighPart as u32, adapter.LowPart).to_le_bytes(),
+            )?;
+            let ty = |subtype| MFT_REGISTER_TYPE_INFO {
+                guidMajorType: MFMediaType_Video,
+                guidSubtype: subtype,
+            };
+            let encoders = mf::enumerate(|out, n| {
+                MFTEnum2(
+                    MFT_CATEGORY_VIDEO_ENCODER,
+                    MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                    Some(&ty(MFVideoFormat_NV12)),
+                    Some(&ty(MFVideoFormat_H264)),
+                    &attrs,
+                    out,
+                    n,
+                )
+            })?;
+            ensure!(!encoders.is_empty(), "No matching D3D11 encoder");
+            let mut ptr = ptr::null_mut();
+            MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut ptr)?;
+            let pool = IMFVideoSampleAllocatorEx::from_raw(ptr);
+            pool.SetDirectXManager(&manager)?;
+            let options = mf::attributes()?;
+            options.SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET.0 as u32)?;
+            options.SetUINT32(&MF_SA_D3D11_USAGE, D3D11_USAGE_DEFAULT.0 as u32)?;
+            pool.InitializeSampleAllocatorEx(4, 16, &options, &gpu.format.video_type(MFVideoFormat_NV12)?)?;
+            let path = Input::Hardware(pool, manager.clone());
+            // Fail over before publishing if either NV12 plane cannot be rendered.
+            drop(path.hardware_sample(gpu)?);
+            for encoder in encoders {
+                match Transform::h264(gpu.format, Some((&encoder, &manager))) {
+                    Ok(codec) => return Ok(Self { codec, path }),
+                    Err(_) => {
+                        let _ = encoder.ShutdownObject();
+                    }
+                }
+            }
+            anyhow::bail!("D3D11 encoder negotiation failed")
+        }
+    }
+    pub fn frame(&mut self, gpu: &Gpu, time: i64, duration: i64) -> Result<()> {
+        let sample = match &mut self.path {
+            Input::Hardware(..) => self.path.hardware_sample(gpu)?,
+            Input::Software(y, uv, data) => {
+                gpu.convert(&y.view, &uv.view);
+                data.clear();
+                unsafe {
+                    gpu.context.CopyResource(&y.cpu, &y.gpu);
+                    gpu.context.CopyResource(&uv.cpu, &uv.gpu);
+                }
+                for plane in [y, uv] {
+                    plane.read(&gpu.context, gpu.format.width as usize, data)?;
+                }
+                mf::sample(data)?
+            }
+        };
+        self.codec.input(&sample, time, duration)
+    }
+}
+impl Input {
+    fn hardware_sample(&self, gpu: &Gpu) -> Result<IMFSample> {
+        let Self::Hardware(pool, _manager) = self else {
+            unreachable!()
+        };
+        unsafe {
+            // The allocator recycles only after the asynchronous MFT releases the sample.
+            let sample = pool.AllocateSample()?;
+            let buffer = sample.GetBufferByIndex(0)?;
+            let surface: IMFDXGIBuffer = buffer.cast()?;
+            let mut ptr = ptr::null_mut();
+            surface.GetResource(&ID3D11Texture2D::IID, &mut ptr)?;
+            let texture = ID3D11Texture2D::from_raw(ptr);
+            ensure!(surface.GetSubresourceIndex()? == 0, "Unexpected NV12 subresource");
+            let y = target(&gpu.device, &texture, DXGI_FORMAT_R8_UNORM)?;
+            let uv = target(&gpu.device, &texture, DXGI_FORMAT_R8G8_UNORM)?;
+            gpu.convert(&y, &uv);
+            buffer.SetCurrentLength(gpu.format.width * gpu.format.height * 3 / 2)?;
+            Ok(sample)
+        }
+    }
+}

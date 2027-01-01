@@ -1,5 +1,9 @@
 //! Reuse the production packet, network and MP4 implementations directly.
 //! The Windows graph never builds the Metal engine or the macOS UI.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../src/engine/core/outputs/test_server.rs"]
+pub mod core;
 #[allow(dead_code)]
 #[path = "../../src/engine/flv.rs"]
 pub mod flv;
@@ -11,15 +15,14 @@ pub mod output;
 pub mod recorder;
 #[path = "../../src/engine/rtmp.rs"]
 pub mod rtmp;
-#[cfg(test)]
-#[allow(dead_code)]
-#[path = "../../src/engine/core/outputs/test_server.rs"]
-pub mod core;
 
 pub mod video_encoder {
     use std::sync::Arc;
     #[derive(Clone, Copy, PartialEq, Debug)]
-    pub enum KeyframeNeed { Now, Recovery }
+    pub enum KeyframeNeed {
+        Now,
+        Recovery,
+    }
     pub type KeyframeRequester = Arc<dyn Fn(Option<u8>, KeyframeNeed) + Send + Sync>;
 }
 pub mod audio {
