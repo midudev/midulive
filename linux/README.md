@@ -50,10 +50,11 @@ cargo build --locked --release
 cargo test --locked --release -- --test-threads=1
 GTK_A11Y=none GSK_RENDERER=cairo GDK_BACKEND=x11 dbus-run-session -- \
   xvfb-run -a cargo test --locked --release -- --ignored gtk_preview_stop_and_close_recording
+cargo test --locked --release -- --ignored sustained_multistream_and_recording --nocapture
 cargo test --locked --release -- --ignored compare_single_source_paths --nocapture
 ```
 
-Run `target/release/midulive` to open the studio. Use `cargo build --locked --release --no-default-features` for the CLI without GTK. Wayland capture still needs a desktop session. The last test compares identical offline 1080p60 workloads after a warm-up and prints both elapsed time and process CPU time. Regenerate Rust dependency notices with `./licenses.sh` and cargo-about when the lockfile changes.
+Run `target/release/midulive` to open the studio. Use `cargo build --locked --release --no-default-features` for the CLI without GTK. Wayland capture still needs a desktop session. The multistream test records 90 seconds of synthetic 1080p60 while publishing to three loopback receivers. The last test compares identical offline 1080p60 workloads after a warm-up and prints both elapsed time and process CPU time. Regenerate Rust dependency notices with `./licenses.sh` and cargo-about when the lockfile changes.
 
 ## Español
 

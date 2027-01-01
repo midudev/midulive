@@ -22,14 +22,41 @@ fn synthetic(dir: &std::path::Path) -> Settings {
 }
 
 #[test]
-fn one_encode_two_local_receivers_and_private_recording() -> Result<()> {
+fn one_encode_three_local_receivers_and_private_recording() -> Result<()> {
+    record_and_publish_locally(720, 2)
+}
+
+#[test]
+#[ignore = "90 seconds of real-time 1080p60 output to loopback receivers"]
+fn sustained_multistream_and_recording() -> Result<()> {
+    record_and_publish_locally(1080, 90)
+}
+
+fn record_and_publish_locally(height: u32, seconds: u32) -> Result<()> {
     gst::init()?;
     let dir = tempfile::tempdir()?;
     let mut s = synthetic(dir.path());
+    s.height = height;
+    s.seconds = Some(seconds);
     let mut receivers = Vec::new();
-    for _ in 0..2 {
+    for _ in 0..3 {
         let (port, receiver) = fake_server();
-        receivers.push(receiver);
+        // Count packets as they arrive instead of retaining three copies
+        // of the entire stream until the end of the test.
+        receivers.push(std::thread::spawn(move || {
+            let mut counts = [0u64; 2];
+            let mut last = [0u32; 2];
+            for message in receiver {
+                if !matches!(message.type_id, 8 | 9) || message.payload.get(1) != Some(&1) {
+                    continue;
+                }
+                let i = usize::from(message.type_id - 8);
+                assert!(message.timestamp >= last[i]);
+                last[i] = message.timestamp;
+                counts[i] += 1;
+            }
+            (counts, last)
+        }));
         s.destinations.push(destination(
             &format!("rtmp://127.0.0.1:{port}/live"),
             "local-test",
@@ -37,29 +64,21 @@ fn one_encode_two_local_receivers_and_private_recording() -> Result<()> {
         )?);
     }
     let report = session::run(s, Arc::default(), |_| {}, None)?;
-    assert_eq!(report.frames, 120);
-    assert_eq!(report.audio, 94);
-    assert_eq!((report.connected, report.destinations), (2, 2));
+    assert_eq!(report.frames, u64::from(seconds) * 60);
+    assert_eq!(report.audio, (u64::from(seconds) * 48_000).div_ceil(1024));
+    assert_eq!((report.connected, report.destinations), (3, 3));
     let recording = report.recording.unwrap();
     assert_eq!(recording.dropped_packets(), 0);
     let bytes = std::fs::read(&recording.path)?;
     for tag in [b"avcC", b"mp4a", b"mdat", b"moov"] {
         assert!(bytes.windows(4).any(|s| s == tag));
     }
-    for rx in receivers {
-        let messages: Vec<_> = rx.iter().collect();
-        for (kind, min) in [(9, 100), (8, 77)] {
-            let packets: Vec<_> = messages
-                .iter()
-                .filter(|m| m.type_id == kind && m.payload.get(1) == Some(&1))
-                .collect();
-            assert!(
-                packets.len() >= min,
-                "Track {kind} delivered {} packets",
-                packets.len()
-            );
-            assert!(packets.windows(2).all(|p| p[0].timestamp <= p[1].timestamp));
-        }
+    for (i, rx) in receivers.into_iter().enumerate() {
+        let ([audio, video], [a, v]) = rx.join().unwrap();
+        println!("Receiver {i} · {video} video · {audio} audio · last timestamps {v} and {a} ms");
+        // Allow a short handshake at startup, independent of session length.
+        assert!(video + 20 >= report.frames && audio + 17 >= report.audio);
+        assert!(a.abs_diff(v) < 125);
     }
     Ok(())
 }
