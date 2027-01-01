@@ -248,10 +248,16 @@ impl Destination {
     /// `bandwidthtest=true` (también con Enhanced Broadcasting).
     pub fn for_stream(&self) -> Destination {
         let mut dest = self.clone();
-        let key = dest.key.trim();
-        if self.test_mode() && !key.contains("bandwidthtest") {
-            let sep = if key.contains('?') { '&' } else { '?' };
-            dest.key = format!("{key}{sep}bandwidthtest=true");
+        if self.test_mode() {
+            // Una clave pegada con bandwidthtest=false no puede convertir
+            // una prueba en una emisión pública.
+            let key = self.key.trim();
+            let (base, query) = key.split_once('?').unwrap_or((key, ""));
+            let mut params: Vec<_> = query.split('&')
+                .filter(|p| !p.is_empty() && p.split('=').next() != Some("bandwidthtest"))
+                .collect();
+            params.push("bandwidthtest=true");
+            dest.key = format!("{base}?{}", params.join("&"));
         }
         dest
     }
@@ -2337,6 +2343,8 @@ mod tests {
         assert_eq!(d.for_stream().key, "live_abc?foo=1&bandwidthtest=true");
         d.key = "live_abc?bandwidthtest=true".into();
         assert_eq!(d.for_stream().key, "live_abc?bandwidthtest=true", "no se duplica");
+        d.key = "live_abc?bandwidthtest=false&foo=1".into();
+        assert_eq!(d.for_stream().key, "live_abc?foo=1&bandwidthtest=true");
         let mut k = Destination::new(Platform::Kick);
         k.key = "x".into();
         k.bandwidth_test = true;
