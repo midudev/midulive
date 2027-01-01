@@ -5,7 +5,14 @@ on:
     paths:
       - 'windows/**'
       - '.github/workflows/windows.yml'
-      - 'src/engine/**'
+      - 'src/engine/flv.rs'
+      - 'src/engine/rtmp.rs'
+      - 'src/engine/output.rs'
+      - 'src/engine/recorder.rs'
+      - 'src/engine/recorder/index.rs'
+      - 'src/engine/voice.rs'
+      - 'src/engine/core/outputs/test_server.rs'
+      - 'docs/icon.png'
       - 'src/config/output.rs'
       - 'src/i18n.rs'
       - 'src/tls.rs'
@@ -13,7 +20,14 @@ on:
     paths:
       - 'windows/**'
       - '.github/workflows/windows.yml'
-      - 'src/engine/**'
+      - 'src/engine/flv.rs'
+      - 'src/engine/rtmp.rs'
+      - 'src/engine/output.rs'
+      - 'src/engine/recorder.rs'
+      - 'src/engine/recorder/index.rs'
+      - 'src/engine/voice.rs'
+      - 'src/engine/core/outputs/test_server.rs'
+      - 'docs/icon.png'
       - 'src/config/output.rs'
       - 'src/i18n.rs'
       - 'src/tls.rs'
@@ -35,10 +49,11 @@ jobs:
       - run: cargo test --locked --release -- --ignored day_long_recording_writes_full_index_in_blocks
       - run: cargo build --locked --release
       - run: ./smoke.ps1
+      - run: cargo test --locked --release -- --ignored studio_layout
       - uses: actions/upload-artifact@v6
         with:
           name: studio-preview
-          path: windows/studio.png
+          path: windows/target/studio.bmp
           retention-days: 2
       - uses: actions/upload-artifact@v6
         with:

@@ -135,7 +135,11 @@ impl App {
                 false,
             )?;
             win.input(KEY + id, tr("Clave de emisión", "Stream key"), true)?;
-            let stored = credentials::read(i);
+            let stored = if cfg!(test) {
+                Ok(None)
+            } else {
+                credentials::read(i)
+            };
             if let Err(e) = &stored {
                 set(win.get(STATUS), &format!("Credential Manager · {e}"));
             }
@@ -662,6 +666,73 @@ pub fn run() -> Result<()> {
                 DispatchMessageW(&message);
             }
         }
+    }
+    Ok(())
+}
+
+/// Render the empty studio into a memory DC. This test never loads credentials,
+/// starts capture, reads desktop pixels or changes the release app's privacy mode.
+#[test]
+#[ignore = "Desktop layout check, run separately from media tests"]
+fn studio_layout() -> Result<()> {
+    use windows::Win32::{Foundation::RECT, Graphics::Gdi::*};
+    let _com = crate::mf::Apartment::new()?;
+    let _media = crate::mf::Media::start()?;
+    let app = App::new()?;
+    let window = app.win.hwnd;
+    unsafe {
+        SetWindowDisplayAffinity(window, WDA_NONE)?;
+        let _ = ShowWindow(window, SW_SHOW);
+        let _ = UpdateWindow(window);
+        let mut r = RECT::default();
+        GetClientRect(window, &mut r)?;
+        let (w, h) = (r.right, r.bottom);
+        let screen = GetDC(Some(window));
+        let mem = CreateCompatibleDC(Some(screen));
+        let bitmap = CreateCompatibleBitmap(screen, w, h);
+        let previous = SelectObject(mem, bitmap.into());
+        msg(
+            window,
+            WM_PRINT,
+            mem.0 as usize,
+            (PRF_CLIENT | PRF_CHILDREN | PRF_ERASEBKGND) as isize,
+        );
+        SelectObject(mem, previous);
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader = BITMAPINFOHEADER {
+            biSize: 40,
+            biWidth: w,
+            biHeight: h,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        };
+        let mut data = vec![0u8; 54 + (w * h * 4) as usize];
+        let lines = GetDIBits(
+            mem,
+            bitmap,
+            0,
+            h as u32,
+            Some(data[54..].as_mut_ptr().cast()),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(mem);
+        ReleaseDC(Some(window), screen);
+        assert_eq!(lines, h);
+        let length = data.len() as u32;
+        data[..2].copy_from_slice(b"BM");
+        data[2..6].copy_from_slice(&length.to_le_bytes());
+        data[10] = 54;
+        data[14] = 40;
+        data[18..22].copy_from_slice(&w.to_le_bytes());
+        data[22..26].copy_from_slice(&h.to_le_bytes());
+        data[26] = 1;
+        data[28] = 32;
+        assert!(data[54..].as_chunks::<4>().0.iter().any(|pixel| pixel[1] > 150));
+        std::fs::create_dir_all("target")?;
+        std::fs::write("target/studio.bmp", data)?;
     }
     Ok(())
 }
