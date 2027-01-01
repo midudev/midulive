@@ -1178,7 +1178,7 @@ mod tests {
                 break bounds;
             }
             assert!(start.elapsed() < Duration::from_secs(10), "no aparece la X sobre el mensaje");
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(2));
         };
         cx.simulate_click(button.center(), Modifiers::default());
         assert!(main.read_with(&cx, |m, _| m.chat_highlight.is_none() && m.selected.is_none()));

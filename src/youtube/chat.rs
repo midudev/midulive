@@ -671,14 +671,14 @@ mod tests {
         let start = Instant::now();
         std::thread::scope(|s| {
             s.spawn(|| {
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(5));
                 handle.look_now();
             });
             assert!(matches!(poller.wait(long, &[]), Wait::Nudged));
         });
 
         handle.look_now();
-        assert!(matches!(poller.wait_inner(Duration::from_millis(20), &[], false), Wait::Elapsed));
+        assert!(matches!(poller.wait_inner(Duration::from_millis(5), &[], false), Wait::Elapsed));
         assert!(matches!(poller.wait(long, &[]), Wait::Nudged));
 
         // Un mensaje en la cola se atiende aunque ya no quede espera.
@@ -688,7 +688,7 @@ mod tests {
 
         std::thread::scope(|s| {
             s.spawn(move || {
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(5));
                 drop(handle);
             });
             assert!(matches!(poller.wait(long, &[]), Wait::Stop));

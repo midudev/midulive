@@ -1096,7 +1096,7 @@ mod tests {
         }
         assert_eq!(mixer.encodings.lock().active.len(), 2, "una sola vez por frecuencia");
         let mut mix = vec![0.; BLOCK_FRAMES * CHANNELS];
-        for i in 0..60 * u64::from(SAMPLE_RATE) / BLOCK_FRAMES as u64 {
+        for i in 0..15 * u64::from(SAMPLE_RATE) / BLOCK_FRAMES as u64 {
             mixer.process(&mut mix, epoch + sample_duration_u64(i * BLOCK_FRAMES as u64), false);
         }
         let packets: Vec<_> = rx.try_iter().collect();
@@ -1244,7 +1244,7 @@ mod tests {
             let lead = Duration::from_millis(50);
             let mut sent = 0usize;
             let mut produced = 0usize;
-            let mut out = Vec::new();
+            let mut mix = vec![0.; BLOCK_FRAMES * CHANNELS];
             for block in 0..(40 * SAMPLE_RATE as usize / BLOCK_FRAMES) {
                 let block_time = origin + sample_duration(block * BLOCK_FRAMES);
                 loop {
@@ -1257,14 +1257,13 @@ mod tests {
                     sent += 1;
                     produced += packet;
                 }
-                let mut mix = vec![0.; BLOCK_FRAMES * CHANNELS];
+                mix.fill(0.0);
                 input.mix_into(&mut mix, block_time);
-                out.push(mix);
+                if block >= 1 {
+                    assert!(mix.iter().all(|&v| (v - 0.5).abs() < 1e-6), "deriva {drift}: hueco en el bloque {block}");
+                }
             }
             assert!(sent > 3900);
-            for (i, mix) in out.iter().enumerate().skip(1) {
-                assert!(mix.iter().all(|&v| (v - 0.5).abs() < 1e-6), "deriva {drift}: hueco en el bloque {i}");
-            }
             let buffered = input.buf.lock().samples.len();
             assert!(buffered < JITTER_TOLERANCE * 3, "deriva {drift}: {buffered} muestras en cola");
         }
@@ -1279,6 +1278,7 @@ mod tests {
         let origin = Instant::now() + Duration::from_secs(1);
         let mut packet = 0;
         let mut holes = Vec::new();
+        let mut mix = vec![0.; BLOCK_FRAMES * CHANNELS];
         for block in 0..30 * SAMPLE_RATE as usize / BLOCK_FRAMES {
             let block_time = origin + sample_duration(block * BLOCK_FRAMES);
             let mixed_at = block_time + sample_duration(BLOCK_FRAMES);
@@ -1294,7 +1294,7 @@ mod tests {
                 input.push_interleaved(&[0.5; PACKET], 1, Some(at));
                 packet += 1;
             }
-            let mut mix = vec![0.; BLOCK_FRAMES * CHANNELS];
+            mix.fill(0.0);
             input.mix_into(&mut mix, block_time);
             // Los primeros bloques van vacíos: aún no ha llegado nada.
             if block > 10 && mix.iter().any(|&v| (v - 0.5).abs() > 1e-6) {

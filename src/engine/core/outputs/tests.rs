@@ -232,7 +232,7 @@ fn repeated_publications_release_native_sessions() {
         let deadline = Instant::now() + Duration::from_secs(2);
         while encoder.strong_count() != 0 || hub.strong_count() != 0 {
             assert!(Instant::now() < deadline, "la sesión detenida aún retiene el codificador o sus salidas");
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
     engine.shutdown();

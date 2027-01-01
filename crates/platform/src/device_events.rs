@@ -24,6 +24,7 @@ pub struct DeviceEvents {
     displays: Arc<AtomicBool>,
     observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     default_input: Option<Listener>,
+    listen_input: bool,
 }
 
 fn input_address() -> AudioObjectPropertyAddress {
@@ -64,13 +65,24 @@ impl Default for DeviceEvents {
                 Some(DispatchQueue::main()), RcBlock::as_ptr(&listener),
             )
         };
-        Self { devices, displays, observers, default_input: (status == 0).then_some(listener) }
+        Self { devices, displays, observers, default_input: (status == 0).then_some(listener), listen_input: true }
     }
 }
 
 impl DeviceEvents {
+    /// Versión sin observadores nativos (para pruebas headless sin IPC con CoreAudio).
+    pub fn inert() -> Self {
+        Self {
+            devices: Arc::new(AtomicBool::new(false)),
+            displays: Arc::new(AtomicBool::new(true)),
+            observers: Vec::new(),
+            default_input: None,
+            listen_input: false,
+        }
+    }
+
     pub fn take_devices(&self) -> bool {
-        self.devices.swap(false, Ordering::Relaxed) || self.default_input.is_none()
+        self.devices.swap(false, Ordering::Relaxed) || (self.listen_input && self.default_input.is_none())
     }
 
     pub fn take_displays(&self) -> bool {

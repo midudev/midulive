@@ -146,7 +146,7 @@ fn lost_recording_stops_rec_and_leaves_a_persistent_error(cx: &mut TestAppContex
     let deadline = Instant::now() + Duration::from_secs(10);
     while main.read_with(&cx, |m, _| m.stats.recording) {
         assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(2));
         cx.run_until_parked();
     }
     main.read_with(&cx, |m, _| {
@@ -168,7 +168,7 @@ fn lost_recording_stops_rec_and_leaves_a_persistent_error(cx: &mut TestAppContex
     let deadline = Instant::now() + Duration::from_secs(10);
     while main.read_with(&cx, |m, _| m.engine.stats().record_bytes < 100) {
         assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(2));
     }
     toggle(&mut cx);
     main.read_with(&cx, |m, _| m.engine.wait_for_outputs());

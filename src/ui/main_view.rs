@@ -289,7 +289,11 @@ impl MainView {
 
         // La primera lectura carga AVFoundation (cientos de milisegundos): la
         // ventana se abre sin esperarla.
-        let device_events = ::platform::device_events::DeviceEvents::default();
+        let device_events = if cfg!(test) {
+            ::platform::device_events::DeviceEvents::inert()
+        } else {
+            ::platform::device_events::DeviceEvents::default()
+        };
         let microphones = cx.background_spawn(async { read_microphones() });
         cx.spawn(async move |this, cx| {
             let microphones = microphones.await;

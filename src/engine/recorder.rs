@@ -1331,7 +1331,7 @@ mod tests {
     fn day_long_recording_writes_full_index_in_blocks() {
         use std::io::{Read, SeekFrom};
         let info = StreamInfo { width: 1920, height: 1080, fps: 60, video_kbps: 6000, audio_kbps: 128, hevc: false };
-        let output = BufWriter::new(tempfile::tempfile().unwrap());
+        let output = BufWriter::with_capacity(1 << 20, tempfile::tempfile().unwrap());
         let mut mp4 = Mp4Writer::new(output, &info).unwrap();
         let mut video = flv::video_frame(&[1], true, 0, 0, false);
         let audio = flv::audio_frame(&[1], 0);

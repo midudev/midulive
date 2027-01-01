@@ -683,16 +683,20 @@ mod tests {
         walk(layer)?.print()
     }
 
-    /// Una capa con otra dentro.
-    fn tree() -> (Retained<CALayer>, Retained<CALayer>) {
+    static CA_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Una capa con otra dentro (bajo cerrojo: CoreAnimation no garantiza
+    /// inicialización concurrente de transacciones/animaciones entre hilos de test).
+    fn tree() -> (std::sync::MutexGuard<'static, ()>, Retained<CALayer>, Retained<CALayer>) {
+        let guard = CA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (root, child) = (CALayer::new(), CALayer::new());
         root.addSublayer(&child);
-        (root, child)
+        (guard, root, child)
     }
 
     #[test]
     fn the_fingerprint_follows_everything_a_layer_shows() {
-        let (root, child) = tree();
+        let (_guard, root, child) = tree();
         let mut last = print(&root).expect("capas conocidas");
         assert_eq!(print(&root), Some(last), "sin cambios es la misma");
         let color = |r, g| CGColor::new_generic_rgb(r, g, 0.0, 1.0);
@@ -725,7 +729,7 @@ mod tests {
     /// Una instantánea no sirve para comprobar lo que está en 3D.
     #[test]
     fn perspective_is_noticed_but_keeps_its_fingerprint() {
-        let (root, child) = tree();
+        let (_guard, root, child) = tree();
         let cards = CATransformLayer::new();
         root.addSublayer(&cards);
         cards.addSublayer(&CALayer::new());
@@ -740,14 +744,15 @@ mod tests {
 
     #[test]
     fn layers_that_can_change_on_their_own_have_no_fingerprint() {
-        let (root, child) = tree();
+        let (_guard, root, child) = tree();
         child.addSublayer(&CAShapeLayer::new());
         assert_eq!(print(&root), None, "lo suyo no está en la huella");
         assert!(walk(&root).is_some(), "pero se dibuja");
         child.addSublayer(&CAGradientLayer::new());
         assert!(walk(&root).is_none(), "capa desconocida");
 
-        let (root, child) = tree();
+        let (root, child) = (CALayer::new(), CALayer::new());
+        root.addSublayer(&child);
         let animation = CABasicAnimation::animationWithKeyPath(Some(ns_string!("opacity")));
         animation.setDuration(60.0);
         child.addAnimation_forKey(&animation, Some(ns_string!("prueba")));
@@ -765,7 +770,8 @@ mod tests {
         unsafe { child.setContents(Some(ns_string!("otra cosa"))) };
         assert_eq!(print(&root), None, "contenido desconocido");
 
-        let (root, child) = tree();
+        let (root, child) = (CALayer::new(), CALayer::new());
+        root.addSublayer(&child);
         for _ in 0..MAX_LAYERS {
             child.addSublayer(&CALayer::new());
         }
@@ -783,7 +789,7 @@ mod tests {
         let pool = crate::cv::BufferPool::new(64, 64, kCVPixelFormatType_32BGRA, crate::cv::ColorMatrix::Bt709).unwrap();
         let buffer = pool.next_mut().unwrap().into_shared();
         let surface = CVPixelBufferGetIOSurface(Some(&buffer.0)).unwrap();
-        let (root, child) = tree();
+        let (_guard, root, child) = tree();
         // SAFETY: superficie válida; el resultado (+1) lo retiene la capa.
         unsafe {
             let contents = Retained::from_raw(create(&surface)).unwrap();

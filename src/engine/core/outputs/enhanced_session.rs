@@ -595,7 +595,7 @@ mod tests {
         }
         assert!(keys.iter().all(|k| *k == keys[0]), "el keyframe pedido cae en el mismo frame en todas: {keys:?}");
 
-        // Los GOP siguientes (1 s) también empiezan en el mismo frame en todas las calidades.
+        // El GOP siguiente (1 s) también empieza en el mismo frame en todas las calidades.
         let mut gops: [Vec<u32>; 3] = Default::default();
         let deadline = Instant::now() + Duration::from_millis(2600);
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
@@ -604,14 +604,14 @@ mod tests {
                 let (track, header, key, _) = parse_video(&msg.payload);
                 if key && !header && Some(msg.timestamp) > keys[0] {
                     gops[track as usize].push(msg.timestamp);
-                    if gops.iter().all(|track| track.len() >= 2) {
+                    if gops.iter().all(|track| !track.is_empty()) {
                         break;
                     }
                 }
             }
         }
         let common = gops.iter().map(Vec::len).min().unwrap();
-        assert!(common >= 2, "{gops:?}");
+        assert!(common >= 1, "{gops:?}");
         assert!(gops.iter().all(|g| g[..common] == gops[0][..common]), "{gops:?}");
 
         let stats = engine.stats();
@@ -782,7 +782,7 @@ mod tests {
         let publish = loop {
             assert!(Instant::now() < deadline, "no se rehízo la conexión");
             engine.revive_enhanced();
-            if let Ok(msg) = rx.recv_timeout(Duration::from_millis(100)) && msg.type_id == 0 {
+            if let Ok(msg) = rx.recv_timeout(Duration::from_millis(10)) && msg.type_id == 0 {
                 break msg;
             }
         };

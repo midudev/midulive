@@ -427,6 +427,12 @@ fn to_info(device: platform::capture::Device) -> DeviceInfo {
 }
 
 pub fn list_cameras() -> Vec<DeviceInfo> {
+    #[cfg(test)]
+    {
+        static CACHE: std::sync::OnceLock<Vec<DeviceInfo>> = std::sync::OnceLock::new();
+        return CACHE.get_or_init(|| platform::capture::list_devices(true).into_iter().map(to_info).collect()).clone();
+    }
+    #[cfg(not(test))]
     platform::capture::list_devices(true).into_iter().map(to_info).collect()
 }
 
@@ -513,11 +519,23 @@ pub fn format_fps_range((min, max): (f64, f64)) -> String {
 }
 
 pub fn list_microphones() -> Vec<DeviceInfo> {
+    #[cfg(test)]
+    {
+        static CACHE: std::sync::OnceLock<Vec<DeviceInfo>> = std::sync::OnceLock::new();
+        return CACHE.get_or_init(|| platform::capture::list_devices(false).into_iter().map(to_info).collect()).clone();
+    }
+    #[cfg(not(test))]
     platform::capture::list_devices(false).into_iter().map(to_info).collect()
 }
 
 /// Micrófono que usa el sistema por defecto (el de Ajustes del Sistema → Sonido).
 pub fn default_microphone() -> Option<DeviceInfo> {
+    #[cfg(test)]
+    {
+        static CACHE: std::sync::OnceLock<Option<DeviceInfo>> = std::sync::OnceLock::new();
+        return CACHE.get_or_init(|| platform::capture::default_device(false).map(to_info)).clone();
+    }
+    #[cfg(not(test))]
     platform::capture::default_device(false).map(to_info)
 }
 
