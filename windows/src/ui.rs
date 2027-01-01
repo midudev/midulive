@@ -125,7 +125,11 @@ impl App {
         let mut stored_keys = [false; 3];
         for i in 0..3 {
             let id = i as i32;
-            let name = SLOTS[i].label();
+            // Leave room for the connection status on compact desktops.
+            let name = match SLOTS[i] {
+                Platform::Custom => tr("RTMP propio", "Custom RTMP"),
+                platform => platform.label(),
+            };
             win.toggle(ENABLED + id, name, false)?;
             win.label(STATE + id, "", 1)?;
             // Some Windows themes do not draw cue banners on password fields.
