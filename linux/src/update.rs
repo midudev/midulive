@@ -212,13 +212,23 @@ fn install_package(root: &str, file: &str, package: &[u8]) -> Result<()> {
         .chars()
         .take(200)
         .collect();
+    log::warn!("The installer ended with {status}: {reason}");
     match status.code() {
-        // From pkexec: the dialog was dismissed, or there was nobody to ask.
+        // From pkexec: the dialog was dismissed.
         Some(126) => bail!(
             "{}",
             tr(
                 "No se autorizó la instalación",
                 "The installation was not authorized"
+            )
+        ),
+        // Also from pkexec: this user may not install, or a desktop without an
+        // authentication agent has no way to ask for the password.
+        Some(127) => bail!(
+            "{}",
+            tr(
+                "El sistema no permite instalarla desde aquí. Descarga el paquete de la web e instálalo a mano",
+                "The system does not allow installing it from here. Download the package and install it by hand"
             )
         ),
         _ => bail!("{}: {reason}", tr("No se pudo instalar", "Could not install")),
@@ -332,13 +342,16 @@ mod tests {
         }
     }
 
-    /// As root, `env` runs the same command that pkexec would.
+    /// As root, `env` runs the same command that pkexec would. Other users
+    /// need a polkit rule that allows it.
     #[test]
     #[ignore = "Installs MIDULIVE_TEST_PACKAGE: only for disposable containers"]
     fn installs_a_system_package() {
         let path = PathBuf::from(std::env::var_os("MIDULIVE_TEST_PACKAGE").expect("MIDULIVE_TEST_PACKAGE"));
         let file = path.file_name().unwrap().to_str().unwrap();
-        install_package("/usr/bin/env", file, &fs::read(&path).unwrap()).unwrap();
+        let owner = std::os::unix::fs::MetadataExt::uid(&fs::metadata("/proc/self").unwrap());
+        let root = if owner == 0 { "/usr/bin/env" } else { PKEXEC };
+        install_package(root, file, &fs::read(&path).unwrap()).unwrap();
         let exe = Path::new("/usr/bin/midulive");
         check_version(exe, &Version::current()).unwrap();
         let expected = if Path::new(PKEXEC).exists() {
@@ -352,7 +365,7 @@ mod tests {
         };
         assert_eq!(kind(exe), expected);
         // Anything else is refused.
-        let error = install_package("/usr/bin/env", "midulive.zip", b"package").unwrap_err();
+        let error = install_package(root, "midulive.zip", b"package").unwrap_err();
         assert!(
             error
                 .to_string()
