@@ -11,6 +11,7 @@ pub fn new_id() -> u64 {
 
 #[derive(Default)]
 pub struct Config {
+    #[cfg(test)]
     pub audio: AudioSettings,
 }
 impl Config {

@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 #[macro_use]
+#[allow(dead_code)]
 #[path = "../../src/i18n.rs"]
 mod i18n;
 mod config;
@@ -9,10 +10,38 @@ mod engine;
 #[path = "../../src/tls.rs"]
 mod tls;
 
-fn main() {}
 mod avc;
+mod capture;
 mod gpu;
 mod mf;
-mod session;
+use engine::session;
+mod controls;
+mod credentials;
+mod sound;
+mod studio;
 #[cfg(test)]
 mod tests;
+mod ui;
+fn launch() -> anyhow::Result<()> {
+    i18n::apply(i18n::Language::System);
+    let _com = mf::Apartment::new()?;
+    let _media = mf::Media::start()?;
+    ui::run()
+}
+fn main() {
+    if let Err(e) = launch() {
+        use windows::{
+            Win32::UI::WindowsAndMessaging::*,
+            core::{HSTRING, w},
+        };
+        unsafe {
+            MessageBoxW(
+                None,
+                &HSTRING::from(format!("{e:#}")),
+                w!("Midulive · Windows BETA"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+        std::process::exit(1);
+    }
+}

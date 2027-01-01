@@ -53,6 +53,9 @@ fn warp_to_two_rtmp_receivers_and_mp4() -> Result<()> {
     let recording = session.finish()?.unwrap();
     assert_eq!(recording.dropped_packets(), 0);
     let bytes = std::fs::read(&recording.path)?;
+    if let Some(path) = std::env::var_os("MIDULIVE_TEST_MP4") {
+        std::fs::copy(&recording.path, path)?;
+    }
     for tag in [b"avcC", b"mp4a", b"mdat", b"moov"] {
         assert!(bytes.windows(4).any(|s| s == tag));
     }
@@ -68,4 +71,18 @@ fn warp_to_two_rtmp_receivers_and_mp4() -> Result<()> {
         assert!(count(8) >= 88);
     }
     Ok(())
+}
+
+#[test]
+fn stereo_silence_without_endpoints() {
+    let mut mixer = crate::sound::Mixer::default();
+    assert!(mixer.pcm().iter().all(|v| *v == 0));
+}
+
+#[test]
+fn encoder_clock_does_not_accumulate_roundoff() {
+    for fps in [30, 60, 48_000] {
+        let units = 24 * 3600 * fps as u64;
+        assert_eq!(crate::session::timestamp(units, fps), 864_000_000_000);
+    }
 }

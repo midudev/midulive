@@ -1,0 +1,376 @@
+use crate::{
+    gpu::{Gpu, Layer},
+    i18n::tr,
+    mf,
+};
+use anyhow::{Context, Result, bail, ensure};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use windows::{
+    Foundation::TypedEventHandler,
+    Graphics::{
+        Capture::*,
+        DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
+        SizeInt32,
+    },
+    Win32::{
+        Foundation::{E_POINTER, HWND, LPARAM, RECT},
+        Graphics::{Dxgi::IDXGIDevice, Gdi::*},
+        Media::MediaFoundation::*,
+        System::WinRT::{Direct3D11::*, Graphics::Capture::IGraphicsCaptureItemInterop},
+        UI::WindowsAndMessaging::*,
+    },
+    core::{BOOL, GUID, HRESULT, HSTRING, IInspectable, Interface, Ref, factory, implement},
+};
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Target {
+    Display(usize),
+    Window(usize, u32),
+}
+pub fn targets() -> Vec<(String, Target)> {
+    type List = Vec<(String, Target)>;
+    unsafe extern "system" fn display(m: HMONITOR, _: HDC, r: *mut RECT, arg: LPARAM) -> BOOL {
+        unsafe {
+            let out = &mut *(arg.0 as *mut List);
+            let r = *r;
+            let name = format!(
+                "{} {}   ·   {} × {}",
+                tr("Pantalla", "Screen"),
+                out.len() + 1,
+                r.right - r.left,
+                r.bottom - r.top
+            );
+            out.push((name, Target::Display(m.0 as usize)));
+        }
+        true.into()
+    }
+    unsafe extern "system" fn window(hwnd: HWND, arg: LPARAM) -> BOOL {
+        unsafe {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != std::process::id() && IsWindowVisible(hwnd).as_bool() && GetWindowTextLengthW(hwnd) > 0
+            {
+                let mut title = [0u16; 256];
+                let n = GetWindowTextW(hwnd, &mut title);
+                if n > 0 {
+                    let name = String::from_utf16_lossy(&title[..n as usize]);
+                    let out = &mut *(arg.0 as *mut List);
+                    out.push((name, Target::Window(hwnd.0 as usize, pid)));
+                }
+            }
+        }
+        true.into()
+    }
+    let mut list = List::new();
+    unsafe {
+        let arg = LPARAM((&raw mut list) as isize);
+        let _ = EnumDisplayMonitors(None, None, Some(display), arg);
+        let _ = EnumWindows(Some(window), arg);
+    }
+    list
+}
+
+const PIXELS: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
+pub struct Screen {
+    session: GraphicsCaptureSession,
+    pool: Direct3D11CaptureFramePool,
+    device: IDirect3DDevice,
+    item: GraphicsCaptureItem,
+    token: i64,
+    closed: Arc<AtomicBool>,
+    size: SizeInt32,
+}
+
+impl Screen {
+    pub fn start(gpu: &Gpu, target: Target, cursor: bool) -> Result<Self> {
+        ensure!(
+            GraphicsCaptureSession::IsSupported()?,
+            "Windows Graphics Capture unavailable"
+        );
+        let interop: IGraphicsCaptureItemInterop = factory::<GraphicsCaptureItem, _>()?;
+        let item: GraphicsCaptureItem = unsafe {
+            match target {
+                Target::Window(handle, owner) => {
+                    let hwnd = HWND(handle as _);
+                    let mut pid = 0;
+                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    ensure!(pid == owner && pid != 0, "Window closed");
+                    interop.CreateForWindow(hwnd)?
+                }
+                Target::Display(handle) => interop.CreateForMonitor(HMONITOR(handle as _))?,
+            }
+        };
+        let size = item.Size()?;
+        ensure!(size.Width > 0 && size.Height > 0, "Empty capture area");
+        let device: IDirect3DDevice =
+            unsafe { CreateDirect3D11DeviceFromDXGIDevice(&gpu.device.cast::<IDXGIDevice>()?)?.cast()? };
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, PIXELS, 3, size)?;
+        let session = pool.CreateCaptureSession(&item)?;
+        session.SetIsCursorCaptureEnabled(cursor)?;
+        let closed = Arc::new(AtomicBool::new(false));
+        let flag = closed.clone();
+        let token = item.Closed(&TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(
+            move |_, _| {
+                flag.store(true, Ordering::Release);
+                Ok(())
+            },
+        ))?;
+        session.StartCapture()?;
+        Ok(Self {
+            session,
+            pool,
+            device,
+            item,
+            token,
+            closed,
+            size,
+        })
+    }
+    pub fn update(&mut self, gpu: &Gpu, slot: &mut Option<Layer>) -> Result<bool> {
+        ensure!(!self.closed.load(Ordering::Acquire), "Capture source closed");
+        let mut latest = None;
+        for _ in 0..3 {
+            match self.pool.TryGetNextFrame() {
+                Ok(frame) => {
+                    latest = Some(frame);
+                }
+                Err(e) if e.code() == E_POINTER || e.code() == windows::core::Error::empty().code() => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let Some(frame) = latest else { return Ok(false) };
+        let size = frame.ContentSize()?;
+        if size.Width <= 0 || size.Height <= 0 {
+            return Ok(false);
+        }
+        if size != self.size {
+            frame.Close()?;
+            self.pool.Recreate(&self.device, PIXELS, 3, size)?;
+            self.size = size;
+            return Ok(false);
+        }
+        let surface: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+        gpu.screen(slot, &unsafe { surface.GetInterface()? })?;
+        frame.Close()?;
+        Ok(true)
+    }
+}
+impl Drop for Screen {
+    fn drop(&mut self) {
+        let _ = self.item.RemoveClosed(self.token);
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
+
+fn string(a: &IMFAttributes, key: GUID) -> Result<String> {
+    unsafe {
+        let len = a.GetStringLength(&key)?;
+        let mut data = vec![0; len as usize + 1];
+        a.GetString(&key, &mut data, None)?;
+        Ok(String::from_utf16_lossy(&data[..len as usize]))
+    }
+}
+const LINK: GUID = MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK;
+fn video_attributes() -> Result<IMFAttributes> {
+    let attrs = mf::attributes()?;
+    unsafe {
+        attrs.SetGUID(
+            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+        )?;
+    }
+    Ok(attrs)
+}
+pub fn cameras() -> Result<Vec<(String, String)>> {
+    let a = video_attributes()?;
+    let devices = mf::enumerate(|out, n| unsafe { MFEnumDeviceSources(&a, out, n) })?;
+    Ok(devices
+        .iter()
+        .filter_map(|d| {
+            Some((
+                string(d, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME).ok()?,
+                string(d, LINK).ok()?,
+            ))
+        })
+        .collect())
+}
+
+const STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+#[derive(Clone, Copy)]
+struct Layout {
+    size: (u32, u32),
+    stride: i32,
+}
+
+fn unpack(sample: &IMFSample, layout: Layout) -> Result<Vec<u8>> {
+    let (w, h) = layout.size;
+    let row = w as usize * 4;
+    let mut pixels = Vec::with_capacity(row * h as usize);
+    unsafe {
+        let buffer = sample.ConvertToContiguousBuffer()?;
+        if let Ok(two) = buffer.cast::<IMF2DBuffer2>() {
+            let (mut scan, mut base, mut pitch, mut len) = (std::ptr::null_mut(), std::ptr::null_mut(), 0, 0);
+            two.Lock2DSize(
+                MF2DBuffer_LockFlags_Read,
+                &mut scan,
+                &mut pitch,
+                &mut base,
+                &mut len,
+            )?;
+            for y in 0..h {
+                let p = scan.wrapping_offset(y as isize * pitch as isize);
+                if (p as usize) < (base as usize)
+                    || (p as usize).saturating_add(row) > (base as usize).saturating_add(len as usize)
+                {
+                    two.Unlock2D()?;
+                    bail!("Camera returned a truncated frame");
+                }
+                pixels.extend_from_slice(std::slice::from_raw_parts(p, row));
+            }
+            two.Unlock2D()?;
+        } else {
+            let data = mf::bytes(sample)?;
+            let pitch = layout.stride.unsigned_abs() as usize;
+            ensure!(
+                pitch >= row && data.len() >= pitch * h as usize,
+                "Invalid RGB32 stride"
+            );
+            for y in 0..h {
+                let index = if layout.stride < 0 { h - 1 - y } else { y };
+                let start = index as usize * pitch;
+                pixels.extend_from_slice(&data[start..start + row]);
+            }
+        }
+    }
+    Ok(pixels)
+}
+
+type Frame = Result<Option<Vec<u8>>>;
+#[implement(IMFSourceReaderCallback)]
+struct Callback {
+    frame: crossbeam_channel::Sender<Frame>,
+    layout: Arc<std::sync::OnceLock<Layout>>,
+}
+impl IMFSourceReaderCallback_Impl for Callback_Impl {
+    fn OnReadSample(
+        &self,
+        status: HRESULT,
+        _: u32,
+        flags: u32,
+        _: i64,
+        sample: Ref<IMFSample>,
+    ) -> windows::core::Result<()> {
+        let read = || -> Frame {
+            status.ok()?;
+            ensure!(
+                flags
+                    & (MF_SOURCE_READERF_ERROR.0
+                        | MF_SOURCE_READERF_ENDOFSTREAM.0
+                        | MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0) as u32
+                    == 0,
+                "Camera disconnected or format changed"
+            );
+            let layout = self.layout.get().context("Camera layout")?;
+            sample.as_ref().map(|s| unpack(s, *layout)).transpose()
+        };
+        let _ = self.frame.try_send(read());
+        Ok(())
+    }
+    fn OnFlush(&self, _: u32) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnEvent(&self, _: u32, _: Ref<IMFMediaEvent>) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+pub struct Camera {
+    source: IMFMediaSource,
+    reader: IMFSourceReader,
+    rx: crossbeam_channel::Receiver<Frame>,
+    size: (u32, u32),
+}
+impl Camera {
+    pub fn start(link: &str) -> Result<Self> {
+        unsafe {
+            let attrs = video_attributes()?;
+            attrs.SetString(&LINK, &HSTRING::from(link))?;
+            let source = MFCreateDeviceSource(&attrs)?;
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let layout = Arc::new(std::sync::OnceLock::new());
+            let callback: IMFSourceReaderCallback = Callback {
+                frame: tx,
+                layout: layout.clone(),
+            }
+            .into();
+            let options = mf::attributes()?;
+            options.SetUnknown(&MF_SOURCE_READER_ASYNC_CALLBACK, &callback)?;
+            options.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+            let reader = MFCreateSourceReaderFromMediaSource(&source, &options)?;
+            let rgb = mf::media_type(MFMediaType_Video, MFVideoFormat_RGB32)?;
+            // Prefer a 720p source for PiP. Leave format negotiation to MF if not available.
+            for i in 0..128 {
+                let Ok(native) = reader.GetNativeMediaType(STREAM, i) else {
+                    break;
+                };
+                if native.GetUINT64(&MF_MT_FRAME_SIZE).ok() == Some(mf::pack(1280, 720))
+                    && native
+                        .GetUINT64(&MF_MT_FRAME_RATE)
+                        .is_ok_and(|v| (v >> 32) >= 30 * (v as u32 as u64))
+                    && reader.SetCurrentMediaType(STREAM, None, &native).is_ok()
+                {
+                    break;
+                }
+            }
+            reader.SetCurrentMediaType(STREAM, None, &rgb)?;
+            let t = reader.GetCurrentMediaType(STREAM)?;
+            let dim = t.GetUINT64(&MF_MT_FRAME_SIZE)?;
+            let size = ((dim >> 32) as u32, dim as u32);
+            ensure!(
+                (1..=8192).contains(&size.0) && (1..=8192).contains(&size.1),
+                "Invalid camera resolution"
+            );
+            let stride = t
+                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                .map(|s| s as i32)
+                .unwrap_or(-(size.0 as i32) * 4);
+            let _ = layout.set(Layout { size, stride });
+            let camera = Self {
+                source,
+                reader,
+                rx,
+                size,
+            };
+            camera.request()?;
+            Ok(camera)
+        }
+    }
+    fn request(&self) -> Result<()> {
+        unsafe {
+            self.reader.ReadSample(STREAM, 0, None, None, None, None)?;
+        }
+        Ok(())
+    }
+    pub fn update(&self, gpu: &Gpu, slot: &mut Option<Layer>) -> Result<bool> {
+        if let Ok(result) = self.rx.try_recv() {
+            let data = result?;
+            self.request()?;
+            if let Some(data) = data {
+                gpu.upload(slot, self.size, &data)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+impl Drop for Camera {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.reader.Flush(STREAM);
+            let _ = self.source.Shutdown();
+        }
+    }
+}

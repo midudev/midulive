@@ -30,3 +30,19 @@ jobs:
       - uses: actions/checkout@v6
       - run: rustup show active-toolchain
       - run: cargo test --locked --release -- --test-threads=1
+        env:
+          MIDULIVE_TEST_MP4: test-output.mp4
+      - run: cargo test --locked --release -- --ignored day_long_recording_writes_full_index_in_blocks
+      - run: cargo build --locked --release
+      - run: ./smoke.ps1
+      - uses: actions/upload-artifact@v6
+        with:
+          name: windows-x64
+          path: windows/target/release/Midulive.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        with:
+          name: synthetic-mp4
+          path: windows/test-output.mp4
+          if-no-files-found: error
+          retention-days: 2

@@ -41,6 +41,7 @@ pub struct Session {
 }
 
 pub struct Outputs {
+    tails: Vec<(u32, crate::engine::audio::AudioSinkFn)>,
     workers: OutputWorkers,
     pub live: Option<Broadcaster>,
     pub file: Option<(Recorder, Recording)>,
@@ -61,6 +62,15 @@ fn stream_info(f: Format) -> StreamInfo {
 }
 impl Outputs {
     fn push(&mut self, packet: MediaPacket) {
+        if !packet.header && packet.kind == flv::PacketKind::Audio {
+            self.tails.retain(|(end, send)| {
+                if (packet.ts_ms.wrapping_sub(*end) as i32) >= 0 {
+                    return false;
+                }
+                send(packet.clone());
+                true
+            });
+        }
         self.headers.update(&packet);
         if let Some((recorder, _)) = &self.file {
             recorder.push(&packet);
@@ -116,6 +126,7 @@ impl Outputs {
 }
 impl Drop for Outputs {
     fn drop(&mut self) {
+        self.tails.clear();
         self.stop_stream();
         self.close_file();
         self.workers.wait();
@@ -133,6 +144,7 @@ impl Session {
         headers.update(&flv::metadata_packet(&stream_info(gpu.format)));
         headers.update(&flv::audio_sequence_header());
         let outputs = Outputs {
+            tails: Vec::new(),
             workers: OutputWorkers::default(),
             live: None,
             file: None,
@@ -223,9 +235,20 @@ impl Session {
         self.audio_output(false)
     }
 
+    pub fn detach_file(&mut self) -> Option<Recording> {
+        let (recorder, file) = self.outputs.file.take()?;
+        if let Some(tail) =
+            recorder.finish_audio(self.started.elapsed().as_millis() as u32, self.outputs.format.fps)
+        {
+            self.outputs.tails.push(tail);
+        }
+        Some(file)
+    }
+
     pub fn finish(mut self) -> Result<Option<Recording>> {
         let video = self.video_output(true);
         let audio = self.audio_output(true);
+        self.outputs.tails.clear();
         self.outputs.stop_stream();
         let result = self.outputs.close_file();
         self.outputs.workers.wait();

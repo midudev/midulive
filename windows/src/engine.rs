@@ -32,3 +32,6 @@ pub mod audio {
 #[allow(dead_code)]
 #[path = "../../src/engine/voice.rs"]
 pub mod voice;
+
+#[path = "engine_session.rs"]
+pub mod session;
