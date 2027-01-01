@@ -26,6 +26,7 @@ if [ -z "${MIDULIVE_TWITCH_CLIENT_ID:-}" ] && ! grep -Eq '^MIDULIVE_TWITCH_CLIEN
 	exit 1
 fi
 
+./scripts/check-release.sh
 ./scripts/bundle.sh --all
 
 app_of() { [ "$1" = arm64 ] && echo dist/Midulive.app || echo "dist/$1/Midulive.app"; }

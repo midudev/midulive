@@ -3,7 +3,8 @@
 # se hacen aquí: el certificado y la clave de notarización no salen del llavero.
 #
 #   ./scripts/release.sh 0.2.0      compila, firma, notariza y publica la versión 0.2.0
-#   ./scripts/release.sh --dry-run  sólo compila y empaqueta la versión actual en dist/
+#   ./scripts/release.sh --check    comprueba la versión actual sin empaquetar
+#   ./scripts/release.sh --dry-run  comprueba, compila y empaqueta la versión actual en dist/
 #
 # Hace el commit «chore(release): v0.2.0», empaqueta la app con scripts/package.sh,
 # sube el commit con la etiqueta v0.2.0 y crea la release de GitHub con los zips de Apple
@@ -20,8 +21,9 @@ cd "$(dirname "$0")/.."
 die() { echo "Error: $*" >&2; exit 1; }
 
 case ${1:-} in
+--check) exec ./scripts/check-release.sh ;;
 --dry-run) exec ./scripts/package.sh ;;
-"" | -*) die "uso: ./scripts/release.sh X.Y.Z  o  ./scripts/release.sh --dry-run" ;;
+"" | -*) die "uso: ./scripts/release.sh X.Y.Z | --check | --dry-run" ;;
 esac
 VERSION=$1
 echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || die "versión no válida: $VERSION"
@@ -46,16 +48,14 @@ CURRENT=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 if [ "$VERSION" != "$CURRENT" ]; then
 	sed -i '' "1,/^version = /s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
 	cargo update --workspace --quiet
-	git add Cargo.toml Cargo.lock
-	git commit --quiet -m "chore(release): $TAG"
-else
-	# La versión ya está en Cargo.toml (la primera, o una que se subió a mano).
-	git commit --quiet --allow-empty -m "chore(release): $TAG"
 fi
+bun scripts/web-version.ts --write
+git add Cargo.toml Cargo.lock web/index.html web/es/index.html
+git commit --quiet --allow-empty -m "chore(release): $TAG"
 RELEASE=$(git rev-parse HEAD)
 
 # Hasta que el commit está subido, un fallo (o Ctrl-C) lo deshace: --keep devuelve
-# Cargo.toml y Cargo.lock a la versión anterior y no toca otros cambios.
+# Cargo.toml, Cargo.lock y la web a la versión anterior y no toca otros cambios.
 undo() {
 	git tag -d "$TAG" >/dev/null 2>&1 || true
 	if [ "$(git rev-parse HEAD)" = "$RELEASE" ] && git reset --quiet --keep HEAD~1; then
