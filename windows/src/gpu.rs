@@ -6,6 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     ptr,
 };
@@ -502,7 +503,23 @@ impl<'a> ReadMap<'a> {
         })
     }
 
-    fn rows(&self, width: usize, height: usize) -> Result<(&[u8], usize)> {
+    // Expose one contiguous block when possible, otherwise only the visible
+    // bytes in each row. Padding need not have been initialized by the driver.
+    fn blocks(&self, width: usize, height: usize) -> Result<impl ExactSizeIterator<Item = &[u8]>> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { self.texture.GetDesc(&mut desc) };
+        let (w, h) = (desc.Width as usize, desc.Height as usize);
+        let shape = match desc.Format {
+            BGRA => (w * 4, h),
+            DXGI_FORMAT_R8_UNORM => (w, h),
+            DXGI_FORMAT_R8G8_UNORM => (w * 2, h),
+            DXGI_FORMAT_NV12 if h.is_multiple_of(2) => (w, h + h / 2),
+            _ => anyhow::bail!("Unsupported D3D readback format"),
+        };
+        ensure!(
+            shape == (width, height) && width != 0,
+            "Invalid D3D readback dimensions"
+        );
         let pitch = self.data.RowPitch as usize;
         ensure!(
             pitch >= width && height > 0 && !self.data.pData.is_null(),
@@ -513,12 +530,23 @@ impl<'a> ReadMap<'a> {
             .and_then(|n| n.checked_add(width))
             .filter(|&n| n <= isize::MAX as usize)
             .context("D3D texture too large")?;
-        // The staging resources have the same dimensions as the source. Never
-        // require trailing padding after the final row.
-        Ok((
-            unsafe { std::slice::from_raw_parts(self.data.pData.cast(), len) },
-            pitch,
-        ))
+        let (count, size) = if pitch == width { (1, len) } else { (height, width) };
+        let data = self.data.pData.cast::<u8>();
+        // The descriptor bounds every row of subresource zero. The lifetime
+        // of each slice is tied to this mapping, including on early return.
+        Ok((0..count).map(move |row| unsafe { std::slice::from_raw_parts(data.add(row * pitch), size) }))
+    }
+
+    fn packed(&self, width: usize, height: usize) -> Result<Cow<'_, [u8]>> {
+        let mut blocks = self.blocks(width, height)?;
+        if blocks.len() == 1 {
+            return Ok(Cow::Borrowed(blocks.next().unwrap()));
+        }
+        let mut bytes = Vec::with_capacity(width * height);
+        for row in blocks {
+            bytes.extend_from_slice(row);
+        }
+        Ok(Cow::Owned(bytes))
     }
 }
 impl Drop for ReadMap<'_> {
@@ -547,13 +575,10 @@ impl Plane {
     ) -> Result<()> {
         ensure!(data.len() == width * self.rows as usize, "Invalid NV12 plane");
         let map = ReadMap::new(context, &self.cpu)?;
-        let (bytes, pitch) = map.rows(width, self.rows as usize)?;
-        if pitch == width {
-            data.write_copy_of_slice(bytes);
-        } else {
-            for (row, source) in data.chunks_exact_mut(width).zip(bytes.chunks(pitch)) {
-                row.write_copy_of_slice(&source[..width]);
-            }
+        let blocks = map.blocks(width, self.rows as usize)?;
+        let size = data.len() / blocks.len();
+        for (out, source) in data.chunks_exact_mut(size).zip(blocks) {
+            out.write_copy_of_slice(source);
         }
         Ok(())
     }
@@ -606,7 +631,7 @@ impl Readback {
                 let source = direct.as_ref().unwrap_or(&gpu.canvas);
                 unsafe { gpu.context.CopyResource(staging, &source.texture) };
                 let map = ReadMap::new(&gpu.context, staging)?;
-                let (bgra, stride) = map.rows(width as usize * 4, height as usize)?;
+                let bgra = map.packed(width as usize * 4, height as usize)?;
                 mf::system_buffer(pixels * 3 / 2, |data| {
                     data.fill(std::mem::MaybeUninit::new(0));
                     // The converter requires initialised output slices.
@@ -622,8 +647,8 @@ impl Readback {
                     };
                     yuv::bgra_to_yuv_nv12(
                         &mut nv12,
-                        bgra,
-                        stride.try_into()?,
+                        &bgra,
+                        width * 4,
                         yuv::YuvRange::Limited,
                         yuv::YuvStandardMatrix::Bt709,
                         yuv::YuvConversionMode::Balanced,
@@ -874,14 +899,14 @@ fn camera_dxgi_sample_is_copied_and_cropped_on_device() -> Result<()> {
         assert!(!gpu.camera_surface(&mut layer, &sample, (6, 2))?);
         let stage = texture(&gpu.device, (2, 2), BGRA, 0)?;
         gpu.context.CopyResource(&stage, &layer.unwrap().texture);
-        let mut map = Default::default();
-        gpu.context.Map(&stage, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
-        let data = map.pData.cast::<u8>();
+        let map = ReadMap::new(&gpu.context, &stage)?;
+        let bytes = map.packed(8, 2)?;
+        assert_eq!(bytes.len(), 16);
         for row in 0..2 {
-            let actual = std::slice::from_raw_parts(data.add(row * map.RowPitch as usize), 8);
-            assert_eq!(actual, &pixels[row * 16..row * 16 + 8]);
+            assert_eq!(&bytes[row * 8..row * 8 + 8], &pixels[row * 16..row * 16 + 8]);
         }
-        gpu.context.Unmap(&stage, 0);
+        assert!(map.packed(8, 3).is_err());
+        assert!(map.packed(9, 2).is_err());
     }
     Ok(())
 }
@@ -1079,12 +1104,14 @@ fn unchanged_gpu_frames_copy_owned_pixels_across_recycled_surfaces() -> Result<(
             }
             unsafe { gpu.context.CopyResource(&staging, dst) };
             let map = ReadMap::new(&gpu.context, &staging)?;
-            let (bytes, stride) = map.rows(width, height)?;
             assert!(
-                bytes
-                    .chunks(stride)
-                    .all(|row| row[..width].iter().all(|&b| b == value))
+                map.blocks(width, height)?
+                    .all(|row| row.iter().all(|&b| b == value))
             );
+            if i == 0 {
+                assert!(map.blocks(width, height + 1).is_err());
+                assert!(map.blocks(width - 1, height).is_err());
+            }
         }
         assert_eq!(draws, 6);
         eprintln!("Repeated GPU surface {format:?}: 120 verified frames, {draws} draws");
