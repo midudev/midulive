@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:gtk"]
+desktop = ["dep:gtk", "dep:oo7", "dep:pangocairo", "dep:serde_json"]
 
 [dependencies]
 anyhow = "1.0.104"
@@ -25,9 +25,10 @@ dirs = "7.0.0"
 log = "0.4.35"
 memchr = "2.8"
 parking_lot = "0.13.0"
-rustix = { version = "1.1", features = ["fs", "time"] }
+rustix = { version = "1.1", features = ["event", "fs", "net", "time"] }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "tls12", "prefer-post-quantum"] }
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0", optional = true }
 tempfile = "3.27.0"
 webpki-roots = "1.0.12"
 zeroize = "1.9"
@@ -39,6 +40,8 @@ gst = { package = "gstreamer", version = "0.25", features = ["v1_22"] }
 gst-app = { package = "gstreamer-app", version = "0.25", features = ["v1_22"] }
 gst-video = { package = "gstreamer-video", version = "0.25", features = ["v1_22"] }
 gtk = { package = "gtk4", version = "0.11", optional = true, features = ["v4_8"] }
+pangocairo = { version = "0.22", optional = true }
+oo7 = { version = "0.7", optional = true, default-features = false, features = ["async-std", "native_crypto"] }
 signal-hook = "0.4"
 
 [profile.iterate]

@@ -21,11 +21,13 @@ pub struct Grant {
 }
 
 impl Grant {
-    pub fn request(stop: &AtomicBool) -> Result<Self> {
+    /// With `restore` the portal may reopen the same surface without asking,
+    /// if the person allowed it, and returns the next single-use token.
+    pub fn request(stop: &AtomicBool, restore: Option<Option<&str>>) -> Result<(Self, Option<String>)> {
         glib::MainContext::new().block_on(async {
             let proxy = Screencast::new().await.context("Desktop portal unavailable")?;
             let session = proxy.create_session(Default::default()).await?;
-            let result = futures_lite::future::or(select(&proxy, &session), async {
+            let result = futures_lite::future::or(select(&proxy, &session, restore), async {
                 while !stop.load(Ordering::Acquire) {
                     glib::timeout_future(Duration::from_millis(100)).await;
                 }
@@ -33,12 +35,20 @@ impl Grant {
             })
             .await;
             match result {
-                Ok((fd, node, serial)) => Ok(Self {
-                    session,
+                Ok(Surface {
                     fd,
                     node,
                     serial,
-                }),
+                    token,
+                }) => Ok((
+                    Self {
+                        session,
+                        fd,
+                        node,
+                        serial,
+                    },
+                    token,
+                )),
                 Err(error) => {
                     close(&session).await;
                     Err(error)
@@ -106,12 +116,28 @@ impl Grant {
     }
 }
 
-async fn select(proxy: &Screencast, session: &Session<Screencast>) -> Result<(OwnedFd, u32, Option<u64>)> {
+struct Surface {
+    fd: OwnedFd,
+    node: u32,
+    serial: Option<u64>,
+    token: Option<String>,
+}
+
+async fn select(
+    proxy: &Screencast,
+    session: &Session<Screencast>,
+    restore: Option<Option<&str>>,
+) -> Result<Surface> {
     let cursor = proxy.available_cursor_modes().await.unwrap_or_default();
     let options = SelectSourcesOptions::default()
         .set_sources(SourceType::MONITOR | SourceType::WINDOW)
         .set_multiple(false)
-        .set_persist_mode(PersistMode::DoNot)
+        .set_persist_mode(if restore.is_some() {
+            PersistMode::ExplicitlyRevoked
+        } else {
+            PersistMode::DoNot
+        })
+        .set_restore_token(restore.flatten())
         .set_cursor_mode(
             cursor
                 .contains(CursorMode::EMBEDDED)
@@ -121,7 +147,12 @@ async fn select(proxy: &Screencast, session: &Session<Screencast>) -> Result<(Ow
     let result = proxy.start(session, None, Default::default()).await?.response()?;
     let stream = result.streams().first().context("No screen selected")?;
     let fd = proxy.open_pipe_wire_remote(session, Default::default()).await?;
-    Ok((fd, stream.pipe_wire_node_id(), stream.pipewire_serial()))
+    Ok(Surface {
+        fd,
+        node: stream.pipe_wire_node_id(),
+        serial: stream.pipewire_serial(),
+        token: result.restore_token().map(str::to_owned),
+    })
 }
 
 async fn close(session: &Session<Screencast>) {

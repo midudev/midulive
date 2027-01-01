@@ -1,6 +1,7 @@
 //! GStreamer owns raw frames. Only compressed access units and an optional,
 //! downscaled preview cross the application boundary.
 use crate::{
+    engine::flv::StreamInfo,
     portal::Grant,
     settings::{Encoder, Settings, Source, VideoPath},
 };
@@ -9,49 +10,65 @@ use gst::prelude::*;
 use gst_app::AppSink;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const LATEST: &str = "queue max-size-buffers=2 max-size-time=0 max-size-bytes=0 leaky=downstream";
-const NEXT: &str = "queue max-size-buffers=1 max-size-time=0 max-size-bytes=0";
+pub const LATEST: &str = "queue max-size-buffers=2 max-size-time=0 max-size-bytes=0 leaky=downstream";
+pub const NEXT: &str = "queue max-size-buffers=1 max-size-time=0 max-size-bytes=0";
+// The same compressed ends serve a one-shot session and the studio. `async`
+// depends on whether the producers wait for PLAYING.
+pub const H264_END: &str = "h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=video sync=false enable-last-sample=false max-buffers=8 wait-on-eos=false";
+
+/// Distributions disagree about which AAC encoder they ship. Arch has no
+/// voaacenc, Ubuntu no fdkaacenc, and either may have the one from FFmpeg.
+pub fn aac_end() -> Result<String> {
+    let encoder = ["fdkaacenc", "avenc_aac", "voaacenc"]
+        .into_iter()
+        .find(|name| has(name))
+        .context("No AAC encoder. Install the GStreamer \"bad\" plugins")?;
+    Ok(format!(
+        "audioconvert ! audioresample ! {encoder} name=aac bitrate=160000 ! aacparse ! audio/mpeg,mpegversion=4,stream-format=raw,rate=48000,channels=2 ! appsink name=audio sync=false enable-last-sample=false max-buffers=32 wait-on-eos=false"
+    ))
+}
 const PREVIEW: &str = "valve name=gate drop-mode=transform-to-gap ! videorate drop-only=true ! video/x-raw,framerate=15/1 ! videoconvertscale ! video/x-raw,format=RGBA,width=640,height=360,pixel-aspect-ratio=1/1 ! appsink name=preview sync=false async=false enable-last-sample=false max-buffers=1 drop=true wait-on-eos=false";
+
+/// Fedora ships this one instead of x264. It counts bits, not kilobits.
+pub const OPENH264: &str = "openh264enc";
+
+fn has(plugin: &str) -> bool {
+    gst::ElementFactory::find(plugin).is_some()
+}
 
 impl Encoder {
     pub fn plugin(self) -> &'static str {
         match self {
-            Self::Cpu => "x264enc",
+            Self::Cpu if has("x264enc") || !has(OPENH264) => "x264enc",
+            Self::Cpu => OPENH264,
             Self::Va => "vah264enc",
             Self::Nvidia => "nvh264enc",
             Self::Auto => "auto",
         }
     }
 
-    fn resolve(self, s: &Settings) -> Result<Self> {
+    pub fn resolve(self, s: &StreamInfo) -> Result<Self> {
         if self != Self::Auto {
-            ensure!(
-                gst::ElementFactory::find(self.plugin()).is_some(),
-                "Missing {}",
-                self.plugin()
-            );
+            ensure!(has(self.plugin()), "Missing {}", self.plugin());
             return Ok(self);
         }
         for encoder in [Self::Nvidia, Self::Va, Self::Cpu] {
-            if gst::ElementFactory::find(encoder.plugin()).is_some()
-                && (encoder == Self::Cpu || encoder.supports(s))
-            {
+            if has(encoder.plugin()) && (encoder == Self::Cpu || encoder.supports(s)) {
                 return Ok(encoder);
             }
         }
-        bail!("No H.264 encoder. Install the GStreamer x264 plugin")
+        bail!("No H.264 encoder. Install the GStreamer x264 or OpenH264 plugin")
     }
 
-    fn supports(self, s: &Settings) -> bool {
+    fn supports(self, s: &StreamInfo) -> bool {
         // A registered plugin is not proof of an available GPU or a usable
         // encoder session. Probe the actual preset before asking for access
         // to the desktop, microphone or any network destinations.
-        let info = s.info();
         let description = format!(
             "videotestsrc num-buffers=1 pattern=black ! video/x-raw,format=NV12,width={},height={},framerate={}/1 ! {} ! h264parse ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=probe sync=false wait-on-eos=false",
-            info.width,
-            info.height,
-            info.fps,
+            s.width,
+            s.height,
+            s.fps,
             self.description(s)
         );
         let Some(pipeline) = gst::parse::launch_full(&description, None, gst::ParseFlags::FATAL_ERRORS)
@@ -82,9 +99,15 @@ impl Encoder {
             && sink.try_pull_sample(gst::ClockTime::ZERO).is_some()
     }
 
-    fn description(self, s: &Settings) -> String {
+    pub fn description(self, s: &StreamInfo) -> String {
         let gop = s.fps * 2;
         let mode = match self {
+            Self::Cpu if self.plugin() == OPENH264 => {
+                return format!(
+                    "videoconvertscale n-threads=2 ! video/x-raw,format=I420 ! {OPENH264} name=encoder bitrate={} gop-size={gop} rate-control=bitrate complexity=low scene-change-detection=false",
+                    s.video_kbps * 1000
+                );
+            }
             Self::Nvidia => format!("gop-size={gop} bframes=0 zerolatency=true rc-mode=cbr"),
             Self::Va => format!("key-int-max={gop} b-frames=0 rate-control=cbr"),
             Self::Cpu => {
@@ -102,11 +125,11 @@ impl Encoder {
             }
             Self::Auto => unreachable!(),
         };
-        format!("{} name=encoder bitrate={} {mode}", self.plugin(), s.kbps)
+        format!("{} name=encoder bitrate={} {mode}", self.plugin(), s.video_kbps)
     }
 }
 
-fn audio(s: &Settings, preroll: bool) -> String {
+fn audio(s: &Settings, preroll: bool) -> Result<String> {
     let pulse = |monitor: bool| {
         let device = if monitor { "device=@DEFAULT_MONITOR@" } else { "" };
         format!(
@@ -142,9 +165,10 @@ fn audio(s: &Settings, preroll: bool) -> String {
             )
         }
     };
-    format!(
-        "{source} ! audio/x-raw,rate=48000,channels=2,format=S16LE ! voaacenc name=aac bitrate=160000 ! aacparse ! audio/mpeg,mpegversion=4,stream-format=raw ! appsink name=audio sync=false async={preroll} enable-last-sample=false max-buffers=32 wait-on-eos=false"
-    )
+    let codec = aac_end()?;
+    Ok(format!(
+        "{source} ! audio/x-raw,rate=48000,channels=2,format=S16LE ! {codec} async={preroll}"
+    ))
 }
 
 fn video(s: &Settings) -> String {
@@ -220,10 +244,10 @@ fn video(s: &Settings) -> String {
 
 // Only enums, bounded numeric values and static strings go through the parser.
 // Network data, recording paths and device names never enter the graph text.
-fn description(s: &Settings, encoder: Option<Encoder>, preview: bool) -> String {
+fn description(s: &Settings, encoder: Option<Encoder>, preview: bool) -> Result<String> {
     let source = video(s);
     let Some(encoder) = encoder else {
-        return format!("{source} ! {PREVIEW}");
+        return Ok(format!("{source} ! {PREVIEW}"));
     };
     let preview_path = if preview {
         format!("tee name=split split. ! {LATEST} ! {PREVIEW} split. ! {NEXT} !")
@@ -234,15 +258,15 @@ fn description(s: &Settings, encoder: Option<Encoder>, preview: bool) -> String 
     } else {
         String::new()
     };
-    let codec = encoder.description(s);
+    let codec = encoder.description(&s.info());
     // Let both offline sinks preroll asynchronously. A fast non-live source
     // can fill its queue before set_state(Playing) returns. Live producers
     // wait for PLAYING and need the original clock from the very first frame.
     let preroll = !s.realtime();
-    format!(
-        "{source} ! {preview_path} {codec} ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=video sync=false async={preroll} enable-last-sample=false max-buffers=8 wait-on-eos=false {}",
-        audio(s, preroll)
-    )
+    Ok(format!(
+        "{source} ! {preview_path} {codec} ! {H264_END} async={preroll} {}",
+        audio(s, preroll)?
+    ))
 }
 
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
@@ -262,12 +286,12 @@ pub struct Graph {
 impl Graph {
     pub fn new(s: &Settings, preview: bool, stop: &AtomicBool) -> Result<Self> {
         let encoder = if s.recording_or_live() {
-            Some(s.encoder.resolve(s)?)
+            Some(s.encoder.resolve(&s.info())?)
         } else {
             None
         };
         ensure!(preview || encoder.is_some(), "Select a recording or stream");
-        let text = description(s, encoder, preview);
+        let text = description(s, encoder, preview)?;
         let pipeline = gst::parse::launch_full(&text, None, gst::ParseFlags::FATAL_ERRORS)?
             .downcast::<gst::Pipeline>()
             .ok()
@@ -279,7 +303,7 @@ impl Graph {
             .then(|| crate::desktop_cache::install(&pipeline))
             .transpose()?;
         let grant = if s.source == Source::Portal {
-            let grant = Grant::request(stop)?;
+            let (grant, _) = Grant::request(stop, None)?;
             pipeline.use_clock(Some(&gst::SystemClock::obtain()));
             let fps = if encoder.is_some() { s.fps } else { 15 };
             grant.configure(&pipeline.by_name("screen").context("Missing screen source")?, fps)?;
@@ -371,7 +395,7 @@ mod tests {
     #[test]
     fn test_encoder_preset_with_a_real_access_unit() -> Result<()> {
         gst::init()?;
-        assert!(Encoder::Cpu.supports(&Settings::default()));
+        assert!(Encoder::Cpu.supports(&Settings::default().info()));
         Ok(())
     }
 
@@ -388,7 +412,7 @@ mod tests {
                     directory: Some("/unused".into()),
                     ..Default::default()
                 };
-                let graph = description(&s, Some(Encoder::Cpu), true);
+                let graph = description(&s, Some(Encoder::Cpu), true)?;
                 let pipeline = gst::parse::launch_full(&graph, None, gst::ParseFlags::FATAL_ERRORS)?;
                 assert_eq!(pipeline.current_state(), gst::State::Null);
             }

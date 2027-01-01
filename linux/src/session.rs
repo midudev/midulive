@@ -1,9 +1,14 @@
 use crate::{
     avc::Avc,
     engine::{
-        flv, output::DestState, outputs::Outputs, recorder::Recording, video_encoder::KeyframeRequester,
+        flv::{self, StreamInfo},
+        governor::ADAPT_INTERVAL,
+        output::DestState,
+        outputs::Outputs,
+        recorder::Recording,
+        video_encoder::KeyframeRequester,
     },
-    graph::{Graph, Preview},
+    graph::{Graph, OPENH264, Preview},
     i18n::tr,
     settings::{Encoder, Settings, Source},
 };
@@ -166,6 +171,13 @@ impl Track {
         }
     }
 
+    #[cfg(feature = "desktop")]
+    fn restart(&mut self, sink: AppSink) {
+        self.sink = sink;
+        self.pending = None;
+        self.ended = false;
+    }
+
     fn pull(&mut self, timeout: ClockTime) -> Result<()> {
         if self.pending.is_some() || self.ended {
             return Ok(());
@@ -191,37 +203,91 @@ impl Track {
     }
 }
 
-struct Media {
+fn sink(pipeline: &gst::Pipeline, name: &str) -> Result<AppSink> {
+    pipeline
+        .by_name(name)
+        .and_then(|el| el.downcast().ok())
+        .context("Missing media sink")
+}
+
+pub struct Media {
     video: Track,
     audio: Track,
     avc: Avc,
     keyframe: Arc<AtomicBool>,
-    pad: gst::Pad,
-    outputs: Outputs,
+    encoder: gst::Element,
+    pub outputs: Outputs,
     opened: bool,
 }
 
 impl Media {
-    fn new(s: &Settings, graph: &Graph) -> Result<Self> {
+    /// Read the encoders named `encoder`, `video` and `audio`. With `adaptive`
+    /// the bitrate follows the network while every destination is congested.
+    pub fn new(pipeline: &gst::Pipeline, info: StreamInfo, adaptive: bool) -> Result<Self> {
         let keyframe = Arc::new(AtomicBool::new(false));
         let flag = keyframe.clone();
         let request: KeyframeRequester = Arc::new(move |_, _| flag.store(true, Ordering::Release));
         Ok(Self {
-            video: Track::new(graph.sink("video")?),
-            audio: Track::new(graph.sink("audio")?),
+            video: Track::new(sink(pipeline, "video")?),
+            audio: Track::new(sink(pipeline, "audio")?),
             avc: Avc::default(),
             keyframe,
-            pad: graph
-                .pipeline
-                .by_name("encoder")
-                .and_then(|e| e.static_pad("src"))
-                .context("Missing H.264 output")?,
-            outputs: Outputs::new(s.info(), request),
+            encoder: pipeline.by_name("encoder").context("Missing H.264 encoder")?,
+            outputs: Outputs::new(info, request, adaptive),
             opened: false,
         })
     }
 
-    fn pump(&mut self, s: &Settings, until: Option<ClockTime>) -> Result<bool> {
+    /// Continue the same outputs and timeline with another encoder.
+    #[cfg(feature = "desktop")]
+    pub fn resume(&mut self, pipeline: &gst::Pipeline) -> Result<()> {
+        self.video.restart(sink(pipeline, "video")?);
+        self.audio.restart(sink(pipeline, "audio")?);
+        self.encoder = pipeline.by_name("encoder").context("Missing H.264 encoder")?;
+        self.avc = Avc::default();
+        Ok(())
+    }
+
+    #[cfg(feature = "desktop")]
+    pub fn frames(&self) -> u64 {
+        self.video.count
+    }
+
+    /// Time of the last frame sent, on the timeline of the outputs.
+    #[cfg(feature = "desktop")]
+    pub fn position(&self) -> ClockTime {
+        self.video.last.unwrap_or_default()
+    }
+
+    #[cfg(feature = "desktop")]
+    pub fn ended(&self) -> bool {
+        self.video.ended && self.audio.ended
+    }
+
+    /// How many of the encoder's bitrate units make one kilobit per second.
+    fn unit(&self) -> u32 {
+        let openh264 = self.encoder.factory().is_some_and(|f| f.name() == OPENH264);
+        if openh264 { 1000 } else { 1 }
+    }
+
+    pub fn bitrate(&self) -> u32 {
+        self.encoder.property::<u32>("bitrate") / self.unit()
+    }
+
+    pub fn adapt(&mut self, now: Instant) {
+        let current = self.bitrate();
+        if let Some(kbps) = self.outputs.adapt(current, now) {
+            self.encoder.set_property("bitrate", kbps * self.unit());
+            log::info!("Bitrate: {current} → {kbps} kbps");
+        }
+    }
+
+    /// Deliver one packet. `open` runs once, when both codecs have negotiated.
+    pub fn pump(
+        &mut self,
+        until: Option<ClockTime>,
+        open: impl FnOnce(&mut Outputs) -> Result<()>,
+    ) -> Result<bool> {
         // Keep one compressed packet per track. Wait only for the missing track,
         // never poll an empty raw-frame queue at the desktop refresh rate.
         const WAIT: ClockTime = ClockTime::from_mseconds(20);
@@ -244,16 +310,12 @@ impl Media {
         };
         // Open files/streams only after the actual source and codecs negotiated.
         if !self.opened {
-            if let Some(dir) = &s.directory {
-                self.outputs.record(dir)?;
-            }
-            if !s.destinations.is_empty() {
-                self.outputs.publish(&s.destinations)?;
-            }
+            open(&mut self.outputs)?;
             self.opened = true;
         }
         if self.keyframe.swap(false, Ordering::AcqRel) && self.video.count != 0 {
-            self.pad.send_event(
+            let pad = self.encoder.static_pad("src").context("Missing H.264 output")?;
+            pad.send_event(
                 gst_video::UpstreamForceKeyUnitEvent::builder()
                     .all_headers(true)
                     .build(),
@@ -297,7 +359,7 @@ impl Media {
     }
 }
 
-fn bus_messages(bus: &gst::Bus) -> Result<bool> {
+pub fn bus_messages(bus: &gst::Bus) -> Result<bool> {
     let mut ended = false;
     while let Some(message) = bus.pop() {
         match message.view() {
@@ -323,7 +385,9 @@ pub fn run(
             .map_err(|_| anyhow::anyhow!("Preview unavailable"))?;
     }
     let encoder = graph.encoder;
-    let mut media = encoder.map(|_| Media::new(&s, &graph)).transpose()?;
+    let mut media = encoder
+        .map(|_| Media::new(&graph.pipeline, s.info(), true))
+        .transpose()?;
     // Release every device and the portal grant before waiting for a slow
     // network writer, including on error or permission revocation.
     let elapsed = capture(graph, &s, &stop, &mut notify, &mut media)?;
@@ -398,11 +462,17 @@ fn capture(
     }
     let start = Instant::now();
     let mut update = start;
+    let mut adapt = start;
     let mut progress = start;
     let mut stopping = None;
-    let mut until = s.seconds.map(|secs| ClockTime::from_seconds(u64::from(secs)));
     let mut eos = false;
+    // These sources count their own frames. A slow start delays all of them,
+    // and a deadline would then discard the last ones.
     let finite = s.source == Source::Test && !s.mic && !s.system && s.seconds.is_some();
+    let mut until = s
+        .seconds
+        .filter(|_| !finite)
+        .map(|secs| ClockTime::from_seconds(u64::from(secs)));
     loop {
         eos |= bus_messages(&bus)?;
         let elapsed = start.elapsed();
@@ -442,8 +512,22 @@ fn capture(
             notify(status);
             update = Instant::now();
         }
+        if adapt.elapsed() >= ADAPT_INTERVAL {
+            if let Some(media) = media.as_mut() {
+                media.adapt(Instant::now());
+            }
+            adapt = Instant::now();
+        }
         if let Some(media) = media.as_mut() {
-            if media.pump(s, until)? {
+            if media.pump(until, |outputs| {
+                if let Some(dir) = &s.directory {
+                    outputs.record(dir)?;
+                }
+                if !s.destinations.is_empty() {
+                    outputs.publish(&s.destinations)?;
+                }
+                Ok(())
+            })? {
                 progress = Instant::now();
             }
             if media.video.ended && media.audio.ended {

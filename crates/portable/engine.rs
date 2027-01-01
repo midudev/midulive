@@ -49,6 +49,11 @@ pub mod audio {
 #[path = "../../src/engine/voice.rs"]
 pub mod voice;
 
+#[cfg(target_os = "linux")]
+#[rustfmt::skip]
+#[path = "../../src/engine/core/outputs/governor.rs"]
+pub mod governor;
+
 #[path = "outputs.rs"]
 pub mod outputs;
 

@@ -20,10 +20,37 @@ mod avc;
 
 mod cli;
 mod desktop_cache;
+#[cfg(feature = "desktop")]
+mod devices;
+#[cfg(feature = "desktop")]
+mod feed;
 mod graph;
+#[cfg(feature = "desktop")]
+#[allow(dead_code)]
+#[cfg_attr(test, allow(deprecated))]
+#[rustfmt::skip]
+#[path = "../../src/http.rs"]
+mod http;
+mod logging;
+#[cfg(feature = "desktop")]
+mod overlay;
 mod portal;
+#[cfg(feature = "desktop")]
+mod program;
+#[cfg(feature = "desktop")]
+mod scene;
+#[cfg(feature = "desktop")]
+mod secrets;
 mod session;
 mod settings;
+#[cfg(feature = "desktop")]
+mod stage;
+#[cfg(feature = "desktop")]
+mod store;
+#[cfg(feature = "desktop")]
+mod studio;
+#[cfg(feature = "desktop")]
+mod twitch;
 #[cfg(feature = "desktop")]
 mod ui;
 
@@ -36,6 +63,9 @@ unsafe extern "C" {
 }
 
 fn init() -> Result<()> {
+    if log::set_logger(&logging::Stderr).is_ok() {
+        log::set_max_level(log::LevelFilter::Info);
+    }
     // ximagesrc needs Xlib threading enabled before GTK or any worker starts.
     ensure!(unsafe { XInitThreads() } != 0, "Xlib thread support required");
     i18n::apply(i18n::Language::System);
@@ -46,7 +76,11 @@ fn init() -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("{}", cli::HELP);
+        logging::say(std::io::stdout(), cli::HELP);
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        logging::say(std::io::stdout(), concat!("midulive ", env!("CARGO_PKG_VERSION")));
         return Ok(());
     }
     init()?;
@@ -61,10 +95,17 @@ fn main() -> Result<()> {
     for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
         signal_hook::flag::register(signal, stop.clone())?;
     }
-    let report = session::run(settings, stop, |status| eprintln!("{}", status.line()), None)?;
-    println!("{}", report.summary());
+    let report = session::run(
+        settings,
+        stop,
+        |status| logging::say(std::io::stderr(), &status.line()),
+        None,
+    )?;
+    logging::say(std::io::stdout(), &report.summary());
     Ok(())
 }
 
+#[cfg(all(test, feature = "desktop"))]
+mod studio_tests;
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,78 @@
+.studio {
+  background: #101117;
+  color: #eef0fa;
+  padding: 16px 20px;
+}
+.studio .brand {
+  font-size: 24px;
+  font-weight: 800;
+  letter-spacing: -0.8px;
+}
+.studio .badge, .studio .section, popover .section {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 1.3px;
+  color: #b7acf9;
+}
+.studio .section, popover .section { color: #b8bcd0; }
+.studio .muted, popover .muted { color: #a7abbf; font-size: 12px; }
+.studio .warning { color: #ffb86b; }
+.studio .panel {
+  background-color: #1a1c26;
+  border: 1px solid #2e3040;
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+.studio .canvas {
+  background-color: #08090d;
+  border: 1px solid #292b39;
+  color: #c1c3d7;
+}
+.studio entry, .studio passwordentry, .studio spinbutton, .studio dropdown > button, .studio .editor {
+  background: #242632;
+  border: 1px solid #393b4a;
+  border-radius: 7px;
+  color: #f0f2ff;
+}
+.studio .editor { padding: 8px; }
+.studio .editor text { background: transparent; }
+.studio checkbutton:checked check {
+  background: #765af0;
+  border-color: #917aff;
+}
+.studio button.flat { background: transparent; border: none; box-shadow: none; color: #e4e6f4; }
+.studio button.flat:hover, .studio menubutton.flat > button:hover { background: #2b2e3e; }
+.studio button.icon, .studio menubutton.flat > button { min-width: 24px; min-height: 24px; padding: 3px; }
+.studio button.icon.warning { color: #ffb86b; }
+.studio button.scene { padding: 5px 9px; font-weight: 500; }
+.studio button.scene:checked { background: #3a3170; color: #ffffff; }
+.studio .source { border-radius: 8px; }
+.studio .source > button { padding: 4px 6px; font-weight: 500; }
+.studio .source.selected { background: #2a2644; }
+.studio scale { padding: 4px 6px; }
+.studio scale highlight { background: #765af0; }
+.studio levelbar block { min-height: 5px; border: none; }
+.studio levelbar block.empty { background: #2b2e3e; }
+.studio levelbar block.low { background: #43c98a; }
+.studio levelbar block.high { background: #f0b64b; }
+.studio levelbar block.full { background: #ef5b6f; }
+.studio button.control, .studio menubutton.control > button {
+  background: #2b2e3e;
+  color: #fafaff;
+  border: none;
+  border-radius: 8px;
+  padding: 8px 16px;
+  font-weight: 600;
+  box-shadow: none;
+  text-shadow: none;
+}
+.studio button.control:hover, .studio menubutton.control > button:hover { background: #393d53; }
+.studio button.control.primary { background: #6851dc; }
+.studio button.control.primary:hover { background: #7960f4; }
+.studio button.control.stop, .studio button.control.primary.stop { background: #be374f; }
+.studio button.control:disabled { background: #20222d; color: #9295ab; }
+.studio .notice { background: #2a2644; border-radius: 6px; padding: 5px 7px; }
+popover > contents { background: #1a1c26; border: 1px solid #2e3040; border-radius: 10px; color: #eef0fa; }
+popover > arrow { background: #1a1c26; border-color: #2e3040; }
+popover.menu button.flat { color: #e4e6f4; font-weight: 500; padding: 6px 10px; }
+popover.menu button.flat:hover { background: #2b2e3e; }

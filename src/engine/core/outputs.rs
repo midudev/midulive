@@ -17,10 +17,12 @@ use std::time::{Duration, Instant};
 
 mod bitrate;
 mod enhanced_session;
+mod governor;
 mod stats;
 
-pub(super) use bitrate::ADAPT_INTERVAL;
-use bitrate::{Governor, adapt_bitrate};
+use bitrate::adapt_bitrate;
+pub(super) use governor::ADAPT_INTERVAL;
+use governor::Governor;
 pub use stats::{DestStats, Stats};
 pub(super) use stats::CpuSampler;
 #[cfg(test)]

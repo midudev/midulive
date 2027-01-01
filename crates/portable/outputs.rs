@@ -18,10 +18,16 @@ pub struct Outputs {
     headers: Headers,
     request: KeyframeRequester,
     info: StreamInfo,
+    #[cfg(target_os = "linux")]
+    governor: Option<super::governor::Governor>,
 }
 
 impl Outputs {
-    pub fn new(info: StreamInfo, request: KeyframeRequester) -> Self {
+    pub fn new(
+        info: StreamInfo,
+        request: KeyframeRequester,
+        #[cfg(target_os = "linux")] adaptive: bool,
+    ) -> Self {
         let mut headers = Headers::default();
         headers.update(&flv::metadata_packet(&info));
         headers.update(&flv::audio_sequence_header());
@@ -33,6 +39,17 @@ impl Outputs {
             headers,
             request,
             info,
+            #[cfg(target_os = "linux")]
+            governor: adaptive.then(|| super::governor::Governor::new(info.video_kbps, 1)),
+        }
+    }
+    /// The next encoder bitrate, when the queues of the destinations ask for
+    /// a change or a past reduction no longer applies.
+    #[cfg(target_os = "linux")]
+    pub fn adapt(&mut self, current: u32, now: std::time::Instant) -> Option<u32> {
+        match (&mut self.governor, &self.live) {
+            (Some(governor), Some(live)) => governor.step(&live.queue_samples(), current, now),
+            _ => (current != self.info.video_kbps).then_some(self.info.video_kbps),
         }
     }
     pub fn push(&mut self, packet: MediaPacket) {
@@ -90,7 +107,7 @@ impl Outputs {
         ));
         Ok(())
     }
-    #[cfg(windows)]
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub fn detach_file(&mut self, now_ms: u32) -> Option<Recording> {
         let (recorder, file) = self.file.take()?;
         if let Some(tail) = recorder.finish_audio(now_ms, self.info.fps) {
