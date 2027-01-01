@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Midulive — Multistream nativo para macOS y alternativa a OBS</title>
-  <meta name="description" content="App gratuita y de código abierto para macOS escrita en Rust para emitir a la vez en YouTube, Twitch, Kick, TikTok, Instagram, X, Facebook y LinkedIn. Más ligera que OBS.">
+  <title>Midulive — Multistream para macOS, Windows (beta) y Linux</title>
+  <meta name="description" content="Alternativa a OBS gratuita y de código abierto para macOS, Windows (beta) y Linux. Emite en YouTube, Twitch, Kick y otras plataformas a la vez.">
   <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1">
   <meta name="author" content="Miguel Ángel Durán (midudev)">
   <meta name="application-name" content="Midulive">
@@ -22,7 +22,7 @@
   <meta property="og:locale:alternate" content="en_US">
   <meta property="og:url" content="https://midu.live/es/">
   <meta property="og:title" content="Midulive — Emite en todas partes a la vez">
-  <meta property="og:description" content="App gratuita y nativa para macOS escrita en Rust. Emite a la vez en YouTube, Twitch, Kick, TikTok, Instagram, X, Facebook y LinkedIn con codificación por hardware. Más ligera que OBS.">
+  <meta property="og:description" content="Alternativa a OBS gratuita y de código abierto para macOS, Windows (beta) y Linux. Emite en YouTube, Twitch, Kick y otras plataformas a la vez.">
   <meta property="og:image" content="https://midu.live/img/og-es.png">
   <meta property="og:image:type" content="image/png">
   <meta property="og:image:width" content="1200">
@@ -32,8 +32,8 @@
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:site" content="@midudev">
   <meta name="twitter:creator" content="@midudev">
-  <meta name="twitter:title" content="Midulive — Multistream nativo para macOS y alternativa a OBS">
-  <meta name="twitter:description" content="Emite a la vez en YouTube, Twitch, Kick, TikTok, Instagram, X, Facebook y LinkedIn. Codificación por hardware, escrita en Rust, gratis y de código abierto.">
+  <meta name="twitter:title" content="Midulive — Multistream para macOS, Windows (beta) y Linux">
+  <meta name="twitter:description" content="Alternativa a OBS gratuita y de código abierto para macOS, Windows (beta) y Linux. Emite en YouTube, Twitch, Kick y otras plataformas a la vez.">
   <meta name="twitter:image" content="https://midu.live/img/og-es.png">
   <meta name="twitter:image:alt" content="Midulive en macOS con lienzo horizontal y vertical emitiendo en multistream">
 
@@ -60,7 +60,7 @@
         "@id": "https://midu.live/#website",
         "url": "https://midu.live/",
         "name": "Midulive",
-        "description": "App gratuita y de código abierto de multistreaming nativo para macOS escrita en Rust.",
+        "description": "Alternativa a OBS gratuita y de código abierto para macOS, Windows (beta) y Linux. Emite en YouTube, Twitch, Kick y otras plataformas a la vez.",
         "inLanguage": ["en", "es"],
         "publisher": { "@id": "https://midu.live/#author" }
       },
@@ -68,8 +68,8 @@
         "@type": "WebPage",
         "@id": "https://midu.live/es/#webpage",
         "url": "https://midu.live/es/",
-        "name": "Midulive — Multistream nativo para macOS y alternativa a OBS",
-        "description": "App gratuita y de código abierto para macOS escrita en Rust para emitir a la vez en YouTube, Twitch, Kick, TikTok, Instagram, X, Facebook y LinkedIn. Más ligera que OBS.",
+        "name": "Midulive — Multistream para macOS, Windows (beta) y Linux",
+        "description": "Alternativa a OBS gratuita y de código abierto para macOS, Windows (beta) y Linux. Emite en YouTube, Twitch, Kick y otras plataformas a la vez.",
         "inLanguage": "es",
         "isPartOf": { "@id": "https://midu.live/#website" },
         "about": { "@id": "https://midu.live/#software" },
@@ -97,11 +97,10 @@
         "@id": "https://midu.live/#software",
         "name": "Midulive",
         "url": "https://midu.live/es/",
-        "description": "App nativa de streaming y multistream para macOS escrita en Rust con Metal y VideoToolbox. Emite a la vez en YouTube, Twitch, Kick, TikTok, Instagram, X, Facebook, LinkedIn y servidores RTMP con lienzo horizontal 16:9 y vertical 9:16.",
+        "description": "Aplicación de multistream escrita en Rust para macOS, Windows (beta) y Linux. Emite en YouTube, Twitch, Kick, TikTok, Instagram, X, Facebook, LinkedIn y servidores RTMP.",
         "applicationCategory": "MultimediaApplication",
         "applicationSubCategory": "Software de emisión en directo",
-        "operatingSystem": "macOS 15 o superior",
-        "processorRequirements": "Apple Silicon o Intel (beta)",
+        "operatingSystem": ["macOS 15+", "Windows 11 x64", "Linux"],
         "softwareVersion": "0.7.0",
         "inLanguage": ["en", "es"],
         "isAccessibleForFree": true,
@@ -144,10 +143,10 @@
         "mainEntity": [
           {
             "@type": "Question",
-            "name": "¿Es Midulive una alternativa gratuita a OBS Studio para macOS?",
+            "name": "¿Es Midulive una alternativa gratuita a OBS Studio?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Sí. Midulive es totalmente gratis y de código abierto bajo licencia GPL-3.0. Está pensada de forma nativa para macOS e incluye multistream, emisión vertical, chat unificado y eliminación de fondo sin plugins de pago ni servidores intermedios."
+              "text": "Sí. Midulive es gratis y de código abierto bajo licencia GPL-3.0. Puedes emitir en varias plataformas y grabar en MP4 en macOS, Windows (beta) y Linux. La emisión vertical, el chat unificado y la eliminación de fondo están disponibles solo en macOS."
             }
           },
           {
@@ -155,7 +154,7 @@
             "name": "¿Cómo funciona el multistream sin multiplicar el uso de CPU?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Midulive usa VideoToolbox para que los destinos estándar de un mismo lienzo compartan un codificador de vídeo. El lienzo vertical usa el suyo. Twitch Enhanced Broadcasting puede codificar varias calidades a la vez. Si un destino se cae, se reconecta solo mientras el resto sigue en directo."
+              "text": "En macOS, Midulive usa VideoToolbox para que los destinos estándar de un mismo lienzo compartan un codificador de vídeo. El lienzo vertical usa el suyo. Twitch Enhanced Broadcasting puede codificar varias calidades a la vez. Si un destino se cae, se reconecta solo mientras el resto sigue en directo."
             }
           },
           {
@@ -163,7 +162,7 @@
             "name": "¿Puedo emitir en horizontal (16:9) y vertical (9:16) a la vez?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Sí. Puedes activar un segundo lienzo vertical 9:16 (o 4:5) con su propia disposición, recorte y visibilidad de fuentes para TikTok, Instagram Live y YouTube Shorts, mientras emites en 16:9 a YouTube, Twitch o Kick simultáneamente."
+              "text": "Sí. En macOS puedes activar un segundo lienzo vertical 9:16 (o 4:5) con su propia disposición, recorte y visibilidad de fuentes para TikTok, Instagram Live y YouTube Shorts, mientras emites en 16:9 a YouTube, Twitch o Kick simultáneamente."
             }
           },
           {
@@ -171,20 +170,20 @@
             "name": "¿Puedo importar mis escenas y ajustes desde OBS Studio?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Sí. Ejecuta midulive --import-obs en la Terminal para migrar tu perfil activo de OBS Studio, escenas, fuentes, ajustes de codificación, micrófono y salidas de Aitum Multistream. Usa --dry-run antes para previsualizar lo que se importará."
+              "text": "Sí. En macOS, ejecuta midulive --import-obs en la Terminal para migrar tu perfil activo de OBS Studio, escenas, fuentes, ajustes de codificación, micrófono y salidas de Aitum Multistream. Usa --dry-run antes para previsualizar lo que se importará."
             }
           },
           {
             "@type": "Question",
-            "name": "¿Qué Mac y versión de macOS necesita Midulive?",
+            "name": "¿Qué sistemas operativos admite Midulive?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Midulive requiere macOS 15 (Sequoia) o superior. Está hecha para los Mac con Apple Silicon y hay una versión aparte, en beta, para los Mac Intel: con ella, graba una prueba antes de emitir. En macOS 14 puedes seguir usando Midulive 0.4.0. Puedes instalarla con Homebrew (brew install --cask midudev/tap/midulive) o descargar la app firmada y notarizada desde GitHub Releases."
+              "text": "En Mac necesitas macOS 15 o superior. La versión para Mac Intel está en beta. Puedes instalar Midulive con Homebrew o desde GitHub Releases. Para macOS 14, usa Midulive 0.4.0. La beta de Windows requiere Windows 11 x64. La versión de Linux está en fase alfa y se ha probado en Ubuntu 24.04 x64."
             }
           },
           {
             "@type": "Question",
-            "name": "¿Por qué Midulive consume menos CPU, memoria y GPU que OBS?",
+            "name": "¿Por qué Midulive consume menos CPU, memoria y GPU que OBS en macOS?",
             "acceptedAnswer": {
               "@type": "Answer",
               "text": "Midulive está escrita en Rust nativo sin Electron, Chromium ni FFmpeg. La captura, composición en Metal, vista previa y codificación por hardware en VideoToolbox comparten los mismos buffers de GPU, y los fotogramas estáticos no se redibujan: en nuestra prueba 1080p30 usa un 27 % menos de CPU, un 58 % menos de RAM y un 39 % menos de GPU que OBS Studio 33."
@@ -216,7 +215,7 @@
           <a href="/" hreflang="en" lang="en">EN</a>
           <a href="/es/" hreflang="es" lang="es" aria-current="page">ES</a>
         </div>
-        <a class="top-download" data-download href="https://github.com/midudev/midulive/releases/latest">Descargar</a>
+        <a class="top-download" href="#downloads">Descargar</a>
       </div>
     </div>
   </header>
@@ -249,14 +248,21 @@
 
       <div class="hero-copy">
         <h1>Emite en todas partes a la vez.</h1>
-        <p class="lead">Una alternativa nativa a OBS para macOS, escrita en Rust, para emitir en YouTube, Twitch, Kick, TikTok, Instagram, X, Facebook y LinkedIn al mismo tiempo. La codificación por hardware reduce la carga del Mac.</p>
-        <div class="cta">
-          <a class="download" data-download href="https://github.com/midudev/midulive/releases/latest">
+        <p class="lead">Emite en YouTube, Twitch, Kick y más plataformas con Midulive, una alternativa a OBS escrita en Rust, gratuita y de código abierto.</p>
+        <nav class="cta downloads" id="downloads" aria-label="Descargas por sistema operativo">
+          <a class="download" data-download href="https://github.com/midudev/midulive/releases/latest" aria-label="Descargar para macOS (Apple Silicon)">
             <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path d="M7 1h2v8h2l-3 3-3-3h2zM2 13h12v2H2z" fill="currentColor"/></svg>
-            <span>Descargar para macOS</span>
+            macOS
           </a>
-          <a class="source" href="https://github.com/midudev/midulive">Ver el código</a>
-        </div>
+          <a class="download" href="https://github.com/midudev/midulive/releases/tag/windows-v0.7.0-beta.1" aria-label="Descargar para Windows 11 x64 (beta)">
+            <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path d="M7 1h2v8h2l-3 3-3-3h2zM2 13h12v2H2z" fill="currentColor"/></svg>
+            Windows <span class="beta">Beta</span>
+          </a>
+          <a class="download" href="https://github.com/midudev/midulive/blob/perf-native/linux/README.md#español" aria-label="Guía de instalación para Linux">
+            <svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path d="M2 1h12v14H2zm2 2v7h8V3zm0 9v1h8v-1zM6 5h4v1H6z" fill="currentColor" fill-rule="evenodd"/></svg>
+            Linux
+          </a>
+        </nav>
         <div class="brew">
           <code><span class="prompt" aria-hidden="true">$ </span>brew install --cask midudev/tap/midulive</code>
           <button class="copy" type="button" data-copy="brew install --cask midudev/tap/midulive" aria-label="Copiar el comando de Homebrew">
@@ -266,11 +272,10 @@
           <span class="sr" role="status" data-copy-status></span>
         </div>
         <ul class="facts">
-          <li>Versión <span data-version>0.7.0</span></li>
-          <li>macOS 15 o superior con Apple Silicon</li>
-          <li>Gratis y de código abierto (GPL-3.0)</li>
+          <li>macOS 15+ (Apple Silicon) · v<span data-version>0.7.0</span></li>
+          <li><a data-download-intel href="https://github.com/midudev/midulive/releases/latest">Mac Intel (beta)</a></li>
+          <li><a href="https://github.com/midudev/midulive">Ver el código</a></li>
         </ul>
-        <p class="intel"><span class="beta">Beta</span> ¿Tienes un Mac Intel? <a data-download-intel href="https://github.com/midudev/midulive/releases/latest">Descarga la versión para Intel</a></p>
       </div>
     </section>
 
@@ -291,7 +296,7 @@
     </figure>
 
     <section class="features" id="features" aria-labelledby="features-title">
-      <h2 id="features-title" data-reveal>Qué hace</h2>
+      <h2 id="features-title" data-reveal>Funciones en macOS</h2>
       <ul class="grid" data-reveal-children>
         <li>
           <svg class="px" viewBox="0 0 11 7" width="55" height="35" shape-rendering="crispEdges" aria-hidden="true"><rect x="1" y="0" width="1" height="1" fill="var(--accent)"/><rect x="9" y="0" width="1" height="1" fill="var(--accent)"/><rect x="0" y="1" width="1" height="1" fill="var(--accent)"/><rect x="3" y="1" width="1" height="1" fill="var(--accent)"/><rect x="7" y="1" width="1" height="1" fill="var(--accent)"/><rect x="10" y="1" width="1" height="1" fill="var(--accent)"/><rect x="0" y="2" width="1" height="1" fill="var(--accent)"/><rect x="2" y="2" width="1" height="1" fill="var(--accent)"/><rect x="8" y="2" width="1" height="1" fill="var(--accent)"/><rect x="10" y="2" width="1" height="1" fill="var(--accent)"/><rect x="0" y="3" width="1" height="1" fill="var(--accent)"/><rect x="2" y="3" width="1" height="1" fill="var(--accent)"/><rect x="5" y="3" width="1" height="1" fill="var(--onair)"/><rect x="8" y="3" width="1" height="1" fill="var(--accent)"/><rect x="10" y="3" width="1" height="1" fill="var(--accent)"/><rect x="0" y="4" width="1" height="1" fill="var(--accent)"/><rect x="2" y="4" width="1" height="1" fill="var(--accent)"/><rect x="8" y="4" width="1" height="1" fill="var(--accent)"/><rect x="10" y="4" width="1" height="1" fill="var(--accent)"/><rect x="0" y="5" width="1" height="1" fill="var(--accent)"/><rect x="3" y="5" width="1" height="1" fill="var(--accent)"/><rect x="7" y="5" width="1" height="1" fill="var(--accent)"/><rect x="10" y="5" width="1" height="1" fill="var(--accent)"/><rect x="1" y="6" width="1" height="1" fill="var(--accent)"/><rect x="9" y="6" width="1" height="1" fill="var(--accent)"/></svg>
@@ -364,7 +369,7 @@
             <div class="b obs" style="--v: 131; --max: 131"><span><span class="sr">OBS Studio 33: </span>131</span></div>
           </div>
         </div>
-        <p class="method">Medido en un Apple M4 Max, H.264 a 6000 kbps hacia un servidor RTMP local, media de 60 segundos.</p>
+        <p class="method">Medido en macOS con un Apple M4 Max, H.264 a 6000 kbps hacia un servidor RTMP local, media de 60 segundos.</p>
       </div>
     </section>
 
@@ -374,27 +379,27 @@
       </div>
       <div class="faq-list" data-reveal>
         <details class="faq-item">
-          <summary><h3>¿Es Midulive una alternativa gratuita a OBS Studio para macOS?</h3></summary>
-          <p>Sí. Midulive es totalmente gratis y de código abierto bajo licencia GPL-3.0. Está pensada de forma nativa para macOS e incluye multistream, emisión vertical, chat unificado y eliminación de fondo sin plugins de pago ni servidores intermedios.</p>
+          <summary><h3>¿Es Midulive una alternativa gratuita a OBS Studio?</h3></summary>
+          <p>Sí. Midulive es gratis y de código abierto bajo licencia GPL-3.0. Puedes emitir en varias plataformas y grabar en MP4 en macOS, Windows (beta) y Linux. La emisión vertical, el chat unificado y la eliminación de fondo están disponibles solo en macOS.</p>
         </details>
         <details class="faq-item">
           <summary><h3>¿Cómo funciona el multistream sin multiplicar el uso de CPU?</h3></summary>
-          <p>Midulive usa VideoToolbox para que los destinos estándar de un mismo lienzo compartan un codificador de vídeo. El lienzo vertical usa el suyo. Twitch Enhanced Broadcasting puede codificar varias calidades a la vez. Si un destino se cae, se reconecta solo mientras el resto sigue en directo.</p>
+          <p>En macOS, Midulive usa VideoToolbox para que los destinos estándar de un mismo lienzo compartan un codificador de vídeo. El lienzo vertical usa el suyo. Twitch Enhanced Broadcasting puede codificar varias calidades a la vez. Si un destino se cae, se reconecta solo mientras el resto sigue en directo.</p>
         </details>
         <details class="faq-item">
           <summary><h3>¿Puedo emitir en horizontal (16:9) y vertical (9:16) a la vez?</h3></summary>
-          <p>Sí. Puedes activar un segundo lienzo vertical 9:16 (o 4:5) con su propia disposición, recorte y visibilidad de fuentes para TikTok, Instagram Live y YouTube Shorts, mientras emites en 16:9 a YouTube, Twitch o Kick simultáneamente.</p>
+          <p>Sí. En macOS puedes activar un segundo lienzo vertical 9:16 (o 4:5) con su propia disposición, recorte y visibilidad de fuentes para TikTok, Instagram Live y YouTube Shorts, mientras emites en 16:9 a YouTube, Twitch o Kick simultáneamente.</p>
         </details>
         <details class="faq-item">
           <summary><h3>¿Puedo importar mis escenas y ajustes desde OBS Studio?</h3></summary>
-          <p>Sí. Ejecuta <code>midulive --import-obs</code> en la Terminal para migrar tu perfil activo de OBS Studio, escenas, fuentes, ajustes de codificación, micrófono y salidas de Aitum Multistream. Usa <code>--dry-run</code> antes para previsualizar lo que se importará.</p>
+          <p>Sí. En macOS, ejecuta <code>midulive --import-obs</code> en la Terminal para migrar tu perfil activo de OBS Studio, escenas, fuentes, ajustes de codificación, micrófono y salidas de Aitum Multistream. Usa <code>--dry-run</code> antes para previsualizar lo que se importará.</p>
         </details>
         <details class="faq-item">
-          <summary><h3>¿Qué Mac y versión de macOS necesita Midulive?</h3></summary>
-          <p>Midulive requiere macOS 15 (Sequoia) o superior. Está hecha para los Mac con Apple Silicon y hay una versión aparte, en beta, para los Mac Intel: con ella, graba una prueba antes de emitir. En macOS 14 puedes seguir usando Midulive 0.4.0. Puedes instalarla con Homebrew (<code>brew install --cask midudev/tap/midulive</code>) o descargar la app firmada y notarizada desde GitHub Releases.</p>
+          <summary><h3>¿Qué sistemas operativos admite Midulive?</h3></summary>
+          <p>En Mac necesitas macOS 15 o superior. La versión para Mac Intel está en beta. Puedes instalar Midulive con Homebrew o desde GitHub Releases. Para macOS 14, usa Midulive 0.4.0. La beta de Windows requiere Windows 11 x64. La versión de Linux está en fase alfa y se ha probado en Ubuntu 24.04 x64.</p>
         </details>
         <details class="faq-item">
-          <summary><h3>¿Por qué Midulive consume menos CPU, memoria y GPU que OBS?</h3></summary>
+          <summary><h3>¿Por qué Midulive consume menos CPU, memoria y GPU que OBS en macOS?</h3></summary>
           <p>Midulive está escrita en Rust nativo sin Electron, Chromium ni FFmpeg. La captura, composición en Metal, vista previa y codificación por hardware en VideoToolbox comparten los mismos buffers de GPU, y los fotogramas estáticos no se redibujan: en nuestra prueba 1080p30 usa un 27 % menos de CPU, un 58 % menos de RAM y un 39 % menos de GPU que OBS Studio 33.</p>
         </details>
       </div>
@@ -413,7 +418,7 @@
     <nav class="foot-col" aria-labelledby="foot-app">
       <p class="foot-title" id="foot-app">Midulive</p>
       <ul>
-        <li><a data-download href="https://github.com/midudev/midulive/releases/latest">Descargar</a></li>
+        <li><a href="#downloads">Descargar</a></li>
         <li><a href="https://github.com/midudev/midulive/blob/main/docs/GUIDE.md">Guía de uso</a></li>
         <li><a href="https://github.com/midudev/midulive/releases">Versiones</a></li>
         <li><a href="https://github.com/midudev/midulive">Código fuente</a></li>

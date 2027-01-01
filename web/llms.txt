@@ -1,15 +1,15 @@
 # Midulive
 
-> Free, open-source native macOS multistreaming app written in Rust. A lightweight alternative to OBS Studio built for Apple Silicon, with a beta for Intel Macs.
+> Free, open-source multistreaming app for macOS, Windows (beta) and Linux. A lightweight alternative to OBS Studio written in Rust.
 
-Midulive lets creators stream simultaneously to YouTube, Twitch, Kick, TikTok, Instagram, X, Facebook, LinkedIn and custom RTMP servers using Metal and VideoToolbox, with no Electron, Chromium, or FFmpeg.
+Midulive lets creators stream to multiple destinations and record MP4 video on all three platforms. Windows and Linux support up to three RTMP or RTMPS destinations on a single horizontal canvas.
 
 ## Pages
 
 - [Midulive (English)](https://midu.live/): Official homepage in English
 - [Midulive (Español)](https://midu.live/es/): Página oficial en español
 
-## Key Features
+## Key features on macOS
 
 - **Multistream** — Standard destinations on the same canvas share a video encoder. The vertical canvas has its own encoder and Twitch Enhanced Broadcasting can encode multiple qualities. Dropped destinations reconnect automatically without interrupting others.
 - **Horizontal and vertical canvases at once**: Stream 16:9 and 9:16 (or 4:5) simultaneously with independent layouts for TikTok, Instagram Live, and YouTube Shorts.
@@ -28,9 +28,9 @@ Midulive lets creators stream simultaneously to YouTube, Twitch, Kick, TikTok, I
 
 ## Requirements & Installation
 
-- **Requirements**: macOS 15 (Sequoia) or later on Apple Silicon. A separate Intel (x86_64) build is available as a beta.
-- **Homebrew**: `brew install --cask midudev/tap/midulive`
-- **Direct download**: [Latest macOS Release](https://github.com/midudev/midulive/releases/latest)
+- [macOS](https://github.com/midudev/midulive/releases/latest) requires macOS 15 (Sequoia) or later on Apple Silicon or Intel (beta). Install with Homebrew using `brew install --cask midudev/tap/midulive`.
+- [Windows beta](https://github.com/midudev/midulive/releases/tag/windows-v0.7.0-beta.1) requires Windows 11 x64.
+- [Linux installation guide](https://github.com/midudev/midulive/blob/perf-native/linux/README.md) covers the experimental alpha for Ubuntu 24.04 x64.
 - **License**: GNU GPL-3.0 (free and open source)
 - **Author**: Miguel Ángel Durán ([midudev](https://midu.dev))
 

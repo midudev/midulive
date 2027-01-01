@@ -1,7 +1,7 @@
 {
   "name": "Midulive",
   "short_name": "Midulive",
-  "description": "Free, open-source native macOS multistreaming app written in Rust.",
+  "description": "Free, open-source multistreaming app for macOS, Windows (beta) and Linux.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#000000",

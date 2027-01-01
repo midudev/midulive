@@ -249,6 +249,11 @@ canvas {
   text-align: center;
 }
 
+/* signal.js necesita 120px para el icono y 36px de separación. */
+.js .hero {
+  padding-top: calc(var(--top) + 156px);
+}
+
 .hero canvas {
   position: absolute;
   inset: 0;
@@ -429,6 +434,28 @@ h1 {
   background: var(--accent);
 }
 
+.downloads {
+  gap: 12px;
+  align-items: stretch;
+  scroll-margin-top: 24px;
+}
+
+.downloads .download {
+  gap: 9px;
+  padding: 16px 22px;
+}
+
+.downloads .download:not([data-download]) {
+  color: var(--ink);
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--off);
+}
+
+.downloads .download:not([data-download]):hover {
+  background: var(--line-soft);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
 .source {
   padding: 10px 2px 8px;
   border-bottom: 1px solid var(--line);
@@ -517,27 +544,24 @@ h1 {
   flex-wrap: wrap;
   justify-content: center;
   gap: 6px 22px;
-  margin: 26px 0 0;
+  margin: 18px 0 0;
   padding: 0;
   list-style: none;
   font-size: 14px;
   color: var(--muted);
 }
 
-.intel {
-  margin: 12px 0 0;
-  font-size: 14px;
-  color: var(--muted);
-}
-
-.intel a {
-  color: var(--ink);
+.facts a {
+  color: var(--text);
   text-underline-offset: 3px;
 }
 
+.facts a:hover {
+  color: var(--ink);
+}
+
 .beta {
-  margin-right: 4px;
-  padding: 2px 7px;
+  padding: 2px 5px;
   border: 1px solid var(--accent);
   font: 500 12px/1 var(--pixel);
   color: var(--accent);
@@ -938,6 +962,24 @@ h2 {
 
   .hero {
     min-height: clamp(680px, 100svh, 900px);
+  }
+
+  .downloads {
+    gap: 6px;
+  }
+
+  .downloads .download {
+    gap: 5px;
+    padding: 13px clamp(7px, 2.5vw, 14px);
+    font-size: 16px;
+  }
+
+  .downloads svg {
+    display: none;
+  }
+
+  .facts li:first-child {
+    flex-basis: 100%;
   }
 
   /* El comando no cabe: se desliza, y el borde difuminado indica que sigue. */
