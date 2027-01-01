@@ -58,6 +58,7 @@ pub struct Session {
     pub frames: u64,
     pub audio_samples: u64,
     pub encoded: u64,
+    pub clock: crate::studio::Clock,
     pub started: Instant,
     pub outputs: Outputs,
 }
@@ -88,6 +89,7 @@ impl Session {
             encoded: 0,
             last_idr: 0,
             audio_samples: 0,
+            clock: crate::studio::Clock::new(),
             started: Instant::now(),
             outputs,
         })

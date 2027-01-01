@@ -1,5 +1,5 @@
 //! The native UI and DXGI never wait on one another. Only the render thread
-//! owns the immediate context, capture objects and codecs.
+//! owns the immediate context and capture objects.
 use crate::{
     capture::{Camera, Screen, Target},
     config::Destination,
@@ -19,9 +19,12 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    Foundation::HWND,
-    Media::{timeBeginPeriod, timeEndPeriod},
-    System::Power::*,
+    Foundation::{HANDLE, HWND},
+    Media::{TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod},
+    System::{
+        Power::*,
+        Threading::{AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW},
+    },
 };
 
 #[derive(Clone, Default)]
@@ -95,21 +98,40 @@ impl Drop for Studio {
     }
 }
 
-pub(crate) struct Clock;
+pub(crate) struct Clock {
+    capture: Option<HANDLE>,
+    timer: bool,
+    execution: EXECUTION_STATE,
+}
 impl Clock {
     pub(crate) fn new() -> Self {
+        // Ask the multimedia scheduler to protect media deadlines only while
+        // recording or streaming. Some server installations disable MMCSS.
         unsafe {
-            timeBeginPeriod(1);
-            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+            Self {
+                capture: AvSetMmThreadCharacteristicsW(windows::core::w!("Capture"), &mut 0).ok(),
+                timer: timeBeginPeriod(1) == TIMERR_NOERROR,
+                execution: SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED),
+            }
         }
-        Self
+    }
+
+    pub fn scheduled(&self) -> bool {
+        self.capture.is_some()
     }
 }
 impl Drop for Clock {
     fn drop(&mut self) {
         unsafe {
-            SetThreadExecutionState(ES_CONTINUOUS);
-            timeEndPeriod(1);
+            if let Some(handle) = self.capture {
+                let _ = AvRevertMmThreadCharacteristics(handle);
+            }
+            if self.execution.0 != 0 {
+                SetThreadExecutionState(self.execution | ES_CONTINUOUS);
+            }
+            if self.timer {
+                timeEndPeriod(1);
+            }
         }
     }
 }
@@ -248,7 +270,6 @@ fn run(
     events: &Sender<Event>,
 ) -> Result<()> {
     let _com = Apartment::new()?;
-    let _clock = Clock::new();
     let gpu = Gpu::new(format, Some(HWND(handle as _)), false).context("Direct3D 11")?;
     let mut sources = Sources::default();
     sources.change(&gpu, scene, events)?;

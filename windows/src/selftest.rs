@@ -4,13 +4,11 @@ use crate::{
     gpu::Gpu,
     mf::Format,
     session::{BLOCK, Session},
-    studio::Clock,
 };
 use anyhow::{Context, Result, ensure};
 use std::{io::Write, time::Duration};
 
 pub fn run(software: bool) -> Result<()> {
-    let _clock = Clock::new();
     let folder = dirs::video_dir()
         .or_else(dirs::home_dir)
         .context("Videos folder")?
@@ -40,6 +38,9 @@ pub fn run(software: bool) -> Result<()> {
     const SECONDS: u64 = 10;
     let mut next = 0;
     let mut longest_gap = 0;
+    let mut late = Vec::with_capacity(600);
+    let mut work = Vec::with_capacity(600);
+    let scheduled = session.clock.scheduled();
     loop {
         let now = session.started.elapsed().as_nanos();
         if now >= Duration::from_secs(SECONDS).as_nanos() {
@@ -47,6 +48,7 @@ pub fn run(software: bool) -> Result<()> {
         }
         let tick = (now * 60 / 1_000_000_000) as u64;
         if tick >= next {
+            let deadline = u128::from(next) * 1_000_000_000 / 60;
             for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let x = i % 320;
                 let y = i / 320;
@@ -61,6 +63,8 @@ pub fn run(software: bool) -> Result<()> {
             gpu.upload(&mut scene, (320, 180), &pixels)?;
             gpu.compose(scene.as_ref(), camera.as_ref(), (tick / 150) as usize % 4)?;
             if session.video(&gpu, tick)? {
+                late.push(((now - deadline) / 1000) as u64);
+                work.push(((session.started.elapsed().as_nanos() - now) / 1000) as u64);
                 longest_gap = longest_gap.max(tick - next);
                 next = tick + 1;
             }
@@ -114,5 +118,18 @@ pub fn run(software: bool) -> Result<()> {
     writeln!(report, "Encoded: {encoded}/600")?;
     writeln!(report, "Recording packets dropped: {}", file.dropped_packets())?;
     ensure!(frames > 0, "No frames submitted");
+    writeln!(report, "MMCSS capture: {scheduled}")?;
+    for (name, mut series) in [("Schedule delay", late), ("Frame work", work)] {
+        series.sort_unstable();
+        let percentile = |p| series[(series.len() - 1) * p / 100];
+        writeln!(
+            report,
+            "{name} us: p50 {} p95 {} p99 {} max {}",
+            percentile(50usize),
+            percentile(95),
+            percentile(99),
+            series.last().unwrap()
+        )?;
+    }
     Ok(())
 }

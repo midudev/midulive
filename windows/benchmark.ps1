@@ -40,6 +40,11 @@ function Measure-MiduliveRun([string]$Label, [string]$Exe) {
         if ($log -notmatch 'Encoded: (\d+)/600' -or $log -notmatch 'Recording packets dropped: 0') { throw 'Missing frames or recording loss' }
         $frames = [int]([regex]::Match($log, 'Encoded: (\d+)/600')).Groups[1].Value
         if ($frames -le 0) { throw 'No encoded frames' }
+        if ($Label -eq 'candidate') {
+            foreach ($line in ($log -split "`r?`n" | Where-Object { $_ -match '^(MMCSS|Frame work|Schedule delay|Skipped:)' })) {
+                Write-Host $line
+            }
+        }
         [PSCustomObject]@{
             mode = $Label
             frames = $frames
