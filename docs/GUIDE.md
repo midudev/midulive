@@ -3,7 +3,7 @@
 ## Getting started
 
 1. Open **Settings → Stream** (`⌘,`), paste the stream key of each platform and turn it on. For Twitch and YouTube, **Connect** fills it in for you.
-2. Add sources with **+** in the Sources panel. Drag them in the preview to move and resize (they snap to edges and center; hold `Shift` to resize freely).
+2. Add sources with **+** in the Sources panel. Drag them in the preview to move and resize (they snap to edges and center; hold `Shift` to resize freely). Right-click one to fit it to the canvas or center it.
 3. Hold **Start Streaming** until it fills up (or press `⇧⌘S`). Stopping works the same way.
 
 macOS asks for camera, microphone and screen recording permission the first time each one is used.
@@ -36,7 +36,9 @@ At 50 or 60 fps, **Eco preview** limits the preview to 30 fps while streaming an
 | Facebook | [Live Producer](https://www.facebook.com/live/producer) → Streaming software | Up to 9000 kbps |
 | LinkedIn | [Events Admin](https://www.linkedin.com/events-admin/?ownerType=member) → your event → Media Studio → Get key | Needs LinkedIn Live access. Paste the ingest URL too: both change with each event. 16:9 only, up to 1080p, 30 fps and 6000 kbps |
 
-The **Destinations** switches work mid-stream: turning one on joins it right away, turning one off asks first and the rest keep streaming. A destination that drops retries after 1, 2, 4 and 8 s, then every 10 s.
+You can turn destinations on and off mid-stream. Turning one on connects it right away. Turning one off or removing it from **Settings → Stream** asks for confirmation first. Other destinations keep streaming. Disconnecting the last one ends the stream and leaves any local recording running.
+
+The top and bottom bars show how many destinations are connected when only some are live. If none are connected, they show **Connecting**, **Reconnecting** or **Disconnected**. With automatic reconnection enabled, a dropped destination retries after 1, 2, 4 and 8 seconds, then every 10 seconds.
 
 All the destinations on a canvas share one encode (except Twitch with Enhanced Broadcasting, which has its own), so its bitrate drops to the lowest limit among the ones turned on: with LinkedIn on, the whole horizontal canvas goes out at 6000 kbps at most.
 
@@ -52,7 +54,7 @@ Turn it on in **Settings → Video** (1080×1920, 720×1280 or 4:5). It has its 
 
 - **Connect to Twitch** (Settings → Stream → Twitch) opens the browser to authorize Midulive; no password is ever typed in the app. The stream key, chat and stream info (title, category, tags, language) appear in the side panel.
 - **Enhanced Broadcasting**: Twitch picks the qualities it wants for your Mac; Midulive encodes them all on the Media Engine and sends them over one connection. With **Dual Format** it also sends the vertical canvas.
-- **Test mode**: Twitch receives the stream (Enhanced Broadcasting included) but doesn't publish it or notify followers. Check the result in Twitch Inspector.
+- Choose **Test mode** before starting the stream. Twitch receives the stream (Enhanced Broadcasting included) but doesn't publish it or notify followers. Check the result in Twitch Inspector. Stop streaming to change this setting.
 - Chat moderation commands (`/ban`, `/slow`, `/raid`…) autocomplete as you type.
 
 ## YouTube
@@ -68,7 +70,7 @@ Turn it on in **Settings → Video** (1080×1920, 720×1280 or 4:5). It has its 
 ## Effects and sources
 
 - **Effects** for any source with an image: rounded or circular mask, border, shadow and **background removal** for cameras (no green screen).
-- **Scenes** switch with a cut, fade or fade through black, from 150 ms to 1.5 s.
+- **Scenes** switch with a cut, fade or fade through black, from 150 ms to 1.5 s. Double-click one to rename it.
 - **Browser source**: any `http(s)` URL or local HTML file, with a transparent background and custom CSS, at 10–60 fps. It only runs while visible in some scene. Page audio is not captured. Enable **Reduce FPS when idle** for mostly static pages. Leave it off for time-sensitive alerts, since lower sampling rates can delay or miss brief changes.
 - **Window capture** also lists the windows you can't see right now, under **Fullscreen and hidden**: a fullscreen game, or a window on another desktop, keeps streaming while you are in Midulive. A minimized window shows its last frame until you open it again.
 - **Scrolling text**: a ticker that loops across its box, with adjustable text, size, color, speed and direction. Put a **Color** source behind it for a banner.
@@ -76,7 +78,9 @@ Turn it on in **Settings → Video** (1080×1920, 720×1280 or 4:5). It has its 
 
 ## Recording
 
-`⇧⌘R` records to MP4 or FLV, reusing the stream's encoded video (no second encode). The MP4 is finalized every few minutes, so a crash or power cut keeps everything up to that point. Recording stops cleanly if less than 2 GB of disk space is left.
+`⇧⌘R` starts or stops an MP4 recording. Choose **Same as stream** in **Settings → Recording** to reuse the stream's encoded video. Midulive writes periodic checkpoints so you can recover footage up to the last checkpoint after a crash or power cut.
+
+Wait for **Recording saved** to confirm that the MP4 has finished closing. If a write fails or free disk space drops below 2 GB, REC stops and an alert stays on screen until dismissed. The file may be incomplete.
 
 ## Staying live
 
