@@ -565,7 +565,12 @@ pub struct Video {
     path: Input,
 }
 enum Input {
-    Hardware(IMFVideoSampleAllocatorEx, IMFDXGIDeviceManager, Vec<Views>),
+    Hardware(
+        IMFVideoSampleAllocatorEx,
+        IMFDXGIDeviceManager,
+        Vec<Views>,
+        StaticSurface,
+    ),
     Software(Readback, Option<u64>),
 }
 enum Readback {
@@ -633,6 +638,68 @@ struct Views {
     texture: ID3D11Texture2D,
     y: ID3D11RenderTargetView,
     uv: ID3D11RenderTargetView,
+}
+
+/// Keep our own copy of a stable NV12 surface. The hardware encoder can
+/// retain or modify any sample it receives, so its pool is never the cache.
+#[derive(Default)]
+struct StaticSurface {
+    generation: Option<u64>,
+    repeats: u8,
+    backup: Option<(ID3D11Texture2D, DXGI_FORMAT)>,
+    disabled: bool,
+}
+
+impl StaticSurface {
+    fn fill(&mut self, gpu: &Gpu, dst: &ID3D11Texture2D, draw: impl FnOnce()) {
+        let generation = gpu.generation.get();
+        if self.disabled || self.generation != Some(generation) {
+            self.generation = Some(generation);
+            self.repeats = 0;
+            return draw();
+        }
+        self.repeats = self.repeats.saturating_add(1);
+        // A 30 Hz camera sent at 60 fps should never allocate a cache.
+        if self.repeats < 2 {
+            return draw();
+        }
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { dst.GetDesc(&mut desc) };
+        if (desc.Width, desc.Height) != gpu.canvas.size
+            || desc.ArraySize != 1
+            || desc.MipLevels != 1
+            || desc.SampleDesc.Count != 1
+            || desc.SampleDesc.Quality != 0
+        {
+            self.disabled = true;
+            return draw();
+        }
+        if self.backup.is_none() {
+            let Ok(copy) = texture(
+                &gpu.device,
+                gpu.canvas.size,
+                desc.Format,
+                D3D11_BIND_RENDER_TARGET.0 as u32,
+            ) else {
+                self.disabled = true;
+                return draw();
+            };
+            self.backup = Some((copy, desc.Format));
+        }
+        let (copy, format) = self.backup.as_ref().unwrap();
+        if *format != desc.Format {
+            self.disabled = true;
+            return draw();
+        }
+        // All commands use the same immediate context. Copy only compatible
+        // full textures and leave every destination sample independently owned.
+        if self.repeats == 2 {
+            draw();
+            unsafe { gpu.context.CopyResource(copy, dst) };
+        } else {
+            unsafe { gpu.context.CopyResource(dst, copy) };
+        }
+    }
 }
 
 impl Video {
@@ -704,7 +771,12 @@ impl Video {
             options.SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET.0 as u32)?;
             options.SetUINT32(&MF_SA_D3D11_USAGE, D3D11_USAGE_DEFAULT.0 as u32)?;
             pool.InitializeSampleAllocatorEx(4, 16, &options, &gpu.format.video_type(MFVideoFormat_NV12)?)?;
-            let mut path = Input::Hardware(pool, manager.clone(), Vec::with_capacity(16));
+            let mut path = Input::Hardware(
+                pool,
+                manager.clone(),
+                Vec::with_capacity(16),
+                StaticSurface::default(),
+            );
             // Fail over before publishing if either NV12 plane cannot be rendered.
             drop(path.hardware_sample(gpu)?);
             let mut last_error = None;
@@ -743,7 +815,7 @@ impl Video {
 }
 impl Input {
     fn hardware_sample(&mut self, gpu: &Gpu) -> Result<IMFSample> {
-        let Self::Hardware(pool, _manager, views) = self else {
+        let Self::Hardware(pool, _manager, views, stable) = self else {
             unreachable!()
         };
         unsafe {
@@ -769,7 +841,7 @@ impl Input {
                 });
                 views.last().unwrap()
             };
-            gpu.convert(&view.y, &view.uv);
+            stable.fill(gpu, &view.texture, || gpu.convert(&view.y, &view.uv));
             buffer.SetCurrentLength(gpu.format.width * gpu.format.height * 3 / 2)?;
             Ok(sample)
         }
@@ -886,7 +958,7 @@ fn benchmark_camera_overlay() -> Result<()> {
         let start = std::time::Instant::now();
         let mut checksum = 0;
         for i in 0..frames {
-            for px in image.chunks_exact_mut(4) {
+            for px in image.as_chunks_mut::<4>().0 {
                 px[1] = i as u8;
             }
             gpu.upload(&mut camera, (320, 180), &image)?;
@@ -948,6 +1020,74 @@ fn updating_only_the_camera_matches_a_full_composition() -> Result<()> {
                 "camera rectangle changed at corner {corner}"
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn unchanged_gpu_frames_copy_owned_pixels_across_recycled_surfaces() -> Result<()> {
+    let _com = mf::Apartment::new()?;
+    let size = (64, 32);
+    let gpu = Gpu::new(
+        Format {
+            width: size.0,
+            height: size.1,
+            fps: 60,
+            kbps: 700,
+        },
+        None,
+        true,
+    )?;
+    let bind = D3D11_BIND_RENDER_TARGET.0 as u32;
+    for format in [BGRA, DXGI_FORMAT_NV12] {
+        let surface = || texture(&gpu.device, size, format, bind);
+        let first = match surface() {
+            Ok(first) => first,
+            Err(error) if format == DXGI_FORMAT_NV12 => {
+                eprintln!("WARP does not provide NV12 render targets: {error}");
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let pool = [first, surface()?, surface()?];
+        let staging = texture(&gpu.device, size, format, 0)?;
+        let mut stable = StaticSurface::default();
+        let width = if format == BGRA { 256 } else { 64 };
+        let height = if format == BGRA { 32 } else { 48 };
+        let mut draws = 0;
+        for i in 0..120 {
+            if i == 0 || i == 60 {
+                gpu.changed()?;
+            }
+            let value = if i < 60 { 37u8 } else { 119 };
+            let dst = &pool[i % pool.len()];
+            let overwrite = |byte: u8| {
+                let pixels = vec![byte; width * height];
+                unsafe {
+                    gpu.context
+                        .UpdateSubresource(dst, 0, None, pixels.as_ptr().cast(), width as u32, 0);
+                }
+            };
+            // The allocator may have overwritten every byte since the previous use.
+            overwrite(0);
+            stable.fill(&gpu, dst, || {
+                draws += 1;
+                overwrite(value);
+            });
+            if i < 2 {
+                assert!(stable.backup.is_none());
+            }
+            unsafe { gpu.context.CopyResource(&staging, dst) };
+            let map = ReadMap::new(&gpu.context, &staging)?;
+            let (bytes, stride) = map.rows(width, height)?;
+            assert!(
+                bytes
+                    .chunks(stride)
+                    .all(|row| row[..width].iter().all(|&b| b == value))
+            );
+        }
+        assert_eq!(draws, 6);
+        eprintln!("Repeated GPU surface {format:?}: 120 verified frames, {draws} draws");
     }
     Ok(())
 }
