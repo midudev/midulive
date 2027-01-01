@@ -14,6 +14,8 @@
   &nbsp;·&nbsp;
   <a href="https://github.com/midudev/midulive/releases/tag/windows-v0.7.0-beta.1"><b>Windows 11 x64 BETA</b></a>
   &nbsp;·&nbsp;
+  <a href="linux/README.md"><b>Linux ALPHA</b></a>
+  &nbsp;·&nbsp;
   <a href="docs/GUIDE.md">Guide</a>
   &nbsp;·&nbsp;
   <a href="docs/DEVELOPMENT.md">Build from source</a>
@@ -24,7 +26,7 @@
 </p>
 
 > [!WARNING]
-> **Windows 11 x64 is an early beta.** It has a smaller feature set and its own [setup, limitations and diagnostic guide](windows/README.md). Record a test before going live. The features and benchmarks below describe the macOS app.
+> **Windows 11 x64 is in beta and Linux is in alpha.** Both have a smaller feature set. See the [Windows guide](windows/README.md) or [Linux guide](linux/README.md) and make a test recording before going live. The features and benchmarks below describe the macOS app.
 
 ## Features
 

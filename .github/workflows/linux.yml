@@ -89,6 +89,28 @@ jobs:
           test "$(find target/fixtures -name '*.mp4' -size +1k -perm 0600 | wc -l)" = 1
       - name: Compare single-source paths
         run: cargo test --locked --release -- --ignored compare_single_source_paths --nocapture
+      - name: Assemble and verify the Linux x64 test build
+        if: github.event_name == 'push' && github.ref == 'refs/heads/perf-native'
+        run: |
+          name="Midulive-linux-x64-alpha-${GITHUB_SHA:0:8}"
+          mkdir -p "target/$name" target/package target/verify
+          cp target/release/midulive README.md THIRD_PARTY_LICENSES.md \
+            ../LICENSE ../NOTICE.md ../TRADEMARKS.md "target/$name/"
+          printf 'https://github.com/%s/tree/%s\n' "$GITHUB_REPOSITORY" "$GITHUB_SHA" > "target/$name/SOURCE.txt"
+          cd target
+          tar -czf "package/$name.tar.gz" "$name"
+          tar -xzf "package/$name.tar.gz" -C verify
+          cmp release/midulive "verify/$name/midulive"
+          "verify/$name/midulive" --help | grep 'Linux alpha'
+          cd package
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: github.event_name == 'push' && github.ref == 'refs/heads/perf-native'
+        with:
+          name: linux-x64-alpha-test
+          path: linux/target/package/*
+          if-no-files-found: error
+          retention-days: 7
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: linux-synthetic-mp4
