@@ -24,7 +24,7 @@ Examples of what is in scope:
 
 Out of scope:
 
-- Anything that needs access to your Mac or your user account already. Settings, stream keys and tokens included, live in `~/Library/Application Support/Midulive/config.json`, which only your user can read.
+- Anything that needs access to your Mac or your user account already. Midulive stores stream keys and OAuth tokens in macOS Keychain. Settings in `~/Library/Application Support/Midulive/config.json` are private to your user and may include sensitive overlay URLs.
 - The OAuth client IDs, and the YouTube desktop client secret, built into the app. Apps installed on your own machine can't keep those secret, and Twitch and Google don't treat them as secrets.
 - Builds that don't come from this repository's releases, and forks.
 - Twitch, YouTube, Kick, TikTok, Instagram, X, Facebook, LinkedIn and any other platform. Report their problems to them.
