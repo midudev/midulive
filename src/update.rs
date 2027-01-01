@@ -144,6 +144,49 @@ fn release_arch() -> &'static str {
     if cfg!(target_arch = "aarch64") || translated() { "arm64" } else { "x86_64" }
 }
 
+fn has_path_traversal(path: &str) -> bool {
+    path.contains(['\\', '?', '#'])
+        || path.to_ascii_lowercase().contains("%2e")
+        || path.split('/').any(|seg| seg == "." || seg == "..")
+}
+
+fn safe_github_page(url: &str) -> String {
+    let prefix = format!("https://github.com/{REPO}/");
+    if let Some(rest) = url.strip_prefix(&prefix)
+        && !url.bytes().any(|b| b <= 0x20 || b == 0x7F)
+        && !rest.is_empty()
+        && !has_path_traversal(rest)
+        && !rest.split('/').any(str::is_empty)
+    {
+        url.to_string()
+    } else {
+        format!("https://github.com/{REPO}/releases")
+    }
+}
+
+fn is_trusted_release_asset_url(url: &str) -> bool {
+    let prefix = format!("https://github.com/{REPO}/releases/download/");
+    let Some(rest) = url.strip_prefix(&prefix) else { return false };
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7F) || has_path_traversal(rest) {
+        return false;
+    }
+    let mut parts = rest.split('/');
+    let (Some(tag), Some(file), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    !tag.is_empty() && !file.is_empty()
+}
+
+fn is_trusted_github_download_host(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+    )
+}
+
 fn newer_release(release: GitHubRelease, current: &Version) -> Result<Option<Release>> {
     let version = Version::parse(&release.tag_name)
         .ok_or_else(|| anyhow!(trf!("Versión no válida: {}", "Invalid version: {}", release.tag_name)))?;
@@ -153,11 +196,18 @@ fn newer_release(release: GitHubRelease, current: &Version) -> Result<Option<Rel
     let zip_name = format!("Midulive-{version}-macos-{}.zip", release_arch());
     let asset = |name: &str| release.assets.iter().find(|a| a.name == name).map(|a| a.browser_download_url.clone());
     let missing = || anyhow!(trf!("La versión {version} no trae {zip_name}", "Version {version} has no {zip_name}"));
+    let zip_url = asset(&zip_name).ok_or_else(missing)?;
+    let sha256_url = asset(&format!("{zip_name}.sha256")).ok_or_else(missing)?;
+    ensure!(
+        is_trusted_release_asset_url(&zip_url) && is_trusted_release_asset_url(&sha256_url),
+        "{}",
+        tr("La URL de descarga de la versión no es de GitHub", "The release download URL is not from GitHub")
+    );
     Ok(Some(Release {
-        zip_url: asset(&zip_name).ok_or_else(missing)?,
-        sha256_url: asset(&format!("{zip_name}.sha256")).ok_or_else(missing)?,
+        zip_url,
+        sha256_url,
         notes: release.body.unwrap_or_default().trim().to_string(),
-        page: release.html_url,
+        page: safe_github_page(&release.html_url),
         version,
     }))
 }
@@ -195,7 +245,7 @@ fn select_changes(releases: Vec<GitHubRelease>, from: &Version, to: &Version) ->
             (version > *from && version <= *to).then(|| Changes {
                 sections: note_sections(release.body.as_deref().unwrap_or_default()),
                 date: release.published_at.and_then(|date| date.get(..10).map(str::to_string)),
-                page: release.html_url,
+                page: safe_github_page(&release.html_url),
                 version,
             })
         })
@@ -261,11 +311,11 @@ pub fn install_blocker(app: Option<&Path>) -> Option<&'static str> {
 /// Carpeta donde se prepara la versión nueva: tiene que estar en el mismo
 /// volumen que la app para poder intercambiarlas de una vez.
 fn staging_dir(app: &Path) -> PathBuf {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     let parent = app.parent().unwrap_or(Path::new("/"));
     let device = |path: &Path| std::fs::metadata(path).map(|m| m.dev()).ok();
     if let Some(cache) = dirs::cache_dir().map(|dir| dir.join("Midulive/Update")) {
-        let _ = std::fs::create_dir_all(&cache);
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&cache);
         if device(&cache).is_some() && device(&cache) == device(parent) {
             return cache;
         }
@@ -273,12 +323,220 @@ fn staging_dir(app: &Path) -> PathBuf {
     parent.join(".Midulive-update")
 }
 
+fn has_zip64_extra(extra: &[u8]) -> bool {
+    let mut pos = 0;
+    while pos < extra.len() {
+        if pos + 4 > extra.len() {
+            return true;
+        }
+        let id = u16::from_le_bytes([extra[pos], extra[pos + 1]]);
+        let len = u16::from_le_bytes([extra[pos + 2], extra[pos + 3]]) as usize;
+        if id == 0x0001 || pos + 4 + len > extra.len() {
+            return true;
+        }
+        pos += 4 + len;
+    }
+    false
+}
+
+/// Comprueba de forma estricta el ZIP antes de extraerlo con `ditto`:
+/// cruza el directorio central con cada Local File Header (y Data Descriptor si
+/// aplica), exige cobertura contigua `0..cd_offset`, prohíbe Zip64, symlinks,
+/// archivos especiales y rutas fuera de `Midulive.app/`, y verifica el tamaño
+/// real descomprimido para evitar bombas de descompresión.
+fn validate_zip(zip: &[u8]) -> Result<()> {
+    use std::io::Read;
+    const MAX_UNCOMPRESSED: u64 = 1024 * 1024 * 1024;
+    const EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
+    const CD_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
+    const LFH_SIG: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
+    const DD_SIG: [u8; 4] = [0x50, 0x4b, 0x07, 0x08];
+    let min_eocd = zip.len().saturating_sub(65_557);
+    let mut eocd_pos = None;
+    if zip.len() >= 22 {
+        for pos in (min_eocd..=zip.len() - 22).rev() {
+            if zip[pos..pos + 4] == EOCD_SIG {
+                let comment_len = u16::from_le_bytes([zip[pos + 20], zip[pos + 21]]) as usize;
+                if pos + 22 + comment_len == zip.len() {
+                    eocd_pos = Some(pos);
+                    break;
+                }
+            }
+        }
+    }
+    let eocd = eocd_pos.ok_or_else(|| anyhow!(tr("Archivo zip no válido", "Invalid zip archive")))?;
+    let disk = u16::from_le_bytes([zip[eocd + 4], zip[eocd + 5]]);
+    let cd_disk = u16::from_le_bytes([zip[eocd + 6], zip[eocd + 7]]);
+    let entries_disk = u16::from_le_bytes([zip[eocd + 8], zip[eocd + 9]]);
+    let entries = u16::from_le_bytes([zip[eocd + 10], zip[eocd + 11]]);
+    let cd_size = u32::from_le_bytes(zip[eocd + 12..eocd + 16].try_into().unwrap()) as usize;
+    let cd_offset = u32::from_le_bytes(zip[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+    ensure!(
+        disk == 0
+            && cd_disk == 0
+            && entries_disk == entries
+            && entries > 0
+            && entries < u16::MAX
+            && cd_offset.checked_add(cd_size) == Some(eocd),
+        "{}",
+        tr("Archivo zip no válido", "Invalid zip archive")
+    );
+    let mut pos = cd_offset;
+    let cd_end = cd_offset + cd_size;
+    let mut total_uncompressed = 0u64;
+    let mut spans = Vec::with_capacity(entries as usize);
+    let mut scratch = [0u8; 8192];
+    for _ in 0..entries {
+        ensure!(pos + 46 <= cd_end && zip[pos..pos + 4] == CD_SIG, "{}", tr("Entrada zip corrupta", "Corrupt zip entry"));
+        let flags = u16::from_le_bytes([zip[pos + 8], zip[pos + 9]]);
+        let method = u16::from_le_bytes([zip[pos + 10], zip[pos + 11]]);
+        let crc = u32::from_le_bytes(zip[pos + 16..pos + 20].try_into().unwrap());
+        let compressed = u32::from_le_bytes(zip[pos + 20..pos + 24].try_into().unwrap());
+        let uncompressed = u32::from_le_bytes(zip[pos + 24..pos + 28].try_into().unwrap());
+        let name_len = u16::from_le_bytes([zip[pos + 28], zip[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([zip[pos + 30], zip[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([zip[pos + 32], zip[pos + 33]]) as usize;
+        let ext_attrs = u32::from_le_bytes(zip[pos + 38..pos + 42].try_into().unwrap());
+        let local_offset = u32::from_le_bytes(zip[pos + 42..pos + 46].try_into().unwrap());
+        let next = pos + 46 + name_len + extra_len + comment_len;
+        ensure!(next <= cd_end, "{}", tr("Entrada zip truncada", "Truncated zip entry"));
+        ensure!(
+            flags & 0x0001 == 0
+                && matches!(method, 0 | 8)
+                && compressed != u32::MAX
+                && uncompressed != u32::MAX
+                && local_offset != u32::MAX,
+            "{}",
+            tr("Formato zip no admitido", "Unsupported zip format")
+        );
+        let name_bytes = &zip[pos + 46..pos + 46 + name_len];
+        let cd_extra = &zip[pos + 46 + name_len..pos + 46 + name_len + extra_len];
+        ensure!(!has_zip64_extra(cd_extra), "{}", tr("Formato zip64 no admitido", "Zip64 format not supported"));
+        let mode = (ext_attrs >> 16) & 0o170000;
+        ensure!(
+            matches!(mode, 0 | 0o100000 | 0o040000),
+            "{}",
+            tr("El zip contiene tipos de archivo no permitidos", "The zip contains disallowed file types")
+        );
+        let name = std::str::from_utf8(name_bytes)
+            .map_err(|_| anyhow!(tr("Nombre de archivo no válido en el zip", "Invalid filename in zip")))?;
+        ensure!(
+            !name.starts_with('/')
+                && !name.contains(['\\', '\0'])
+                && !Path::new(name).components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+                && (name == APP_NAME || name.starts_with(&format!("{APP_NAME}/"))),
+            "{}",
+            tr("El zip contiene rutas fuera de Midulive.app", "The zip contains paths outside Midulive.app")
+        );
+
+        // Cruza con el Local File Header (LFH) y verifica el cuerpo comprimido.
+        let loff = local_offset as usize;
+        ensure!(loff + 30 <= cd_offset && zip[loff..loff + 4] == LFH_SIG, "{}", tr("Cabecera local zip inválida", "Invalid zip local header"));
+        let l_flags = u16::from_le_bytes([zip[loff + 6], zip[loff + 7]]);
+        let l_method = u16::from_le_bytes([zip[loff + 8], zip[loff + 9]]);
+        let l_crc = u32::from_le_bytes(zip[loff + 14..loff + 18].try_into().unwrap());
+        let l_comp = u32::from_le_bytes(zip[loff + 18..loff + 22].try_into().unwrap());
+        let l_uncomp = u32::from_le_bytes(zip[loff + 22..loff + 26].try_into().unwrap());
+        let l_nlen = u16::from_le_bytes([zip[loff + 26], zip[loff + 27]]) as usize;
+        let l_elen = u16::from_le_bytes([zip[loff + 28], zip[loff + 29]]) as usize;
+        let data_start = loff
+            .checked_add(30)
+            .and_then(|n| n.checked_add(l_nlen))
+            .and_then(|n| n.checked_add(l_elen))
+            .filter(|&n| n <= cd_offset)
+            .ok_or_else(|| anyhow!(tr("Cabecera local zip truncada", "Truncated zip local header")))?;
+        let l_name = &zip[loff + 30..loff + 30 + l_nlen];
+        let l_extra = &zip[loff + 30 + l_nlen..data_start];
+        ensure!(
+            l_flags == flags && l_method == method && l_name == name_bytes && !has_zip64_extra(l_extra),
+            "{}",
+            tr("Cabecera local zip inconsistente", "Inconsistent zip local header")
+        );
+        let data_end = data_start
+            .checked_add(compressed as usize)
+            .filter(|&n| n <= cd_offset)
+            .ok_or_else(|| anyhow!(tr("Datos zip truncados", "Truncated zip data")))?;
+        let span_end = if flags & 0x0008 != 0 {
+            ensure!(l_crc == 0 && l_comp == 0 && l_uncomp == 0, "{}", tr("Descriptor de datos zip inválido", "Invalid zip data descriptor"));
+            let (dd_pos, span_end) = if data_end + 4 <= cd_offset && zip[data_end..data_end + 4] == DD_SIG {
+                (data_end + 4, data_end + 16)
+            } else {
+                (data_end, data_end + 12)
+            };
+            ensure!(span_end <= cd_offset, "{}", tr("Descriptor de datos zip truncado", "Truncated zip data descriptor"));
+            let dd_crc = u32::from_le_bytes(zip[dd_pos..dd_pos + 4].try_into().unwrap());
+            let dd_comp = u32::from_le_bytes(zip[dd_pos + 4..dd_pos + 8].try_into().unwrap());
+            let dd_uncomp = u32::from_le_bytes(zip[dd_pos + 8..dd_pos + 12].try_into().unwrap());
+            ensure!(
+                dd_crc == crc && dd_comp == compressed && dd_uncomp == uncompressed,
+                "{}",
+                tr("Descriptor de datos zip inconsistente", "Inconsistent zip data descriptor")
+            );
+            span_end
+        } else {
+            ensure!(
+                l_crc == crc && l_comp == compressed && l_uncomp == uncompressed,
+                "{}",
+                tr("Cabecera local zip inconsistente", "Inconsistent zip local header")
+            );
+            data_end
+        };
+
+        // Comprueba el tamaño real descomprimido contra bombas deflate.
+        let expected = u64::from(uncompressed);
+        total_uncompressed = total_uncompressed
+            .checked_add(expected)
+            .filter(|&n| n <= MAX_UNCOMPRESSED)
+            .ok_or_else(|| anyhow!(tr("El zip descomprimido es demasiado grande", "The unzipped archive is too large")))?;
+        if method == 0 {
+            ensure!(compressed == uncompressed, "{}", tr("Entrada zip almacenada inconsistente", "Inconsistent stored zip entry"));
+        } else {
+            let mut decoder = flate2::read::DeflateDecoder::new(&zip[data_start..data_end]);
+            let mut actual = 0u64;
+            loop {
+                let n = decoder.read(&mut scratch).map_err(|_| anyhow!(tr("Datos deflate corruptos", "Corrupt deflate data")))?;
+                if n == 0 {
+                    break;
+                }
+                actual = actual
+                    .checked_add(n as u64)
+                    .filter(|&a| a <= expected)
+                    .ok_or_else(|| anyhow!(tr("El zip supera el tamaño declarado", "Zip entry exceeds declared size")))?;
+            }
+            ensure!(actual == expected, "{}", tr("El tamaño descomprimido no coincide", "Uncompressed size mismatch"));
+        }
+
+        spans.push((loff, span_end));
+        pos = next;
+    }
+    ensure!(pos == cd_end, "{}", tr("Directorio central zip con bytes sobrantes", "Trailing bytes in zip central directory"));
+    spans.sort_unstable_by_key(|&(start, _)| start);
+    let mut cursor = 0usize;
+    for (start, end) in spans {
+        ensure!(start == cursor, "{}", tr("El zip contiene entradas no indexadas o solapadas", "Zip contains unindexed or overlapping entries"));
+        cursor = end;
+    }
+    ensure!(cursor == cd_offset, "{}", tr("El zip contiene datos no indexados", "Zip contains unindexed data"));
+    Ok(())
+}
+
 /// Descarga `release`, comprueba que es íntegra, nuestra y notarizada, y la deja
 /// lista junto a `app` para [`install`]. `progress(recibido, total)` informa de
 /// la descarga.
 pub fn prepare(release: &Release, app: &Path, progress: &mut dyn FnMut(usize, Option<usize>)) -> Result<PathBuf> {
-    let zip = http::download_with_progress(&release.zip_url, MAX_DOWNLOAD, progress)?;
-    let expected = http::download(&release.sha256_url)?;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    ensure!(
+        is_trusted_release_asset_url(&release.zip_url) && is_trusted_release_asset_url(&release.sha256_url),
+        "{}",
+        tr("La URL de descarga de la versión no es de GitHub", "The release download URL is not from GitHub")
+    );
+    let zip = http::download_with_progress_trusted(
+        &release.zip_url,
+        MAX_DOWNLOAD,
+        is_trusted_github_download_host,
+        progress,
+    )?;
+    let expected = http::download_trusted(&release.sha256_url, is_trusted_github_download_host)?;
     let expected = String::from_utf8_lossy(&expected);
     let expected = expected.split_whitespace().next().unwrap_or_default();
     ensure!(
@@ -286,14 +544,16 @@ pub fn prepare(release: &Release, app: &Path, progress: &mut dyn FnMut(usize, Op
         "{}",
         tr("La descarga no coincide con su SHA-256", "The download doesn't match its SHA-256")
     );
+    validate_zip(&zip)?;
 
     let stage = staging_dir(app);
     clean(&stage);
-    std::fs::create_dir_all(&stage)?;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&stage)?;
+    let _ = std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700));
     let zip_path = stage.join("Midulive.zip");
     std::fs::write(&zip_path, &zip)?;
     let unzipped = stage.join("app");
-    run(Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&zip_path).arg(&unzipped))
+    run(Command::new("/usr/bin/ditto").args(["-x", "-k", "--"]).arg(&zip_path).arg(&unzipped))
         .context(tr("No se pudo descomprimir la versión nueva", "Could not unzip the new version"))?;
     let _ = std::fs::remove_file(&zip_path);
     let entries: Vec<_> = std::fs::read_dir(&unzipped)?.filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
@@ -310,19 +570,36 @@ pub fn prepare(release: &Release, app: &Path, progress: &mut dyn FnMut(usize, Op
 /// Comprueba que `app` es Midulive `version`, firmada por nuestro equipo y
 /// notarizada por Apple.
 fn verify(app: &Path, version: &Version) -> Result<()> {
+    verify_bundle(app, Some(version))
+}
+
+/// Comprueba firma Developer ID, notarización, versión mínima de macOS y
+/// versión del bundle (exacta o, en `finish`, nunca anterior a la actual).
+fn verify_bundle(app: &Path, expected_version: Option<&Version>) -> Result<()> {
     let plist = app.join("Contents/Info.plist");
-    let found = output(Command::new("/usr/bin/plutil").args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-"]).arg(&plist))?;
-    ensure!(
-        Version::parse(&found).as_ref() == Some(version),
-        "{}",
-        trf!("La app descargada es la versión {}, no la {version}", "The downloaded app is version {}, not {version}", found.trim())
-    );
+    let found = output(Command::new("/usr/bin/plutil").args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-", "--"]).arg(&plist))?;
+    let parsed = Version::parse(&found);
+    if let Some(version) = expected_version {
+        ensure!(
+            parsed.as_ref() == Some(version),
+            "{}",
+            trf!("La app descargada es la versión {}, no la {version}", "The downloaded app is version {}, not {version}", found.trim())
+        );
+    } else {
+        let current = Version::current();
+        ensure!(
+            parsed.as_ref().is_some_and(|v| *v >= current),
+            "{}",
+            trf!("La app descargada es una versión anterior ({})", "The downloaded app is an older version ({})", found.trim())
+        );
+    }
+    let version_label = expected_version.map(ToString::to_string).unwrap_or_else(|| found.trim().to_string());
     // Sin esto se cambiaría la app por una que este macOS no puede abrir.
-    let minimum = output(Command::new("/usr/bin/plutil").args(["-extract", crate::requirements::MINIMUM_KEY, "raw", "-o", "-"]).arg(&plist))?;
+    let minimum = output(Command::new("/usr/bin/plutil").args(["-extract", crate::requirements::MINIMUM_KEY, "raw", "-o", "-", "--"]).arg(&plist))?;
     ensure!(
         crate::requirements::supports(&minimum),
         "{}",
-        trf!("Midulive {version} necesita macOS {} o posterior", "Midulive {version} requires macOS {} or later", minimum.trim())
+        trf!("Midulive {version_label} necesita macOS {} o posterior", "Midulive {version_label} requires macOS {} or later", minimum.trim())
     );
     let requirement = format!(
         "=anchor apple generic and identifier \"{BUNDLE_ID}\" \
@@ -330,9 +607,9 @@ fn verify(app: &Path, version: &Version) -> Result<()> {
          and certificate leaf[field.1.2.840.113635.100.6.1.13] exists \
          and certificate leaf[subject.OU] = \"{TEAM_ID}\""
     );
-    run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict", "-R", &requirement]).arg(app))
+    run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict", "-R", &requirement, "--"]).arg(app))
         .context(tr("La app descargada no está firmada por Midulive", "The downloaded app isn't signed by Midulive"))?;
-    run(Command::new("/usr/sbin/spctl").args(["--assess", "--type", "execute"]).arg(app))
+    run(Command::new("/usr/sbin/spctl").args(["--assess", "--type", "execute", "--"]).arg(app))
         .context(tr("Apple no ha notarizado la app descargada", "Apple hasn't notarized the downloaded app"))?;
     Ok(())
 }
@@ -378,9 +655,25 @@ pub fn finish(args: &[String]) -> i32 {
         return 2;
     };
     let (new_app, app) = (Path::new(new_app), Path::new(app));
+    if new_app.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        || app.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        || !app.is_absolute()
+    {
+        log::error!("{FINISH_FLAG}: rutas no válidas");
+        return 2;
+    }
     // Sólo se trabaja dentro de la carpeta de actualizaciones de esa app.
     let stage = staging_dir(app);
-    if !new_app.starts_with(&stage) || new_app.file_name() != Some(APP_NAME.as_ref()) {
+    let is_symlink = std::fs::symlink_metadata(new_app).map(|m| m.file_type().is_symlink()).unwrap_or(true);
+    let Ok(canon_stage) = std::fs::canonicalize(&stage) else {
+        log::error!("{FINISH_FLAG}: carpeta de actualización inexistente");
+        return 2;
+    };
+    let Ok(canon_new) = std::fs::canonicalize(new_app) else {
+        log::error!("{FINISH_FLAG}: {} no existe", new_app.display());
+        return 2;
+    };
+    if is_symlink || !canon_new.starts_with(&canon_stage) || canon_new.file_name() != Some(APP_NAME.as_ref()) {
         log::error!("{FINISH_FLAG}: {} no está en {}", new_app.display(), stage.display());
         return 2;
     }
@@ -393,16 +686,33 @@ pub fn finish(args: &[String]) -> i32 {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    match ::platform::fs::swap(new_app, app) {
+    // Revalida ruta y firma justo antes del intercambio (evita TOCTOU en staging).
+    let swap_result = (|| -> Result<()> {
+        ensure!(
+            !std::fs::symlink_metadata(new_app)?.file_type().is_symlink(),
+            "{}",
+            tr("La app descargada es un enlace simbólico", "The downloaded app is a symlink")
+        );
+        let verified_new = std::fs::canonicalize(new_app)?;
+        ensure!(
+            verified_new.starts_with(&canon_stage) && verified_new.file_name() == Some(APP_NAME.as_ref()),
+            "{}",
+            tr("La app descargada salió de la carpeta temporal", "The downloaded app escaped the staging folder")
+        );
+        verify_bundle(&verified_new, None)?;
+        ::platform::fs::swap(&verified_new, app)?;
+        Ok(())
+    })();
+    match swap_result {
         Ok(()) => {
             log::info!("Versión nueva instalada en {}", app.display());
             // Que Finder y el Dock vean la versión nueva aunque la carpeta conserve su fecha.
-            let _ = Command::new("/usr/bin/touch").arg(app).status();
+            let _ = Command::new("/usr/bin/touch").arg("--").arg(app).status();
         }
         Err(error) => {
-            log::error!("No se pudo reemplazar {}: {error}", app.display());
+            log::error!("No se pudo reemplazar {}: {error:#}", app.display());
             if let Some(marker) = failure_marker() {
-                let _ = std::fs::write(marker, trf!("No se pudo reemplazar la app: {error}", "Could not replace the app: {error}"));
+                let _ = std::fs::write(marker, trf!("No se pudo reemplazar la app: {error:#}", "Could not replace the app: {error:#}"));
             }
         }
     }
@@ -417,7 +727,7 @@ pub fn finish(args: &[String]) -> i32 {
             open.arg("--env").arg(pair);
         }
     }
-    match open.arg(app).status() {
+    match open.arg("--").arg(app).status() {
         Ok(status) if status.success() => 0,
         other => {
             log::error!("No se pudo abrir {}: {other:?}", app.display());
@@ -501,7 +811,10 @@ mod tests {
             published_at: Some(format!("2026-12-1{}T20:00:00Z", tag.len() % 10)),
             assets: assets
                 .iter()
-                .map(|name| GitHubAsset { name: name.to_string(), browser_download_url: format!("https://example.com/{name}") })
+                .map(|name| GitHubAsset {
+                    name: name.to_string(),
+                    browser_download_url: format!("https://github.com/{REPO}/releases/download/{tag}/{name}"),
+                })
                 .collect(),
         }
     }
@@ -513,8 +826,8 @@ mod tests {
         let zip = ["Midulive-0.4.0-macos-other.zip", &name, &sha256];
         let release = newer_release(github("v0.4.0", &zip), &v("0.3.0")).unwrap().unwrap();
         assert_eq!(release.version, v("0.4.0"));
-        assert_eq!(release.zip_url, format!("https://example.com/{name}"));
-        assert_eq!(release.sha256_url, format!("https://example.com/{sha256}"));
+        assert_eq!(release.zip_url, format!("https://github.com/{REPO}/releases/download/v0.4.0/{name}"));
+        assert_eq!(release.sha256_url, format!("https://github.com/{REPO}/releases/download/v0.4.0/{sha256}"));
         assert_eq!(release.notes, "## New\n\n- something");
         assert!(newer_release(github("v0.4.0", &zip), &v("0.4.0")).unwrap().is_none(), "la misma");
         assert!(newer_release(github("v0.4.0", &zip), &v("0.5.0")).unwrap().is_none(), "una anterior");
@@ -522,16 +835,142 @@ mod tests {
         let mut pre = github("v0.4.0", &zip);
         pre.prerelease = true;
         assert!(newer_release(pre, &v("0.3.0")).unwrap().is_none(), "las betas no se ofrecen");
+        let mut bad_asset = github("v0.4.0", &zip);
+        bad_asset.assets[1].browser_download_url = "https://evil.example/Midulive.zip".into();
+        assert!(newer_release(bad_asset, &v("0.3.0")).is_err(), "URL fuera de GitHub");
+        let mut traversal_asset = github("v0.4.0", &zip);
+        traversal_asset.assets[1].browser_download_url =
+            format!("https://github.com/{REPO}/releases/download/../../evil/repo/x.zip");
+        assert!(newer_release(traversal_asset, &v("0.3.0")).is_err(), "traversal en asset");
+        let mut bad_page = github("v0.4.0", &zip);
+        bad_page.html_url = "file:///System/Applications/Calculator.app".into();
+        assert_eq!(newer_release(bad_page, &v("0.3.0")).unwrap().unwrap().page, format!("https://github.com/{REPO}/releases"));
+        assert_eq!(
+            safe_github_page(&format!("https://github.com/{REPO}/../../evil/repo")),
+            format!("https://github.com/{REPO}/releases")
+        );
+        assert_eq!(
+            safe_github_page(&format!("https://github.com/{REPO}/%2e%2e/evil")),
+            format!("https://github.com/{REPO}/releases")
+        );
     }
 
     #[test]
     fn parses_the_github_answer() {
         let json = r#"{"tag_name":"v0.3.0","html_url":"https://github.com/midudev/midulive/releases/tag/v0.3.0",
             "draft":false,"prerelease":false,"body":null,"assets":[
-            {"name":"Midulive-0.3.0-macos-arm64.zip","browser_download_url":"https://x/z"},
-            {"name":"Midulive-0.3.0-macos-arm64.zip.sha256","browser_download_url":"https://x/s"}]}"#;
+            {"name":"Midulive-0.3.0-macos-arm64.zip","browser_download_url":"https://github.com/midudev/midulive/releases/download/v0.3.0/Midulive-0.3.0-macos-arm64.zip"},
+            {"name":"Midulive-0.3.0-macos-arm64.zip.sha256","browser_download_url":"https://github.com/midudev/midulive/releases/download/v0.3.0/Midulive-0.3.0-macos-arm64.zip.sha256"}]}"#;
         let release: GitHubRelease = serde_json::from_str(json).unwrap();
         assert_eq!(newer_release(release, &v("0.2.0")).unwrap().unwrap().notes, "");
+    }
+
+    fn minimal_zip(entries: &[(&str, &str, u32, u16, &[u8], u32)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut offsets = Vec::new();
+        for &(_cd_name, lfh_name, _ext_attrs, method, data, declared_uncomp) in entries {
+            offsets.push(out.len() as u32);
+            out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes()); // mod time/date
+            out.extend_from_slice(&0u32.to_le_bytes()); // crc
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&declared_uncomp.to_le_bytes());
+            out.extend_from_slice(&(lfh_name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra
+            out.extend_from_slice(lfh_name.as_bytes());
+            out.extend_from_slice(data);
+        }
+        let cd_offset = out.len() as u32;
+        for (&(cd_name, _lfh_name, ext_attrs, method, data, declared_uncomp), loff) in entries.iter().zip(offsets) {
+            out.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+            out.extend_from_slice(&[0x1e, 0x03, 0x14, 0x00, 0, 0]);
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes()); // mod time/date
+            out.extend_from_slice(&0u32.to_le_bytes()); // crc
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&declared_uncomp.to_le_bytes());
+            out.extend_from_slice(&(cd_name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra
+            out.extend_from_slice(&0u16.to_le_bytes()); // comment
+            out.extend_from_slice(&0u16.to_le_bytes()); // disk
+            out.extend_from_slice(&0u16.to_le_bytes()); // internal
+            out.extend_from_slice(&ext_attrs.to_le_bytes());
+            out.extend_from_slice(&loff.to_le_bytes());
+            out.extend_from_slice(cd_name.as_bytes());
+        }
+        let cd_size = (out.len() as u32) - cd_offset;
+        out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0]);
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn validates_zip_entries() {
+        use std::io::Write;
+        let regular = 0o100644u32 << 16;
+        let symlink = 0o120777u32 << 16;
+        let fifo = 0o010644u32 << 16;
+        let data = b"hello";
+        assert!(validate_zip(&minimal_zip(&[("Midulive.app/Contents/Info.plist", "Midulive.app/Contents/Info.plist", regular, 0, data, 5)])).is_ok());
+        assert!(validate_zip(&minimal_zip(&[("Midulive.app/Contents/link", "Midulive.app/Contents/link", symlink, 0, data, 5)])).is_err());
+        assert!(validate_zip(&minimal_zip(&[("Midulive.app/Contents/fifo", "Midulive.app/Contents/fifo", fifo, 0, data, 5)])).is_err());
+        assert!(validate_zip(&minimal_zip(&[("Midulive.app/../evil", "Midulive.app/../evil", regular, 0, data, 5)])).is_err());
+        assert!(validate_zip(&minimal_zip(&[("/etc/passwd", "/etc/passwd", regular, 0, data, 5)])).is_err());
+        assert!(validate_zip(&minimal_zip(&[("Other.app/Info.plist", "Other.app/Info.plist", regular, 0, data, 5)])).is_err());
+        // LFH vs CD name mismatch must be rejected.
+        assert!(validate_zip(&minimal_zip(&[("Midulive.app/ok", "../evil", regular, 0, data, 5)])).is_err());
+        // Deflate bomb: actual inflated bytes exceed declared uncompressed size.
+        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&vec![b'A'; 4096]).unwrap();
+        let deflated = enc.finish().unwrap();
+        assert!(validate_zip(&minimal_zip(&[("Midulive.app/ok", "Midulive.app/ok", regular, 8, &deflated, 4096)])).is_ok());
+        assert!(validate_zip(&minimal_zip(&[("Midulive.app/bomb", "Midulive.app/bomb", regular, 8, &deflated, 10)])).is_err());
+
+        // Real macOS ditto archives use bit 3 (Data Descriptor with PK\x07\x08).
+        let name = b"Midulive.app/Contents/Info.plist";
+        let mut dd_zip = Vec::new();
+        dd_zip.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+        dd_zip.extend_from_slice(&20u16.to_le_bytes());
+        dd_zip.extend_from_slice(&0x0008u16.to_le_bytes());
+        dd_zip.extend_from_slice(&8u16.to_le_bytes());
+        dd_zip.extend_from_slice(&0u32.to_le_bytes());
+        dd_zip.extend_from_slice(&0u32.to_le_bytes()); // crc in DD
+        dd_zip.extend_from_slice(&0u32.to_le_bytes()); // comp in DD
+        dd_zip.extend_from_slice(&0u32.to_le_bytes()); // uncomp in DD
+        dd_zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        dd_zip.extend_from_slice(&0u16.to_le_bytes());
+        dd_zip.extend_from_slice(name);
+        dd_zip.extend_from_slice(&deflated);
+        dd_zip.extend_from_slice(&[0x50, 0x4b, 0x07, 0x08]);
+        dd_zip.extend_from_slice(&0u32.to_le_bytes());
+        dd_zip.extend_from_slice(&(deflated.len() as u32).to_le_bytes());
+        dd_zip.extend_from_slice(&4096u32.to_le_bytes());
+        let cd_off = dd_zip.len() as u32;
+        dd_zip.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02, 0x1e, 0x03, 0x14, 0x00]);
+        dd_zip.extend_from_slice(&0x0008u16.to_le_bytes());
+        dd_zip.extend_from_slice(&8u16.to_le_bytes());
+        dd_zip.extend_from_slice(&0u32.to_le_bytes());
+        dd_zip.extend_from_slice(&0u32.to_le_bytes());
+        dd_zip.extend_from_slice(&(deflated.len() as u32).to_le_bytes());
+        dd_zip.extend_from_slice(&4096u32.to_le_bytes());
+        dd_zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        dd_zip.extend_from_slice(&[0; 8]);
+        dd_zip.extend_from_slice(&regular.to_le_bytes());
+        dd_zip.extend_from_slice(&0u32.to_le_bytes());
+        dd_zip.extend_from_slice(name);
+        let cd_sz = (dd_zip.len() as u32) - cd_off;
+        dd_zip.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 1, 0, 1, 0]);
+        dd_zip.extend_from_slice(&cd_sz.to_le_bytes());
+        dd_zip.extend_from_slice(&cd_off.to_le_bytes());
+        dd_zip.extend_from_slice(&0u16.to_le_bytes());
+        assert!(validate_zip(&dd_zip).is_ok());
     }
 
     #[test]

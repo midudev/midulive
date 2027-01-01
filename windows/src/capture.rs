@@ -176,9 +176,12 @@ impl Drop for Screen {
 fn string(a: &IMFAttributes, key: GUID) -> Result<String> {
     unsafe {
         let len = a.GetStringLength(&key)?;
-        let mut data = vec![0; len as usize + 1];
-        a.GetString(&key, &mut data, None)?;
-        Ok(String::from_utf16_lossy(&data[..len as usize]))
+        ensure!(len <= 4096, "Media Foundation string too long");
+        let mut data = vec![0u16; len as usize + 1];
+        let mut written = 0u32;
+        a.GetString(&key, &mut data, Some(&mut written))?;
+        let count = (written as usize).min(len as usize);
+        Ok(String::from_utf16_lossy(&data[..count]))
     }
 }
 const LINK: GUID = MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK;

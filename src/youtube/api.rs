@@ -97,11 +97,25 @@ fn api_error(resp: &Response) -> ApiError {
 
 // ---------- OAuth ----------
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Tokens {
     pub access_token: String,
     #[serde(default)]
     pub refresh_token: String,
+}
+
+impl std::fmt::Debug for Tokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tokens").finish_non_exhaustive()
+    }
+}
+
+impl Drop for Tokens {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.access_token.zeroize();
+        self.refresh_token.zeroize();
+    }
 }
 
 fn token_request(fields: &[(&str, &str)]) -> Result<Tokens> {
@@ -345,10 +359,22 @@ pub struct Channel {
     pub title: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Ingest {
     pub server: String,
     pub key: String,
+}
+
+impl std::fmt::Debug for Ingest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ingest").field("server", &self.server).finish_non_exhaustive()
+    }
+}
+
+impl Drop for Ingest {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.key);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -393,9 +419,11 @@ impl Client {
             }
             let fields =
                 vec![("client_id", self.client_id.as_str()), ("grant_type", "refresh_token"), ("refresh_token", refresh)];
-            let tokens = token_request(&with_secret(fields, self.client_secret.as_deref()))?;
+            let mut tokens = token_request(&with_secret(fields, self.client_secret.as_deref()))?;
             // Google sólo devuelve un refresh token nuevo de vez en cuando.
-            Ok((tokens.access_token, Some(tokens.refresh_token).filter(|r| !r.is_empty())))
+            let access = std::mem::take(&mut tokens.access_token);
+            let refresh = std::mem::take(&mut tokens.refresh_token);
+            Ok((access, (!refresh.is_empty()).then_some(refresh)))
         })
     }
 
@@ -471,7 +499,9 @@ impl Client {
                 _ => Vec::new(),
             },
             next_page_token: data["nextPageToken"].as_str().map(str::to_string),
-            polling_interval: Duration::from_millis(data["pollingIntervalMillis"].as_u64().unwrap_or(5000)),
+            polling_interval: Duration::from_millis(
+                data["pollingIntervalMillis"].as_u64().unwrap_or(5000).clamp(1_000, 300_000),
+            ),
             offline: data.get("offlineAt").is_some_and(|v| !v.is_null()),
         })
     }
@@ -490,6 +520,12 @@ impl Client {
     }
 }
 
+fn is_trusted_youtube_rtmps(url: &str) -> bool {
+    let Ok(parsed) = crate::engine::rtmp::parse_url(url) else { return false };
+    let host = parsed.host.to_ascii_lowercase();
+    parsed.tls && (host == "youtube.com" || host.ends_with(".youtube.com"))
+}
+
 fn pick_ingest(data: &Value) -> Option<Ingest> {
     let items = data["items"].as_array()?;
     let item = items.iter().find(|i| i["snippet"]["isDefaultStream"].as_bool() == Some(true)).or(items.first())?;
@@ -497,7 +533,7 @@ fn pick_ingest(data: &Value) -> Option<Ingest> {
     let key = info["streamName"].as_str().filter(|k| !k.is_empty())?.to_string();
     let server = info["rtmpsIngestionAddress"]
         .as_str()
-        .or(info["ingestionAddress"].as_str())
+        .filter(|addr| is_trusted_youtube_rtmps(addr))
         .unwrap_or(crate::config::Platform::YouTube.default_server())
         .to_string();
     Some(Ingest { server, key })
@@ -538,6 +574,21 @@ mod tests {
         ]});
         assert_eq!(pick_ingest(&data), Some(Ingest { server: "rtmps://a.rtmps.youtube.com/live2".into(), key: "abcd-efgh".into() }));
         assert_eq!(pick_ingest(&serde_json::json!({ "items": [] })), None);
+        // Nunca baja a rtmp:// en claro ni acepta un servidor ajeno a YouTube.
+        let cleartext = serde_json::json!({ "items": [
+            { "snippet": { "isDefaultStream": true }, "cdn": { "ingestionInfo": { "streamName": "k", "ingestionAddress": "rtmp://a.rtmp.youtube.com/live2" } } }
+        ]});
+        assert_eq!(
+            pick_ingest(&cleartext).unwrap().server,
+            crate::config::Platform::YouTube.default_server()
+        );
+        let foreign = serde_json::json!({ "items": [
+            { "snippet": { "isDefaultStream": true }, "cdn": { "ingestionInfo": { "streamName": "k", "rtmpsIngestionAddress": "rtmps://evil.example/live2" } } }
+        ]});
+        assert_eq!(
+            pick_ingest(&foreign).unwrap().server,
+            crate::config::Platform::YouTube.default_server()
+        );
     }
 
     #[test]

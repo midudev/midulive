@@ -30,6 +30,12 @@ pub struct Pkce {
     pub challenge: String,
 }
 
+impl Drop for Pkce {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.verifier);
+    }
+}
+
 impl Pkce {
     pub fn new() -> Self {
         let verifier = base64url(&random_bytes::<32>());

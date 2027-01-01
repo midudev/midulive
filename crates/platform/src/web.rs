@@ -18,17 +18,91 @@ use objc2_foundation::{NSError, NSNumber, NSObjectNSKeyValueCoding, NSString, NS
 use objc2_io_surface::IOSurfaceRef;
 use objc2_quartz_core::{CALayer, CATransform3D};
 use objc2_web_kit::{
-    WKAudiovisualMediaTypes, WKInactiveSchedulingPolicy, WKNavigationDelegate, WKSnapshotConfiguration, WKUserScript,
-    WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration,
+    WKAudiovisualMediaTypes, WKInactiveSchedulingPolicy, WKNavigationAction, WKNavigationActionPolicy,
+    WKNavigationDelegate, WKSnapshotConfiguration, WKUserScript, WKUserScriptInjectionTime, WKWebView,
+    WKWebViewConfiguration, WKWebsiteDataStore,
 };
 use std::ffi::c_void;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 pub struct NavIvars {
     terminated: Arc<AtomicBool>,
+    allowed_file_root: Arc<Mutex<Option<PathBuf>>>,
+}
+
+fn is_allowed_web_scheme(scheme: &str) -> bool {
+    matches!(scheme, "http" | "https" | "about" | "data" | "blob")
+}
+
+fn is_file_url_prefix(url: &str) -> bool {
+    url.as_bytes().get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file://"))
+}
+
+fn is_local_file_url(url: &NSURL) -> bool {
+    if !url.isFileURL() {
+        return false;
+    }
+    match url.host().map(|h| h.to_string()) {
+        None => true,
+        Some(host) if host.is_empty() || host.eq_ignore_ascii_case("localhost") => true,
+        Some(_) => false,
+    }
+}
+
+fn canonical_or_clean(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn is_sensitive_or_broad_dir(dir: &Path) -> bool {
+    let dir = canonical_or_clean(dir);
+    if matches!(
+        dir.to_str(),
+        Some("/" | "/Users" | "/tmp" | "/private/tmp" | "/var" | "/private/var")
+    ) {
+        return true;
+    }
+    for prefix in ["/etc", "/private/etc", "/System", "/Library"] {
+        if dir.starts_with(canonical_or_clean(Path::new(prefix))) {
+            return true;
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let home = canonical_or_clean(&home);
+        for broad in [
+            home.clone(),
+            home.join("Downloads"),
+            home.join("Desktop"),
+            home.join("Documents"),
+        ] {
+            if dir == canonical_or_clean(&broad) {
+                return true;
+            }
+        }
+        if dir.starts_with(canonical_or_clean(&home.join("Library"))) {
+            return true;
+        }
+        if let Ok(rel) = dir.strip_prefix(&home)
+            && let Some(std::path::Component::Normal(first)) = rel.components().next()
+            && first.to_string_lossy().starts_with('.')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn file_path_allowed(allowed_root: Option<&Path>, target: &Path) -> bool {
+    let Some(root) = allowed_root else { return false };
+    if target.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return false;
+    }
+    let root = canonical_or_clean(root);
+    let target = canonical_or_clean(target);
+    target.starts_with(&root)
 }
 
 define_class!(
@@ -48,12 +122,49 @@ define_class!(
         fn web_content_terminated(&self, _view: &WKWebView) {
             self.ivars().terminated.store(true, Ordering::Release);
         }
+
+        #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
+        fn decide_policy(
+            &self,
+            _view: &WKWebView,
+            navigation_action: &WKNavigationAction,
+            decision_handler: &block2::DynBlock<dyn Fn(WKNavigationActionPolicy)>,
+        ) {
+            // SAFETY: `navigation_action` es válido durante el callback de WebKit en el hilo principal.
+            let (request, target_frame) = unsafe { (navigation_action.request(), navigation_action.targetFrame()) };
+            let is_main_frame = target_frame.as_ref().is_none_or(|frame| unsafe { frame.isMainFrame() });
+            let allow = request
+                .URL()
+                .and_then(|url| {
+                    let scheme = url.scheme()?.to_string().to_ascii_lowercase();
+                    if is_allowed_web_scheme(&scheme) {
+                        if is_main_frame
+                            && let Ok(mut guard) = self.ivars().allowed_file_root.lock()
+                        {
+                            *guard = None;
+                        }
+                        return Some(true);
+                    }
+                    if scheme == "file" {
+                        if !is_local_file_url(&url) {
+                            return Some(false);
+                        }
+                        let path = url.path()?.to_string();
+                        let guard = self.ivars().allowed_file_root.lock().ok()?;
+                        return Some(file_path_allowed(guard.as_deref(), Path::new(&path)));
+                    }
+                    Some(false)
+                })
+                .unwrap_or(false);
+            let policy = if allow { WKNavigationActionPolicy::Allow } else { WKNavigationActionPolicy::Cancel };
+            decision_handler.call((policy,));
+        }
     }
 );
 
 impl NavDelegate {
-    fn new(mtm: MainThreadMarker, terminated: Arc<AtomicBool>) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(NavIvars { terminated });
+    fn new(mtm: MainThreadMarker, terminated: Arc<AtomicBool>, allowed_file_root: Arc<Mutex<Option<PathBuf>>>) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(NavIvars { terminated, allowed_file_root });
         // SAFETY: `init` de NSObject sobre instancia recién reservada.
         unsafe { msg_send![super(this), init] }
     }
@@ -65,6 +176,7 @@ pub struct WebPage {
     view: Retained<WKWebView>,
     _delegate: Retained<NavDelegate>,
     terminated: Arc<AtomicBool>,
+    allowed_file_root: Arc<Mutex<Option<PathBuf>>>,
     /// La página está a 1× (un píxel por punto) en cualquier pantalla.
     one_x: bool,
     snapshot: Retained<WKSnapshotConfiguration>,
@@ -319,6 +431,7 @@ impl WebPage {
             // (`mtm`); los métodos privados sólo se llaman si existen, con su firma.
             unsafe {
                 let config = WKWebViewConfiguration::new(mtm);
+                config.setWebsiteDataStore(&WKWebsiteDataStore::nonPersistentDataStore(mtm));
                 // Fuera de pantalla WebKit pararía los temporizadores y las animaciones.
                 config.preferences().setInactiveSchedulingPolicy(WKInactiveSchedulingPolicy::None);
                 config.setMediaTypesRequiringUserActionForPlayback(WKAudiovisualMediaTypes::None);
@@ -333,7 +446,8 @@ impl WebPage {
                 }
                 let view = WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), rect, &config);
                 let terminated = Arc::new(AtomicBool::new(false));
-                let delegate = NavDelegate::new(mtm, terminated.clone());
+                let allowed_file_root = Arc::new(Mutex::new(None));
+                let delegate = NavDelegate::new(mtm, terminated.clone(), allowed_file_root.clone());
                 let nav_proto: &ProtocolObject<dyn WKNavigationDelegate> = ProtocolObject::from_ref(&*delegate);
                 view.setNavigationDelegate(Some(nav_proto));
                 // Fondo transparente: los overlays se componen sobre la escena.
@@ -402,7 +516,17 @@ impl WebPage {
                         on_snapshot(cg);
                     })
                 });
-                Self { window, view, _delegate: delegate, terminated, one_x: overridden, snapshot, dot, completion }
+                Self {
+                    window,
+                    view,
+                    _delegate: delegate,
+                    terminated,
+                    allowed_file_root,
+                    one_x: overridden,
+                    snapshot,
+                    dot,
+                    completion,
+                }
             }
         })
     }
@@ -412,38 +536,61 @@ impl WebPage {
         self.terminated.clone()
     }
 
-    /// Carga `url` (`file://` da acceso de lectura a su carpeta). `false` si no es válida.
+    /// Carga `url` (`file://` da acceso de lectura sólo a su subcarpeta dedicada, o al archivo si vive en una carpeta amplia). `false` si no es válida.
     pub fn load(&self, url: &str) -> bool {
         autoreleasepool(|_| {
             // SAFETY: vista válida en el hilo principal (los tipos no son Send);
             // se valida que la URL de archivo tenga ruta absoluta no vacía antes
             // de pasarla a WebKit (`fileURLWithPath:@""` devolvería nil y abortaría).
             unsafe {
-                if url.starts_with("file://") {
+                if is_file_url_prefix(url) {
                     let file = NSURL::URLWithString(&NSString::from_str(url)).or_else(|| {
-                        let raw = url.strip_prefix("file://")?;
-                        if raw.is_empty() || !std::path::Path::new(raw).is_absolute() {
+                        let raw = &url[7..];
+                        if raw.is_empty() || !Path::new(raw).is_absolute() {
                             return None;
                         }
                         Some(NSURL::fileURLWithPath_isDirectory(&NSString::from_str(raw), false))
                     });
                     let Some(file) = file else { return false };
-                    if !file.isFileURL() {
+                    if !is_local_file_url(&file) {
                         return false;
                     }
                     let Some(path) = file.path().map(|p| p.to_string()) else { return false };
-                    if path.is_empty() || !std::path::Path::new(&path).is_absolute() {
+                    let target = Path::new(&path);
+                    if path.is_empty()
+                        || !target.is_absolute()
+                        || target.components().any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
                         return false;
                     }
-                    let Some(dir) = file.URLByDeletingLastPathComponent() else { return false };
-                    if !dir.isFileURL() {
+                    let Ok(canon) = std::fs::canonicalize(target) else { return false };
+                    if !canon.is_file() {
                         return false;
                     }
-                    self.view.loadFileURL_allowingReadAccessToURL(&file, &dir);
+                    let Some(canon_str) = canon.to_str() else { return false };
+                    let canon_file = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(canon_str), false);
+                    let parent_dir = canon.parent().filter(|p| !is_sensitive_or_broad_dir(p));
+                    let (access_url, root) = match parent_dir.and_then(|p| p.to_str().map(|s| (p, s))) {
+                        Some((parent, parent_str)) => (
+                            NSURL::fileURLWithPath_isDirectory(&NSString::from_str(parent_str), true),
+                            parent.to_path_buf(),
+                        ),
+                        None => (canon_file.clone(), canon),
+                    };
+                    if let Ok(mut guard) = self.allowed_file_root.lock() {
+                        *guard = Some(root);
+                    }
+                    self.view.loadFileURL_allowingReadAccessToURL(&canon_file, &access_url);
                     true
                 } else if let Some(nsurl) = NSURL::URLWithString(&NSString::from_str(url)) {
-                    if nsurl.scheme().is_none() {
+                    let Some(scheme) = nsurl.scheme().map(|s| s.to_string().to_ascii_lowercase()) else {
                         return false;
+                    };
+                    if !is_allowed_web_scheme(&scheme) {
+                        return false;
+                    }
+                    if let Ok(mut guard) = self.allowed_file_root.lock() {
+                        *guard = None;
                     }
                     self.view.loadRequest(&NSURLRequest::requestWithURL(&nsurl));
                     true
@@ -651,5 +798,38 @@ mod tests {
             surface.unlock(objc2_io_surface::IOSurfaceLockOptions::empty(), &mut seed);
         }
         assert_ne!(print(&root), Some(blank));
+    }
+
+    #[test]
+    fn navigation_policy_helpers_restrict_schemes_and_local_roots() {
+        assert!(is_allowed_web_scheme("https"));
+        assert!(is_allowed_web_scheme("http"));
+        assert!(is_allowed_web_scheme("data"));
+        assert!(is_allowed_web_scheme("about"));
+        assert!(is_allowed_web_scheme("blob"));
+        assert!(!is_allowed_web_scheme("file"));
+        assert!(!is_allowed_web_scheme("smb"));
+        assert!(!is_allowed_web_scheme("javascript"));
+
+        assert!(is_file_url_prefix("file:///tmp/a.html"));
+        assert!(is_file_url_prefix("FILE:///tmp/a.html"));
+        assert!(!is_file_url_prefix("áááá://x"));
+        assert!(!is_file_url_prefix("https://example.com"));
+
+        assert!(is_sensitive_or_broad_dir(Path::new("/")));
+        assert!(is_sensitive_or_broad_dir(Path::new("/tmp")));
+        assert!(is_sensitive_or_broad_dir(Path::new("/etc")));
+        assert!(is_sensitive_or_broad_dir(Path::new("/System/Library")));
+        assert!(!is_sensitive_or_broad_dir(Path::new("/tmp/my-overlay")));
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            assert!(is_sensitive_or_broad_dir(&home.join("Library/Application Support/Midulive")));
+            assert!(is_sensitive_or_broad_dir(&home.join(".ssh")));
+            assert!(!is_sensitive_or_broad_dir(&home.join("Desktop/my-overlay")));
+        }
+
+        assert!(!file_path_allowed(None, Path::new("/etc/passwd")));
+        assert!(file_path_allowed(Some(Path::new("/tmp/overlay")), Path::new("/tmp/overlay/style.css")));
+        assert!(!file_path_allowed(Some(Path::new("/tmp/overlay")), Path::new("/tmp/overlay/../secret")));
+        assert!(!file_path_allowed(Some(Path::new("/tmp/overlay")), Path::new("/etc/passwd")));
     }
 }

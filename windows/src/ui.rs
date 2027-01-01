@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use std::path::PathBuf;
 use windows::{
     Win32::UI::WindowsAndMessaging::*,
-    core::{HSTRING, w},
+    core::{HSTRING, PCWSTR, w},
 };
 
 const ABOUT: i32 = 20;
@@ -57,6 +57,15 @@ struct App {
     pending: bool,
     saved: [zeroize::Zeroizing<String>; 3],
     stored_keys: [bool; 3],
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        for i in 0..3 {
+            set_key(self.win.get(KEY + i), "");
+            set_key(self.win.get(SERVER + i), "");
+        }
+    }
 }
 impl App {
     fn new() -> Result<Self> {
@@ -149,15 +158,16 @@ impl App {
             if let Err(e) = &stored {
                 set(win.get(STATUS), &format!("Credential Manager · {e}"));
             }
-            let (server, key) = stored
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| (SLOTS[i].default_server().into(), String::new()));
+            let (server, key) = stored.ok().flatten().unwrap_or_else(|| {
+                (
+                    zeroize::Zeroizing::new(SLOTS[i].default_server().into()),
+                    zeroize::Zeroizing::new(String::new()),
+                )
+            });
             set_key(win.get(SERVER + id), &server);
-            let key = zeroize::Zeroizing::new(key);
             stored_keys[i] = !key.is_empty();
             set_key(win.get(KEY + id), &key);
-            saved[i] = zeroize::Zeroizing::new(server);
+            saved[i] = server;
         }
         let folder = dirs::video_dir()
             .or_else(dirs::home_dir)
@@ -435,21 +445,19 @@ impl App {
             FILES if notification == 0 => {
                 std::fs::create_dir_all(&self.folder)?;
                 let folder = HSTRING::from(self.folder.as_os_str());
-                let opened = unsafe {
-                    windows::Win32::UI::Shell::ShellExecuteW(
-                        Some(w.hwnd),
-                        w!("open"),
-                        &folder,
-                        None,
-                        None,
-                        SW_SHOWNORMAL,
-                    )
+                let mut info = windows::Win32::UI::Shell::SHELLEXECUTEINFOW {
+                    cbSize: std::mem::size_of::<windows::Win32::UI::Shell::SHELLEXECUTEINFOW>() as u32,
+                    fMask: windows::Win32::UI::Shell::SEE_MASK_CLASSNAME,
+                    hwnd: w.hwnd,
+                    lpVerb: w!("open"),
+                    lpFile: PCWSTR(folder.as_ptr()),
+                    lpClass: w!("Folder"),
+                    nShow: SW_SHOWNORMAL.0,
+                    ..Default::default()
                 };
-                ensure!(
-                    opened.0 as usize > 32,
-                    "{}",
-                    tr("No se pudo abrir la carpeta", "Could not open folder")
-                );
+                unsafe { windows::Win32::UI::Shell::ShellExecuteExW(&mut info) }.map_err(|_| {
+                    anyhow::anyhow!(tr("No se pudo abrir la carpeta", "Could not open folder"))
+                })?;
             }
             SAVE if notification == 0 => {
                 for i in 0..3 {

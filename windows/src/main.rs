@@ -34,7 +34,7 @@ mod ui;
 fn launch() -> anyhow::Result<()> {
     // Load optional runtimes and codecs from trusted system locations.
     use windows::Win32::System::LibraryLoader::*;
-    unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS)? };
+    unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)? };
     i18n::apply(i18n::Language::System);
     let _com = mf::Apartment::new()?;
     let _media = mf::Media::start()?;

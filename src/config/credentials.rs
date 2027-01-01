@@ -15,11 +15,27 @@ struct Credentials {
     streams: Vec<StreamKey>,
 }
 
+impl Drop for Credentials {
+    fn drop(&mut self) {
+        if let Some((_, secret)) = &mut self.client {
+            zeroize::Zeroize::zeroize(secret);
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Tokens {
     id: String,
     access: String,
     refresh: String,
+}
+
+impl Drop for Tokens {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.access.zeroize();
+        self.refresh.zeroize();
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -28,6 +44,12 @@ struct StreamKey {
     platform: Platform,
     server: String,
     key: String,
+}
+
+impl Drop for StreamKey {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.key);
+    }
 }
 
 fn invalid() -> io::Error {
@@ -63,31 +85,31 @@ impl Credentials {
         .then_some(credentials)
     }
 
-    fn restore(self, config: &mut Config) -> io::Result<()> {
+    fn restore(mut self, config: &mut Config) -> io::Result<()> {
         if self.twitch.as_ref().map(|t| &t.id) != config.twitch.as_ref().map(|a| &a.user_id)
             || self.youtube.as_ref().map(|t| &t.id) != config.youtube.as_ref().map(|a| &a.channel_id)
         {
             return Err(invalid());
         }
-        if let (Some(t), Some(a)) = (self.twitch, &mut config.twitch) {
-            a.store_tokens(t.access, t.refresh);
+        if let (Some(mut t), Some(a)) = (self.twitch.take(), &mut config.twitch) {
+            a.store_tokens(std::mem::take(&mut t.access), std::mem::take(&mut t.refresh));
         }
-        if let (Some(t), Some(a)) = (self.youtube, &mut config.youtube) {
-            a.store_tokens(t.access, t.refresh);
+        if let (Some(mut t), Some(a)) = (self.youtube.take(), &mut config.youtube) {
+            a.store_tokens(std::mem::take(&mut t.access), std::mem::take(&mut t.refresh));
         }
-        if let Some((id, secret)) = self.client {
+        if let Some((id, secret)) = self.client.take() {
             if config.youtube_client.id != id {
                 return Err(invalid());
             }
             config.youtube_client.secret = secret;
         }
-        for stream in self.streams {
+        for mut stream in std::mem::take(&mut self.streams) {
             let dest = config.destinations.iter_mut().find(|d| d.id == stream.id).ok_or_else(invalid)?;
             // Un cambio de servidor en el JSON nunca redirige una clave del llavero.
             if dest.platform != stream.platform || dest.server != stream.server {
                 return Err(invalid());
             }
-            dest.key = stream.key;
+            dest.key = std::mem::take(&mut stream.key);
         }
         Ok(())
     }
@@ -112,10 +134,10 @@ pub(super) fn restore(path: &Path, config: &mut Config, id: Option<String>) -> i
     if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(invalid());
     }
-    let bytes = vault::get(&account(path, &id))?;
+    let bytes = zeroize::Zeroizing::new(vault::get(&account(path, &id))?);
     let secrets: Credentials = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
     secrets.restore(config)?;
-    Ok(Some((id, Sha256::digest(bytes).into())))
+    Ok(Some((id, Sha256::digest(&*bytes).into())))
 }
 
 /// Publica el identificador sólo después de verificar la entrada. Si falla
@@ -128,8 +150,8 @@ pub(super) fn commit_revision(
 ) -> io::Result<()> {
     let mut staged = None;
     let revision = if let Some(credentials) = Credentials::collect(config) {
-        let data = serde_json::to_vec(&credentials)?;
-        let digest: [u8; 32] = Sha256::digest(&data).into();
+        let data = zeroize::Zeroizing::new(serde_json::to_vec(&credentials)?);
+        let digest: [u8; 32] = Sha256::digest(&*data).into();
         if current.as_ref().is_some_and(|(_, old)| *old == digest) {
             current.clone()
         } else {
@@ -147,7 +169,8 @@ pub(super) fn commit_revision(
     };
     let commit = || -> io::Result<()> {
         if let Some(name) = &staged {
-            let stored: [u8; 32] = Sha256::digest(vault::get(name)?).into();
+            let readback = zeroize::Zeroizing::new(vault::get(name)?);
+            let stored: [u8; 32] = Sha256::digest(&*readback).into();
             if !revision.as_ref().is_some_and(|(_, hash)| *hash == stored) {
                 return Err(invalid());
             }

@@ -27,6 +27,7 @@ pub struct Status {
     pub destinations: usize,
     pub network_drops: u64,
     pub file_drops: u64,
+    pub error: Option<String>,
 }
 
 impl Status {
@@ -58,6 +59,10 @@ impl Status {
                 self.file_drops,
                 self.network_drops
             ));
+        }
+        if let Some(error) = &self.error {
+            let short: String = error.chars().take(120).collect();
+            line.push_str(&format!(" · {short}"));
         }
         line
     }
@@ -270,7 +275,15 @@ impl Media {
         if let Some(live) = &self.outputs.live {
             for dest in live.statuses() {
                 status.destinations += 1;
-                status.live += usize::from(dest.state() == DestState::Live);
+                match dest.state() {
+                    DestState::Live => status.live += 1,
+                    DestState::Failed(error) | DestState::Reconnecting { error, .. } => {
+                        if status.error.is_none() {
+                            status.error = Some(error);
+                        }
+                    }
+                    DestState::Connecting | DestState::Stopped => {}
+                }
                 status.network_drops += dest.dropped_frames.load(Ordering::Relaxed);
             }
         }
@@ -421,6 +434,7 @@ fn capture(
                 destinations: 0,
                 network_drops: 0,
                 file_drops: 0,
+                error: None,
             };
             if let Some(media) = media.as_ref() {
                 media.status(&mut status)?;

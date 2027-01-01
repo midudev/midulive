@@ -77,16 +77,28 @@ pub enum MouseAction {
 }
 
 /// Cliente OAuth «App de escritorio» de Google Cloud, pegado en Ajustes → Emisión.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct YouTubeClient {
+    #[serde(default)]
     pub id: String,
     #[serde(default, skip_serializing)]
     pub secret: String,
 }
 
+impl std::fmt::Debug for YouTubeClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("YouTubeClient").field("id", &self.id).finish_non_exhaustive()
+    }
+}
+
+impl Drop for YouTubeClient {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.secret);
+    }
+}
+
 /// Sesión de YouTube (OAuth de Google). Los tokens viven en el llavero.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct YouTubeAccount {
     #[serde(default)]
     pub handle: String,
@@ -96,6 +108,24 @@ pub struct YouTubeAccount {
     pub access_token: String,
     #[serde(default, skip_serializing)]
     pub refresh_token: String,
+}
+
+impl std::fmt::Debug for YouTubeAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("YouTubeAccount")
+            .field("handle", &self.handle)
+            .field("channel_id", &self.channel_id)
+            .field("title", &self.title)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for YouTubeAccount {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.access_token.zeroize();
+        self.refresh_token.zeroize();
+    }
 }
 
 /// Copia en una cuenta los tokens OAuth renovados. `false` si ya eran esos:
@@ -118,12 +148,13 @@ impl YouTubeAccount {
     /// Página de YouTube Studio donde se prepara el directo de este canal.
     pub fn live_page(&self) -> Option<String> {
         let id = self.channel_id.trim();
-        (!id.is_empty()).then(|| format!("https://studio.youtube.com/channel/{id}/livestreaming"))
+        let valid = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+        valid.then(|| format!("https://studio.youtube.com/channel/{id}/livestreaming"))
     }
 }
 
 /// Sesión de Twitch (OAuth, flujo de código de dispositivo). Los tokens viven en el llavero.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct TwitchAccount {
     pub user_id: String,
     pub login: String,
@@ -132,6 +163,24 @@ pub struct TwitchAccount {
     pub access_token: String,
     #[serde(default, skip_serializing)]
     pub refresh_token: String,
+}
+
+impl std::fmt::Debug for TwitchAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TwitchAccount")
+            .field("user_id", &self.user_id)
+            .field("login", &self.login)
+            .field("display_name", &self.display_name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for TwitchAccount {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.access_token.zeroize();
+        self.refresh_token.zeroize();
+    }
 }
 
 impl TwitchAccount {

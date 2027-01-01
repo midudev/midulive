@@ -3946,6 +3946,7 @@ dependencies = [
  "crossbeam-channel",
  "dirs 7.0.0",
  "dispatch2",
+ "flate2",
  "getrandom 0.3.4",
  "gpui-kit",
  "gpui-pre",
@@ -3970,6 +3971,7 @@ dependencies = [
  "sha2 0.11.1",
  "tempfile",
  "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]

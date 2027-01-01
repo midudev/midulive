@@ -48,6 +48,15 @@ pub enum Amf {
     Undefined,
 }
 
+#[cfg(not(any(windows, target_os = "linux")))]
+impl Drop for Amf {
+    fn drop(&mut self) {
+        if let Self::String(value) = self {
+            zeroize::Zeroize::zeroize(value);
+        }
+    }
+}
+
 impl Amf {
     pub fn str(s: &str) -> Amf {
         Amf::String(s.to_string())

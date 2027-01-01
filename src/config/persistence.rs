@@ -174,8 +174,9 @@ fn save_profile(path: &Path, config: &Config, seq: u64) -> io::Result<()> {
 }
 
 fn persist(path: &Path, config: &Config, saved: &mut Saved) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    std::fs::create_dir_all(dir)?;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     let first_write = config.first_run.is_some() && config.first_run != saved.created_by;
     credentials::commit_revision(path, config, &mut saved.revision, |keychain_id| {

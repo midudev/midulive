@@ -194,19 +194,21 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                 LRESULT(0)
             }
             WM_GETMINMAXINFO => {
-                let p = &mut *(l.0 as *mut MINMAXINFO);
-                let scale = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as i32;
-                if scale > 0 {
-                    let mut r = RECT {
-                        right: 960 * scale / 1000,
-                        bottom: 562 * scale / 1000,
-                        ..Default::default()
-                    };
-                    let _ = AdjustWindowRectEx(&mut r, WS_OVERLAPPEDWINDOW, false, Default::default());
-                    p.ptMinTrackSize = POINT {
-                        x: r.right - r.left,
-                        y: r.bottom - r.top,
-                    };
+                if l.0 != 0 {
+                    let p = &mut *(l.0 as *mut MINMAXINFO);
+                    let scale = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as i32;
+                    if scale > 0 {
+                        let mut r = RECT {
+                            right: 960 * scale / 1000,
+                            bottom: 562 * scale / 1000,
+                            ..Default::default()
+                        };
+                        let _ = AdjustWindowRectEx(&mut r, WS_OVERLAPPEDWINDOW, false, Default::default());
+                        p.ptMinTrackSize = POINT {
+                            x: r.right - r.left,
+                            y: r.bottom - r.top,
+                        };
+                    }
                 }
                 LRESULT(0)
             }

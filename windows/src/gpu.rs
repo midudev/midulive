@@ -42,7 +42,13 @@ fn shader(entry: PCSTR, profile: PCSTR) -> Result<Vec<u8>> {
             Some(&mut diagnostics),
         );
         let read = |b: ID3DBlob| {
-            std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()).to_vec()
+            let ptr = b.GetBufferPointer().cast::<u8>();
+            let len = b.GetBufferSize();
+            if ptr.is_null() || len == 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(ptr, len).to_vec()
+            }
         };
         result.with_context(|| {
             diagnostics
@@ -341,6 +347,7 @@ impl Gpu {
             };
             let mut ptr = ptr::null_mut();
             surface.GetResource(&ID3D11Texture2D::IID, &mut ptr)?;
+            ensure!(!ptr.is_null(), "Null D3D11 camera texture");
             let source = ID3D11Texture2D::from_raw(ptr);
             let mut desc = Default::default();
             source.GetDesc(&mut desc);
@@ -379,14 +386,16 @@ impl Gpu {
         }
     }
     pub fn upload(&self, slot: &mut Option<Layer>, size: (u32, u32), pixels: &[u8]) -> Result<()> {
-        ensure!(
-            pixels.len() == size.0 as usize * size.1 as usize * 4,
-            "Invalid camera buffer"
-        );
+        let expected = (size.0 as usize)
+            .checked_mul(size.1 as usize)
+            .and_then(|n| n.checked_mul(4))
+            .context("Camera frame dimensions overflow")?;
+        let pitch = size.0.checked_mul(4).context("Camera row pitch overflow")?;
+        ensure!(pixels.len() == expected, "Invalid camera buffer");
         let layer = self.layer(slot, size)?;
         unsafe {
             self.context
-                .UpdateSubresource(&layer.texture, 0, None, pixels.as_ptr().cast(), size.0 * 4, 0);
+                .UpdateSubresource(&layer.texture, 0, None, pixels.as_ptr().cast(), pitch, 0);
         }
         Ok(())
     }
@@ -790,6 +799,7 @@ impl Video {
             ensure!(!encoders.is_empty(), "No matching D3D11 encoder");
             let mut ptr = ptr::null_mut();
             MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut ptr)?;
+            ensure!(!ptr.is_null(), "Null video sample allocator");
             let pool = IMFVideoSampleAllocatorEx::from_raw(ptr);
             pool.SetDirectXManager(&manager)?;
             let options = mf::attributes()?;
@@ -850,6 +860,7 @@ impl Input {
             let surface: IMFDXGIBuffer = buffer.cast()?;
             let mut ptr = ptr::null_mut();
             surface.GetResource(&ID3D11Texture2D::IID, &mut ptr)?;
+            ensure!(!ptr.is_null(), "Null D3D11 NV12 texture");
             let texture = ID3D11Texture2D::from_raw(ptr);
             ensure!(surface.GetSubresourceIndex()? == 0, "Unexpected NV12 subresource");
             // Same bound as the allocator. Cache descriptors, never in-flight samples.

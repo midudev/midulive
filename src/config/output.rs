@@ -180,7 +180,6 @@ impl Canvas {
     }
 }
 
-#[cfg_attr(not(any(windows, target_os = "linux")), derive(Debug))]
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Destination {
     pub id: u64,
@@ -204,6 +203,31 @@ pub struct Destination {
     /// la publica ni avisa a los seguidores.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bandwidth_test: bool,
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+impl std::fmt::Debug for Destination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Destination")
+            .field("id", &self.id)
+            .field("platform", &self.platform)
+            .field("name", &self.name)
+            .field("enabled", &self.enabled)
+            .field("canvas", &self.canvas)
+            .field("enhanced", &self.enhanced)
+            .field("enhanced_vertical", &self.enhanced_vertical)
+            .field("bandwidth_test", &self.bandwidth_test)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+impl Drop for Destination {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.key.zeroize();
+        self.server.zeroize();
+    }
 }
 
 impl Destination {

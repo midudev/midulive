@@ -21,7 +21,6 @@ const FC_PUBLISH_TXN: f64 = 3.0;
 const CREATE_STREAM_TXN: f64 = 4.0;
 const PUBLISH_TXN: f64 = 5.0;
 
-#[cfg_attr(not(any(windows, target_os = "linux")), derive(Debug))]
 #[derive(Clone, PartialEq, Eq)]
 pub struct RtmpUrl {
     pub tls: bool,
@@ -29,6 +28,26 @@ pub struct RtmpUrl {
     pub port: u16,
     pub app: String,
     pub tc_url: String,
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+impl std::fmt::Debug for RtmpUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RtmpUrl")
+            .field("tls", &self.tls)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+impl Drop for RtmpUrl {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.app.zeroize();
+        self.tc_url.zeroize();
+    }
 }
 
 pub fn parse_url(server: &str) -> Result<RtmpUrl> {
@@ -108,9 +127,12 @@ impl Write for Transport {
 /// Escribe todos los tramos (como `write_all`, con escrituras vectoriales).
 /// Impone un plazo total para que una red que acepta pocos bytes cada varios
 /// segundos no mantenga el hilo bloqueado indefinidamente.
-fn write_all_vectored(w: &mut impl Write, mut bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
+fn write_all_vectored_until(
+    w: &mut impl Write,
+    mut bufs: &mut [IoSlice<'_>],
+    deadline: std::time::Instant,
+) -> io::Result<()> {
     IoSlice::advance_slices(&mut bufs, 0);
-    let deadline = std::time::Instant::now() + WRITE_DEADLINE;
     let mut retried = false;
     while !bufs.is_empty() {
         if retried && std::time::Instant::now() >= deadline {
@@ -128,6 +150,64 @@ fn write_all_vectored(w: &mut impl Write, mut bufs: &mut [IoSlice<'_>]) -> io::R
                 ));
             }
             Ok(n) => IoSlice::advance_slices(&mut bufs, n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn write_all_until(io: &mut Transport, mut buf: &[u8], deadline: std::time::Instant) -> io::Result<()> {
+    while !buf.is_empty() {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                tr("tiempo de espera agotado al enviar", "timed out while sending"),
+            ));
+        }
+        io.socket().set_write_timeout(Some(left.min(IO_TIMEOUT)))?;
+        match io.write(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    tr("no se pudo escribir el mensaje entero", "could not write the whole message"),
+                ));
+            }
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    if left.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            tr("tiempo de espera agotado al enviar", "timed out while sending"),
+        ));
+    }
+    io.socket().set_write_timeout(Some(left.min(IO_TIMEOUT)))?;
+    io.flush()
+}
+
+fn read_exact_until(io: &mut Transport, mut buf: &mut [u8], deadline: std::time::Instant) -> io::Result<()> {
+    while !buf.is_empty() {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                tr("El servidor no respondió a tiempo", "The server did not respond in time"),
+            ));
+        }
+        io.socket().set_read_timeout(Some(left.min(IO_TIMEOUT)))?;
+        match io.read(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    tr("El servidor cerró la conexión", "The server closed the connection"),
+                ));
+            }
+            Ok(n) => buf = &mut buf[n..],
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
@@ -160,15 +240,21 @@ pub struct ChunkReader {
     inbuf: Vec<u8>,
     chunk_size: usize,
     states: HashMap<u32, ChunkState>,
+    /// Un publicador sólo recibe controles/comandos pequeños del servidor.
+    publish_only: bool,
 }
 
 impl Default for ChunkReader {
     fn default() -> Self {
-        Self { inbuf: Vec::new(), chunk_size: 128, states: HashMap::new() }
+        Self { inbuf: Vec::new(), chunk_size: 128, states: HashMap::new(), publish_only: false }
     }
 }
 
 impl ChunkReader {
+    fn for_publisher() -> Self {
+        Self { publish_only: true, ..Self::default() }
+    }
+
     pub fn feed(&mut self, bytes: &[u8]) -> io::Result<Vec<Message>> {
         let mut inbuf = std::mem::take(&mut self.inbuf);
         inbuf.extend_from_slice(bytes);
@@ -180,12 +266,16 @@ impl ChunkReader {
                 if msg.type_id == 1 && msg.payload.len() >= 4 {
                     let size =
                         u32::from_be_bytes(msg.payload[..4].try_into().unwrap()) & 0x7FFF_FFFF;
-                    self.chunk_size = (size as usize).max(1);
+                    let max_chunk = if self.publish_only { 64 * 1024 } else { 4 * 1024 * 1024 };
+                    self.chunk_size = (size as usize).clamp(1, max_chunk);
                 }
                 messages.push(msg);
             }
         }
         inbuf.drain(..pos);
+        if inbuf.is_empty() && inbuf.capacity() > 64 * 1024 {
+            inbuf = Vec::new();
+        }
         self.inbuf = inbuf;
         Ok(messages)
     }
@@ -247,6 +337,9 @@ impl ChunkReader {
             ts_value = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap());
             pos += 4;
         }
+        if length == 0 && (matches!(type_id, 1..=6) || (fmt == 3 && buffered == 0)) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid empty RTMP chunk"));
+        }
         if length > 4 * 1024 * 1024 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, tr("mensaje RTMP demasiado grande", "RTMP message too large")));
         }
@@ -257,24 +350,22 @@ impl ChunkReader {
         };
         let remaining = length.saturating_sub(buffered);
         let take = remaining.min(self.chunk_size);
-        #[cfg(any(windows, target_os = "linux"))]
-        {
-            // Un publicador recibe controles breves. Acota también el total
-            // reservado por mensajes fragmentados de canales diferentes.
-            if !matches!(type_id, 8 | 9 | 22) && length > 256 * 1024 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "RTMP control too large"));
-            }
-            if buffered > 0 && prev.is_some_and(|s| length != s.length) {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "RTMP message length changed"));
-            }
-            if buffered == 0 && take < length {
-                let pending = self.states.iter()
-                    .filter(|(id, state)| **id != csid && !state.buf.is_empty())
-                    .map(|(_, state)| state.length)
-                    .sum::<usize>();
-                if pending + length > 4 * 1024 * 1024 {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "RTMP reassembly limit"));
-                }
+        // Un publicador recibe controles breves. Acota también el total
+        // reservado por mensajes fragmentados de canales diferentes.
+        if (self.publish_only || !matches!(type_id, 8 | 9 | 22)) && length > 256 * 1024 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "RTMP control too large"));
+        }
+        if buffered > 0 && prev.is_some_and(|s| length != s.length) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "RTMP message length changed"));
+        }
+        if buffered == 0 && take < length {
+            let max_pending = if self.publish_only { 512 * 1024 } else { 4 * 1024 * 1024 };
+            let pending = self.states.iter()
+                .filter(|(id, state)| **id != csid && !state.buf.is_empty())
+                .map(|(_, state)| state.length)
+                .sum::<usize>();
+            if pending + length > max_pending {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "RTMP reassembly limit"));
             }
         }
         if data.len() < pos + take {
@@ -285,7 +376,6 @@ impl ChunkReader {
 
         let state = self.states.entry(csid).or_default();
         if fmt == 0 {
-            #[cfg(any(windows, target_os = "linux"))]
             if !state.buf.is_empty() {
                 state.buf = Vec::new();
             }
@@ -403,7 +493,12 @@ impl Outgoing {
         }
     }
 
+    #[cfg(test)]
     fn write_to(&self, w: &mut impl Write) -> io::Result<()> {
+        self.write_to_until(w, std::time::Instant::now() + WRITE_DEADLINE)
+    }
+
+    fn write_to_until(&self, w: &mut impl Write, deadline: std::time::Instant) -> io::Result<()> {
         let mut slices: Vec<IoSlice<'_>> = self
             .parts
             .iter()
@@ -412,7 +507,7 @@ impl Outgoing {
                 Part::Payload(index, range) => IoSlice::new(&self.payloads[*index][range.clone()]),
             })
             .collect();
-        write_all_vectored(w, &mut slices)
+        write_all_vectored_until(w, &mut slices, deadline)
     }
 
     fn clear(&mut self) {
@@ -437,7 +532,12 @@ pub struct RtmpClient {
     pub bytes_sent: u64,
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[derive(Default)]
+struct ControlBudget {
+    ack_window_sent: bool,
+    pongs_sent: u8,
+}
+
 impl Drop for RtmpClient {
     fn drop(&mut self) {
         zeroize::Zeroize::zeroize(&mut self.key);
@@ -500,7 +600,7 @@ impl RtmpClient {
 
         let mut client = RtmpClient {
             io,
-            reader: ChunkReader::default(),
+            reader: ChunkReader::for_publisher(),
             outgoing: Outgoing::default(),
             stream_id: 0,
             key: key.to_string(),
@@ -542,6 +642,10 @@ impl RtmpClient {
     }
 
     fn handshake(&mut self) -> Result<()> {
+        self.handshake_until(std::time::Instant::now() + IO_TIMEOUT * 2)
+    }
+
+    fn handshake_until(&mut self, deadline: std::time::Instant) -> Result<()> {
         let mut c0c1 = vec![0u8; 1537];
         c0c1[0] = 3;
         // Bytes pseudoaleatorios: no tienen valor criptográfico en RTMP simple.
@@ -556,16 +660,19 @@ impl RtmpClient {
             seed ^= seed << 17;
             *byte = seed as u8;
         }
-        self.io.write_all(&c0c1)?;
-        self.io.flush()?;
-        let mut s0s1s2 = vec![0u8; 1 + 1536 + 1536];
-        self.io.read_exact(&mut s0s1s2)?;
-        if s0s1s2[0] != 3 {
-            bail!("{}", trf!("Versión RTMP no soportada: {}", "Unsupported RTMP version: {}", s0s1s2[0]));
-        }
-        self.io.write_all(&s0s1s2[1..1537])?;
-        self.io.flush()?;
-        Ok(())
+        let res = (|| -> Result<()> {
+            write_all_until(&mut self.io, &c0c1, deadline)?;
+            let mut s0s1s2 = vec![0u8; 1 + 1536 + 1536];
+            read_exact_until(&mut self.io, &mut s0s1s2, deadline)?;
+            if s0s1s2[0] != 3 {
+                bail!("{}", trf!("Versión RTMP no soportada: {}", "Unsupported RTMP version: {}", s0s1s2[0]));
+            }
+            write_all_until(&mut self.io, &s0s1s2[1..1537], deadline)?;
+            Ok(())
+        })();
+        let _ = self.io.socket().set_read_timeout(Some(IO_TIMEOUT));
+        let _ = self.io.socket().set_write_timeout(Some(IO_TIMEOUT));
+        res
     }
 
     /// Envía un mensaje de control o un comando (detrás de lo que hubiera en cola).
@@ -576,9 +683,13 @@ impl RtmpClient {
     }
 
     pub fn flush_pending(&mut self) -> io::Result<usize> {
+        self.flush_pending_until(std::time::Instant::now() + WRITE_DEADLINE)
+    }
+
+    fn flush_pending_until(&mut self, deadline: std::time::Instant) -> io::Result<usize> {
         let n = self.outgoing.len;
         if n > 0 {
-            self.outgoing.write_to(&mut self.io)?;
+            self.outgoing.write_to_until(&mut self.io, deadline)?;
             self.io.flush()?;
             self.bytes_sent += n as u64;
             self.outgoing.clear();
@@ -587,23 +698,25 @@ impl RtmpClient {
     }
 
     fn send_command(&mut self, stream_id: u32, values: &[Amf]) -> io::Result<()> {
-        #[cfg(not(any(windows, target_os = "linux")))]
-        let mut body = Vec::with_capacity(256);
-        #[cfg(any(windows, target_os = "linux"))]
-        let mut body = zeroize::Zeroizing::new(Vec::with_capacity(crate::endpoint::MAX_KEY + 1024));
+        self.send_command_until(stream_id, values, std::time::Instant::now() + WRITE_DEADLINE)
+    }
+
+    fn send_command_until(
+        &mut self,
+        stream_id: u32,
+        values: &[Amf],
+        deadline: std::time::Instant,
+    ) -> io::Result<()> {
+        const COMMAND_CAP: usize = 4096 + 1024;
+        let mut body = zeroize::Zeroizing::new(Vec::with_capacity(COMMAND_CAP));
         for v in values {
             v.encode(&mut body);
         }
-        #[cfg(any(windows, target_os = "linux"))]
-        {
-            // Comparte los bytes hasta el último envío y bórralos al liberar
-            // el paquete, incluso si se interrumpe la escritura.
-            let payload = Bytes::from_owner(body);
-            self.outgoing.push_message(3, 20, stream_id, 0, &payload, OUT_CHUNK_SIZE);
-            self.flush_pending().map(|_| ())
-        }
-        #[cfg(not(any(windows, target_os = "linux")))]
-        self.send_raw(3, 20, stream_id, 0, &body).map(|_| ())
+        // Comparte los bytes hasta el último envío y bórralos al liberar
+        // el paquete, incluso si se interrumpe la escritura.
+        let payload = Bytes::from_owner(body);
+        self.outgoing.push_message(3, 20, stream_id, 0, &payload, OUT_CHUNK_SIZE);
+        self.flush_pending_until(deadline).map(|_| ())
     }
 
     /// Añade un mensaje completo. Varios mensajes listos pueden compartir una escritura TLS/TCP.
@@ -617,7 +730,12 @@ impl RtmpClient {
         self.outgoing.len
     }
 
-    fn read_messages_blocking(&mut self) -> Result<Vec<Message>> {
+    fn read_messages_blocking_until(&mut self, deadline: std::time::Instant) -> Result<Vec<Message>> {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            bail!("{}", tr("El servidor no respondió a tiempo", "The server did not respond in time"));
+        }
+        self.io.socket().set_read_timeout(Some(left.min(IO_TIMEOUT)))?;
         let mut buf = [0u8; 4096];
         let n = match self.io.read(&mut buf) {
             Ok(0) => bail!("{}", tr("El servidor cerró la conexión", "The server closed the connection")),
@@ -636,20 +754,26 @@ impl RtmpClient {
         Ok(messages)
     }
 
-    fn handle_control(&mut self, msg: &Message) -> Result<Option<Vec<Amf>>> {
+    fn handle_control(&mut self, msg: &Message, budget: &mut ControlBudget) -> Result<Option<Vec<Amf>>> {
         match msg.type_id {
             5 if msg.payload.len() >= 4 => {
                 self.window = u32::from_be_bytes(msg.payload[..4].try_into().unwrap()).max(1);
             }
-            6 => {
-                let window = self.window.to_be_bytes();
-                self.send_raw(2, 5, 0, 0, &window)?;
+            6 if msg.payload.len() >= 5 => {
+                if !budget.ack_window_sent {
+                    budget.ack_window_sent = true;
+                    let window = self.window.to_be_bytes();
+                    self.send_raw(2, 5, 0, 0, &window)?;
+                }
             }
             4 if msg.payload.len() >= 6 && msg.payload[..2] == [0, 6] => {
-                // Ping → Pong.
-                let mut pong = vec![0, 7];
-                pong.extend_from_slice(&msg.payload[2..6]);
-                self.send_raw(2, 4, 0, 0, &pong)?;
+                // Ping → Pong (acotado por ciclo para evitar amplificación).
+                if budget.pongs_sent < 4 {
+                    budget.pongs_sent += 1;
+                    let mut pong = vec![0, 7];
+                    pong.extend_from_slice(&msg.payload[2..6]);
+                    self.send_raw(2, 4, 0, 0, &pong)?;
+                }
             }
             20 => return Ok(Some(amf_decode_all(&msg.payload))),
             17 if !msg.payload.is_empty() => return Ok(Some(amf_decode_all(&msg.payload[1..]))),
@@ -687,31 +811,63 @@ impl RtmpClient {
 
     fn wait_command(&mut self, matches: impl Fn(&[Amf]) -> Result<bool>) -> Result<Vec<Amf>> {
         let deadline = std::time::Instant::now() + IO_TIMEOUT * 2;
-        loop {
+        let mut budget = ControlBudget::default();
+        let res = loop {
             if std::time::Instant::now() >= deadline {
-                bail!("{}", tr("El servidor no respondió a tiempo", "The server did not respond in time"));
+                break Err(anyhow!("{}", tr("El servidor no respondió a tiempo", "The server did not respond in time")));
             }
+            let msgs = match self.read_messages_blocking_until(deadline) {
+                Ok(msgs) => msgs,
+                Err(e) => break Err(e),
+            };
             let mut found = None;
-            for msg in self.read_messages_blocking()? {
-                if let Some(cmd) = self.handle_control(&msg)? {
-                    let matched = matches(&cmd)?;
-                    if is_legacy_call_error(&cmd) {
-                        log::warn!("RTMP: error en releaseStream/FCPublish ignorado ({})", describe_status(&cmd));
-                        continue;
-                    }
-                    check_fatal_status(&cmd)?;
-                    if matched {
-                        found = Some(cmd);
+            let mut step_err = None;
+            for msg in msgs {
+                if std::time::Instant::now() >= deadline {
+                    step_err = Some(anyhow!("{}", tr("El servidor no respondió a tiempo", "The server did not respond in time")));
+                    break;
+                }
+                match self.handle_control(&msg, &mut budget) {
+                    Ok(Some(cmd)) => match matches(&cmd) {
+                        Ok(matched) => {
+                            if is_legacy_call_error(&cmd) {
+                                log::warn!("RTMP: error en releaseStream/FCPublish ignorado ({})", describe_status(&cmd));
+                                continue;
+                            }
+                            if let Err(e) = check_fatal_status(&cmd) {
+                                step_err = Some(e);
+                                break;
+                            }
+                            if matched {
+                                found = Some(cmd);
+                            }
+                        }
+                        Err(e) => {
+                            step_err = Some(e);
+                            break;
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(e) => {
+                        step_err = Some(e);
+                        break;
                     }
                 }
             }
-            self.acknowledge_received()?;
+            if let Some(e) = step_err {
+                break Err(e);
+            }
+            if let Err(e) = self.acknowledge_received() {
+                break Err(e.into());
+            }
             // Un ping o cambio de ventana puede venir detrás de la respuesta
             // esperada en la misma lectura TCP/TLS.
             if let Some(cmd) = found {
-                return Ok(cmd);
+                break Ok(cmd);
             }
-        }
+        };
+        let _ = self.io.socket().set_read_timeout(Some(IO_TIMEOUT));
+        res
     }
 
     /// Drena sin bloquear lo que envíe el servidor (acks, pings, errores).
@@ -760,8 +916,9 @@ impl RtmpClient {
             }
         }
         result?;
+        let mut budget = ControlBudget::default();
         for msg in pending {
-            if let Some(cmd) = self.handle_control(&msg)? {
+            if let Some(cmd) = self.handle_control(&msg, &mut budget)? {
                 check_fatal_status(&cmd)?;
             }
         }
@@ -771,19 +928,43 @@ impl RtmpClient {
 
     /// Cierre ordenado (mejor esfuerzo).
     pub fn close(mut self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
         let key = Amf::str(&self.key);
         let sid = self.stream_id;
-        let _ = self.io.socket().set_write_timeout(Some(Duration::from_secs(2)));
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() || self.io.socket().set_write_timeout(Some(left)).is_err() {
+            return;
+        }
         let sent = self
-            .flush_pending()
-            .and_then(|_| self.send_command(sid, &[Amf::str("FCUnpublish"), Amf::Number(6.0), Amf::Null, key]))
+            .flush_pending_until(deadline)
             .and_then(|_| {
-                self.send_command(sid, &[Amf::str("deleteStream"), Amf::Number(7.0), Amf::Null, Amf::Number(sid as f64)])
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "close deadline"));
+                }
+                self.io.socket().set_write_timeout(Some(left))?;
+                self.send_command_until(sid, &[Amf::str("FCUnpublish"), Amf::Number(6.0), Amf::Null, key], deadline)
+            })
+            .and_then(|_| {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "close deadline"));
+                }
+                self.io.socket().set_write_timeout(Some(left))?;
+                self.send_command_until(
+                    sid,
+                    &[Amf::str("deleteStream"), Amf::Number(7.0), Amf::Null, Amf::Number(sid as f64)],
+                    deadline,
+                )
             });
         if sent.is_err() {
             return;
         }
         if let Transport::Tls(tls) = &mut self.io {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() || tls.sock.set_write_timeout(Some(left)).is_err() {
+                return;
+            }
             tls.conn.send_close_notify();
             if tls.flush().is_err() {
                 return;
@@ -795,7 +976,7 @@ impl RtmpClient {
         // indefinidamente si el servidor mantiene abierto su lado.
         let mut socket = self.io.socket();
         if socket.shutdown(std::net::Shutdown::Write).is_ok() {
-            let until = std::time::Instant::now() + Duration::from_secs(2);
+            let until = deadline.min(std::time::Instant::now() + Duration::from_secs(2));
             let mut buf = [0; 4096];
             while let Some(left) = until.checked_duration_since(std::time::Instant::now()) {
                 if left.is_zero() || socket.set_read_timeout(Some(left)).is_err() {
@@ -869,7 +1050,6 @@ fn check_fatal_status(cmd: &[Amf]) -> Result<()> {
 mod tests {
     use super::*;
 
-    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn portable_reader_bounds_controls_and_concurrent_reassembly() {
         let mut reader = ChunkReader::default();
@@ -887,6 +1067,63 @@ mod tests {
         assert!(reader.feed(&chunk(4, 2 * 1024 * 1024)).unwrap().is_empty());
         assert!(reader.feed(&chunk(5, 2 * 1024 * 1024)).unwrap().is_empty());
         assert_eq!(reader.feed(&chunk(6, 1024)).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn publisher_reader_rejects_empty_controls_large_media_and_shrinks_inbuf() {
+        // Control de longitud 0 y fmt=3 sin datos pendientes se rechazan.
+        let mut reader = ChunkReader::for_publisher();
+        let mut empty_ctrl = Vec::new();
+        message_header(&mut empty_ctrl, 2, 6, 0, 0, 0);
+        assert_eq!(reader.feed(&empty_ctrl).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let mut reader = ChunkReader::for_publisher();
+        assert_eq!(reader.feed(&[0xC3]).unwrap_err().kind(), io::ErrorKind::InvalidData);
+
+        // Un publicador no admite mensajes de vídeo/audio > 256 KiB.
+        let mut reader = ChunkReader::for_publisher();
+        let mut big_video = Vec::new();
+        message_header(&mut big_video, 6, 9, 1, 0, 256 * 1024 + 1);
+        assert_eq!(reader.feed(&big_video).unwrap_err().kind(), io::ErrorKind::InvalidData);
+
+        // Tras vaciar un búfer grande, se libera la capacidad excedente.
+        let mut reader = ChunkReader::for_publisher();
+        let payload = vec![0xAB; 80 * 1024];
+        let mut wire = Vec::new();
+        write_chunks(&mut wire, 2, 1, 0, 0, &(64 * 1024u32).to_be_bytes(), 128);
+        write_chunks(&mut wire, 3, 20, 0, 0, &payload, 64 * 1024);
+        assert_eq!(reader.feed(&wire).unwrap().len(), 2);
+        assert!(reader.inbuf.capacity() <= 64 * 1024);
+    }
+
+    #[test]
+    fn control_responses_are_bounded_against_amplification() {
+        let (mut client, mut peer) = loopback_client();
+        let mut wire = Vec::new();
+        // Paquete type 6 malformado (< 5 bytes) ignorado; 10 válidos generan 1 respuesta.
+        write_chunks(&mut wire, 2, 6, 0, 0, &[0, 0, 0], 128);
+        for _ in 0..10 {
+            write_chunks(&mut wire, 2, 6, 0, 0, &[0, 0, 1, 0, 2], 128);
+        }
+        // 10 pings generan como mucho 4 pongs en el mismo ciclo.
+        for i in 0..10u8 {
+            write_chunks(&mut wire, 2, 4, 0, 0, &[0, 6, 0, 0, 0, i], 128);
+        }
+        peer.write_all(&wire).unwrap();
+        client.io.socket().peek(&mut [0]).unwrap();
+        client.poll_incoming().unwrap();
+        drop(client);
+        let mut reply = Vec::new();
+        peer.read_to_end(&mut reply).unwrap();
+        let msgs = ChunkReader::default().feed(&reply).unwrap();
+        assert_eq!(msgs.iter().filter(|m| m.type_id == 5).count(), 1);
+        assert_eq!(msgs.iter().filter(|m| m.type_id == 4).count(), 4);
+    }
+
+    #[test]
+    fn handshake_respects_cumulative_deadline() {
+        let (mut client, _peer) = loopback_client();
+        let err = client.handshake_until(std::time::Instant::now() + Duration::from_millis(50));
+        assert!(err.is_err());
     }
 
     fn loopback_client() -> (RtmpClient, TcpStream) {

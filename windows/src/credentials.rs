@@ -15,18 +15,30 @@ fn name(slot: usize) -> String {
 struct Credential(*mut CREDENTIALW);
 impl Drop for Credential {
     fn drop(&mut self) {
-        unsafe { CredFree(self.0.cast()) }
+        unsafe {
+            if !self.0.is_null() {
+                let cred = &*self.0;
+                if !cred.CredentialBlob.is_null()
+                    && (1..=CRED_MAX_CREDENTIAL_BLOB_SIZE).contains(&cred.CredentialBlobSize)
+                {
+                    let blob =
+                        std::slice::from_raw_parts_mut(cred.CredentialBlob, cred.CredentialBlobSize as usize);
+                    zeroize::Zeroize::zeroize(blob);
+                }
+                CredFree(self.0.cast());
+            }
+        }
     }
 }
 
-fn decode(blob: &[u8]) -> Result<(String, String)> {
+fn decode(blob: &[u8]) -> Result<(Zeroizing<String>, Zeroizing<String>)> {
     let data = std::str::from_utf8(blob)?;
     let (host, key) = data.split_once('\0').context("Invalid saved destination")?;
     crate::endpoint::validate(host, key)?;
-    Ok((host.to_owned(), key.to_owned()))
+    Ok((Zeroizing::new(host.to_owned()), Zeroizing::new(key.to_owned())))
 }
 
-pub fn read(slot: usize) -> Result<Option<(String, String)>> {
+pub fn read(slot: usize) -> Result<Option<(Zeroizing<String>, Zeroizing<String>)>> {
     unsafe {
         let mut ptr = std::ptr::null_mut();
         if let Err(e) = CredReadW(&HSTRING::from(name(slot)), CRED_TYPE_GENERIC, None, &mut ptr) {
@@ -89,8 +101,8 @@ pub fn save(slot: usize, server: &str, key: &str) -> Result<()> {
 fn malformed_saved_destinations_are_rejected_without_using_the_credential_store() -> Result<()> {
     let server = "rtmps://example.com/app";
     let (saved, key) = decode(b"rtmps://example.com/app\0fixture")?;
-    assert_eq!(saved, server);
-    assert_eq!(key, "fixture");
+    assert_eq!(saved.as_str(), server);
+    assert_eq!(key.as_str(), "fixture");
     for data in [
         b"fixture".as_slice(),
         b"rtmps://example.com/app\0fixture\0extra",

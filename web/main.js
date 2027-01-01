@@ -19,7 +19,21 @@ fetch(`https://api.github.com/repos/${REPO}/releases/latest`, { headers: { Accep
   .then((release) => {
     for (const [arch, links] of [["arm64", "[data-download]"], ["x86_64", "[data-download-intel]"]]) {
       const zip = release.assets?.find((a) => a.name.endsWith(`-macos-${arch}.zip`));
-      if (zip) for (const a of document.querySelectorAll(links)) a.href = zip.browser_download_url;
+      if (!zip?.browser_download_url) continue;
+      let downloadUrl;
+      try {
+        downloadUrl = new URL(zip.browser_download_url);
+      } catch {
+        continue;
+      }
+      if (
+        downloadUrl.protocol !== "https:" ||
+        downloadUrl.origin !== "https://github.com" ||
+        !downloadUrl.pathname.startsWith(`/${REPO}/releases/download/`)
+      ) {
+        continue;
+      }
+      for (const a of document.querySelectorAll(links)) a.href = downloadUrl.href;
     }
     const versionEl = document.querySelector("[data-version]");
     if (versionEl && release.tag_name) versionEl.textContent = release.tag_name.replace(/^v/, "");

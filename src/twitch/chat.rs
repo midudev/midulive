@@ -184,6 +184,20 @@ pub fn connect(client: Arc<Client>, login: String, events: async_channel::Sender
     handle
 }
 
+fn valid_channel(channel: &str) -> bool {
+    !channel.is_empty() && channel.len() <= 25 && channel.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn valid_token(token: &str) -> bool {
+    !token.is_empty() && !token.bytes().any(|b| b <= 0x20 || b == 0x7F)
+}
+
+fn sanitize_pong(trailing: Option<&str>) -> String {
+    let raw = trailing.unwrap_or("tmi.twitch.tv");
+    let clean: String = raw.chars().filter(|c| !c.is_control()).take(256).collect();
+    if clean.is_empty() { "tmi.twitch.tv".to_string() } else { clean }
+}
+
 fn session(
     client: &Client,
     channel: &str,
@@ -192,7 +206,13 @@ fn session(
     stop: &AtomicBool,
     waker: &Waker,
 ) -> Result<()> {
+    if !valid_channel(channel) {
+        bail!("{}", tr("Canal de Twitch no válido", "Invalid Twitch channel"));
+    }
     let (token, generation) = client.access_token();
+    if !valid_token(&token) {
+        bail!("{}", tr("Token de Twitch no válido", "Invalid Twitch token"));
+    }
     let mut stream = crate::http::tls_connect(HOST, PORT, Duration::from_secs(10))?;
     let login = format!(
         "CAP REQ :twitch.tv/tags twitch.tv/commands\r\nPASS oauth:{token}\r\nNICK {channel}\r\nJOIN #{channel}\r\n"
@@ -267,7 +287,7 @@ fn session(
             let Some(msg) = parse(&line) else { continue };
             match msg.command.as_str() {
                 "PING" => {
-                    let pong = format!("PONG :{}\r\n", msg.trailing.as_deref().unwrap_or("tmi.twitch.tv"));
+                    let pong = format!("PONG :{}\r\n", sanitize_pong(msg.trailing.as_deref()));
                     if let Err(e) = stream.write_all(pong.as_bytes()).and_then(|()| stream.flush()) {
                         action_result = Err(e.into());
                         break;
@@ -426,6 +446,9 @@ fn emotes(tag: Option<&str>, text: &str) -> Vec<(Range<usize>, String)> {
         .filter_map(|emote| emote.split_once(':'))
         .flat_map(|(id, places)| places.split(',').map(move |place| (id, place)))
         .filter_map(|(id, place)| {
+            if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
+                return None;
+            }
             let (first, last) = place.split_once('-')?;
             let (first, last) = (first.parse::<usize>().ok()?, last.parse::<usize>().ok()?);
             let range = *offsets.get(first)?..*offsets.get(last.checked_add(1)?)?;
@@ -682,6 +705,18 @@ mod tests {
     fn outgoing() {
         assert_eq!(outgoing_text("hola\r\nmundo"), "hola  mundo");
         assert_eq!(outgoing_text("/me saluda"), "\u{1}ACTION saluda\u{1}");
+    }
+
+    #[test]
+    fn rejects_irc_injection_and_bad_emote_ids() {
+        assert!(valid_channel("midudev"));
+        assert!(!valid_channel("midu\r\nPRIVMSG #x :hi"));
+        assert!(!valid_channel("midu dev"));
+        assert!(valid_token("abc123_XYZ"));
+        assert!(!valid_token("abc\r\nJOIN #evil"));
+        assert_eq!(sanitize_pong(Some("tmi.twitch.tv\r\nPRIVMSG #x :hi")), "tmi.twitch.tvPRIVMSG #x :hi");
+        assert!(emotes(Some("..:0-4/25?q=1:0-4/25%2f..:0-4/25#frag:0-4"), "Kappa").is_empty());
+        assert_eq!(emotes(Some("emotesv2_abc-1:0-4"), "Kappa").len(), 1);
     }
 }
 

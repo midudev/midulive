@@ -50,7 +50,7 @@ pub fn needs_login(error: &anyhow::Error) -> bool {
 
 // ---------- Flujo de código de dispositivo ----------
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct DeviceCode {
     pub device_code: String,
     pub user_code: String,
@@ -60,10 +60,42 @@ pub struct DeviceCode {
     pub interval: u64,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+impl std::fmt::Debug for DeviceCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceCode")
+            .field("verification_uri", &self.verification_uri)
+            .field("expires_in", &self.expires_in)
+            .field("interval", &self.interval)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for DeviceCode {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.device_code.zeroize();
+        self.user_code.zeroize();
+    }
+}
+
+#[derive(Clone, Deserialize)]
 pub struct Tokens {
     pub access_token: String,
     pub refresh_token: String,
+}
+
+impl std::fmt::Debug for Tokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tokens").finish_non_exhaustive()
+    }
+}
+
+impl Drop for Tokens {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.access_token.zeroize();
+        self.refresh_token.zeroize();
+    }
 }
 
 pub enum DevicePoll {
@@ -139,7 +171,10 @@ pub struct User {
 impl User {
     /// Editor de título y notificación del directo (ventana emergente del panel de Twitch).
     pub fn edit_stream_info_url(&self) -> String {
-        format!("https://dashboard.twitch.tv/popout/u/{}/stream-manager/edit-stream-info", self.login)
+        format!(
+            "https://dashboard.twitch.tv/popout/u/{}/stream-manager/edit-stream-info",
+            http::encode(&self.login)
+        )
     }
 }
 
@@ -191,8 +226,8 @@ impl Client {
     /// siempre devuelve un refresh token nuevo.
     pub fn refresh(&self, generation: u64) -> Result<()> {
         self.oauth.refresh(generation, |refresh| {
-            let tokens = refresh_tokens(&self.client_id, refresh)?;
-            Ok((tokens.access_token, Some(tokens.refresh_token)))
+            let mut tokens = refresh_tokens(&self.client_id, refresh)?;
+            Ok((std::mem::take(&mut tokens.access_token), Some(std::mem::take(&mut tokens.refresh_token))))
         })
     }
 

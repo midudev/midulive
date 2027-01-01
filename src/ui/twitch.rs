@@ -53,6 +53,28 @@ pub(super) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Resu
     accounts::blocking_named("twitch-api", f).await
 }
 
+fn is_trusted_image_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    host == "static-cdn.jtvnw.net"
+        || host.ends_with(".jtvnw.net")
+        || host == "yt3.ggpht.com"
+        || host.ends_with(".ggpht.com")
+        || matches!(
+            host.as_str(),
+            "yt3.googleusercontent.com"
+                | "lh3.googleusercontent.com"
+                | "lh4.googleusercontent.com"
+                | "lh5.googleusercontent.com"
+                | "lh6.googleusercontent.com"
+        )
+        || host.ends_with(".ytimg.com")
+}
+
+fn is_trusted_twitch_auth_url(url: &str) -> bool {
+    (url.starts_with("https://www.twitch.tv/") || url.starts_with("https://id.twitch.tv/"))
+        && !url.bytes().any(|b| b <= 0x20 || b == 0x7F)
+}
+
 /// Cola compartida con 2 hilos dedicados para descargar insignias, emojis y fotos sin
 /// abrir decenas de hilos del SO durante una raid. Cada uno reutiliza sus conexiones.
 pub(super) async fn download_image(url: String) -> anyhow::Result<Vec<u8>> {
@@ -69,7 +91,9 @@ pub(super) async fn download_image(url: String) -> anyhow::Result<Vec<u8>> {
                         None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
                     };
                     match job {
-                        Ok((url, reply)) => drop(reply.send_blocking(downloads.download(&url))),
+                        Ok((url, reply)) => {
+                            drop(reply.send_blocking(downloads.download_trusted(&url, is_trusted_image_host)));
+                        }
                         Err(RecvTimeoutError::Timeout) => downloads.expire(),
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
@@ -171,8 +195,12 @@ impl Twitch {
     /// Al abrir la ventana: retoma la sesión guardada, si la hay.
     pub fn start(&mut self, account: Option<TwitchAccount>, window: AnyWindowHandle, cx: &mut Context<Self>) {
         self.window = Some(window);
-        let Some(account) = account else { return };
-        let user = api::User { id: account.user_id, login: account.login, display_name: account.display_name };
+        let Some(mut account) = account else { return };
+        let user = api::User {
+            id: std::mem::take(&mut account.user_id),
+            login: std::mem::take(&mut account.login),
+            display_name: std::mem::take(&mut account.display_name),
+        };
         let Some(client_id) = twitch::client_id() else {
             // Sin Client ID no se puede usar la sesión guardada: se ofrece volver a conectar.
             self.user = Some(user);
@@ -181,7 +209,11 @@ impl Twitch {
             cx.notify();
             return;
         };
-        let client = Arc::new(api::Client::new(client_id, account.access_token, account.refresh_token));
+        let client = Arc::new(api::Client::new(
+            client_id,
+            std::mem::take(&mut account.access_token),
+            std::mem::take(&mut account.refresh_token),
+        ));
         self.begin_session(client, user, false, cx);
     }
 
@@ -792,6 +824,9 @@ async fn run_login(
 ) -> anyhow::Result<(Arc<api::Client>, api::User, String)> {
     let id = client_id.clone();
     let code = blocking(move || api::start_device_flow(&id)).await?;
+    if !is_trusted_twitch_auth_url(&code.verification_uri) {
+        bail!("{}", tr("Twitch devolvió una dirección de inicio de sesión no válida", "Twitch returned an invalid sign-in URL"));
+    }
     let still_active = this.update(cx, |this, cx| {
         if this.login_attempt != attempt {
             return false;
@@ -804,9 +839,10 @@ async fn run_login(
     if !still_active {
         bail!(tr("Cancelado", "Cancelled"));
     }
-    let deadline = Instant::now() + Duration::from_secs(code.expires_in.max(60));
+    let ttl = Duration::from_secs(code.expires_in.clamp(60, 3_600));
+    let deadline = Instant::now().checked_add(ttl).unwrap_or_else(|| Instant::now() + Duration::from_secs(3_600));
     let interval = Duration::from_secs(code.interval.clamp(1, 30));
-    let tokens = loop {
+    let mut tokens = loop {
         cx.background_executor().timer(interval).await;
         if !this.update(cx, |this, _| this.login_attempt == attempt)? {
             bail!(tr("Cancelado", "Cancelled"));
@@ -824,7 +860,11 @@ async fn run_login(
         this.login = Login::Finishing;
         cx.notify();
     })?;
-    let client = Arc::new(api::Client::new(client_id, tokens.access_token, tokens.refresh_token));
+    let client = Arc::new(api::Client::new(
+        client_id,
+        std::mem::take(&mut tokens.access_token),
+        std::mem::take(&mut tokens.refresh_token),
+    ));
     let c = client.clone();
     let (user, key) = blocking(move || {
         let user = c.user()?;

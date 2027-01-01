@@ -75,6 +75,9 @@ impl DestinationRow {
             .placeholder_text(tr("Clave de emisión", "Stream key"))
             .show_peek_icon(true)
             .build();
+        if let Some(text) = key.delegate().and_then(|d| d.downcast::<gtk::Text>().ok()) {
+            text.set_max_length(crate::endpoint::MAX_KEY as i32);
+        }
         let details = gtk::Box::new(Vertical, 6);
         details.append(&server);
         details.append(&key);
@@ -252,9 +255,10 @@ impl Studio {
         let this = self.clone();
         let settings = RefCell::new(Some(s));
         dialog.connect_response(move |dialog, response| {
+            let s = settings.take();
             dialog.close();
             if response == gtk::ResponseType::Accept
-                && let Some(s) = settings.take()
+                && let Some(s) = s
             {
                 this.begin(s);
             }
@@ -674,8 +678,13 @@ fn studio(app: &gtk::Application) -> Rc<Studio> {
 }
 
 fn open_recordings() -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
     let dir = directory(false)?;
-    std::fs::create_dir_all(&dir).context("Cannot open recordings directory")?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .context("Cannot open recordings directory")?;
     let uri = gio::File::for_path(dir).uri();
     gio::AppInfo::launch_default_for_uri(&uri, gio::AppLaunchContext::NONE)?;
     Ok(())

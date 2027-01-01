@@ -40,7 +40,7 @@ impl Input {
     }
     fn open(device: &IMMDevice, loopback: bool, channels: u16) -> Result<Self> {
         unsafe {
-            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            let client: IAudioClient = device.Activate(CLSCTX_INPROC_SERVER, None)?;
             let format = WAVEFORMATEX {
                 wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
                 nChannels: channels,

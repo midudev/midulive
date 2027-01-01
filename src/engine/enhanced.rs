@@ -42,13 +42,29 @@ pub struct TrackPlan {
 }
 
 /// Lo que hay que codificar y adónde enviarlo.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Plan {
     pub server: String,
     pub key: String,
     pub tracks: Vec<TrackPlan>,
     /// Aviso de Twitch que no impide emitir.
     pub warning: Option<String>,
+}
+
+impl std::fmt::Debug for Plan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Plan")
+            .field("server", &self.server)
+            .field("tracks", &self.tracks)
+            .field("warning", &self.warning)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Plan {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.key);
+    }
 }
 
 impl Plan {
@@ -205,12 +221,31 @@ struct Status {
     html_en_us: Option<String>,
 }
 
-#[derive(Deserialize, Debug, Default)]
-#[serde(default)]
+#[derive(Deserialize, Default)]
 struct Endpoint {
+    #[serde(default)]
     protocol: String,
+    #[serde(default)]
     url_template: String,
+    #[serde(default)]
     authentication: Option<String>,
+}
+
+impl std::fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Endpoint")
+            .field("protocol", &self.protocol)
+            .field("url_template", &self.url_template)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        if let Some(auth) = &mut self.authentication {
+            zeroize::Zeroize::zeroize(auth);
+        }
+    }
 }
 
 #[derive(Deserialize, Debug, Default)]
@@ -275,6 +310,9 @@ fn plan(config: Config, user_key: &str, canvases: &[CanvasInfo]) -> Result<Plan>
     if config.encoder_configurations.is_empty() {
         bail!("{}", tr("Twitch no ha devuelto calidades que codificar", "Twitch returned no qualities to encode"));
     }
+    if config.encoder_configurations.len() > 8 {
+        bail!("{}", tr("Demasiadas calidades", "Too many qualities"));
+    }
     // Una respuesta sin una ingesta segura vuelve al destino normal de Twitch.
     // No basta con que el campo protocol diga RTMPS.
     let (endpoint, server) = config.ingest_endpoints.iter().find_map(|endpoint| {
@@ -283,8 +321,9 @@ fn plan(config: Config, user_key: &str, canvases: &[CanvasInfo]) -> Result<Plan>
         }
         let server = endpoint.url_template.strip_suffix("/{stream_key}")?;
         let url = super::rtmp::parse_url(server).ok()?;
-        let trusted = matches!(url.host.as_str(), "live.twitch.tv" | "ingest.global-contribute.live-video.net")
-            || url.host.ends_with(".contribute.live-video.net");
+        let host = url.host.to_ascii_lowercase();
+        let trusted = matches!(host.as_str(), "live.twitch.tv" | "ingest.global-contribute.live-video.net")
+            || host.ends_with(".contribute.live-video.net");
         (trusted && url.tls && url.port == 443 && url.app == "app").then_some((endpoint, server))
     }).context(tr("Twitch no ha devuelto una ingesta segura", "Twitch returned no trusted ingest server"))?;
     let key = endpoint.authentication.as_deref().filter(|a| !a.is_empty()).unwrap_or(user_key);
@@ -318,8 +357,8 @@ fn plan(config: Config, user_key: &str, canvases: &[CanvasInfo]) -> Result<Plan>
                 )
             );
         }
-        if e.width == 0 || e.height == 0 || e.settings.bitrate == 0 {
-            bail!("{}", tr("Configuración de calidad incompleta", "Incomplete quality configuration"));
+        if e.width == 0 || e.height == 0 || e.width > 4096 || e.height > 4096 || e.settings.bitrate == 0 || e.settings.bitrate > 50_000 {
+            bail!("{}", tr("Configuración de calidad inválida", "Invalid quality configuration"));
         }
         tracks.push(TrackPlan {
             canvas: canvas.canvas,
@@ -335,9 +374,6 @@ fn plan(config: Config, user_key: &str, canvases: &[CanvasInfo]) -> Result<Plan>
             keyint_sec: e.settings.keyint_sec.clamp(1, 10),
             divisor: canvas.fps / fps,
         });
-    }
-    if tracks.len() > u8::MAX as usize {
-        bail!("{}", tr("Demasiadas calidades", "Too many qualities"));
     }
     let warning = (result == "warning").then_some(message).flatten();
     Ok(Plan { server: server.to_string(), key, tracks, warning })

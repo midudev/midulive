@@ -52,8 +52,8 @@
 	<string>Midulive captures system audio to include it in your streams.</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
-		<!-- Fuentes de navegador: overlays en http (p. ej. localhost). Sólo afecta a WebKit. -->
-		<key>NSAllowsArbitraryLoadsInWebContent</key>
+		<!-- Fuentes de navegador: overlays locales en http (localhost, LAN). -->
+		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
 </dict>

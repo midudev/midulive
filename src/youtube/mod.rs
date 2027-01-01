@@ -30,10 +30,24 @@ fn setting(var: &str, built: Option<&str>, fallback: &str) -> Option<String> {
 }
 
 /// Cliente OAuth con el que se inicia sesión.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Credentials {
     pub id: String,
     pub secret: Option<String>,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials").field("id", &self.id).finish_non_exhaustive()
+    }
+}
+
+impl Drop for Credentials {
+    fn drop(&mut self) {
+        if let Some(secret) = &mut self.secret {
+            zeroize::Zeroize::zeroize(secret);
+        }
+    }
 }
 
 /// El cliente fijado al compilar o por entorno, si lo hay.

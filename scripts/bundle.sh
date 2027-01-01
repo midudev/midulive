@@ -33,7 +33,7 @@ INSTALLED=0 OPEN=10 NOTHING=11 # resultados de install_pending
 is_open() { ps -axo command= | grep -E "^$DEST/Contents/MacOS/" >/dev/null; }
 
 notify() {
-	osascript -e "display notification \"$1\" with title \"Midulive\"" >/dev/null 2>&1 || true
+	osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title "Midulive"' -e 'end run' -- "$1" >/dev/null 2>&1 || true
 }
 
 # Todo lo que toca /Applications o dist/pending va bajo un candado: una instalación a mano y
@@ -100,7 +100,11 @@ wait_and_install() {
 }
 
 case "${1:-}" in
---locked) shift; "$@"; exit ;;
+--locked)
+	case "${2:-}" in
+	install_pending | stage_and_install) "$2"; exit ;;
+	*) echo "Acción --locked no permitida" >&2; exit 2 ;;
+	esac ;;
 --wait) wait_and_install; exit ;;
 --pending)
 	status=0

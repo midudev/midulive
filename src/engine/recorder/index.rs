@@ -19,7 +19,9 @@ impl Table {
             if self.file.is_none() {
                 self.file = Some(tempfile::tempfile()?);
             }
-            self.file.as_mut().unwrap().write_all(&self.tail)?;
+            let file = self.file.as_mut().unwrap();
+            file.seek(io::SeekFrom::End(0))?;
+            file.write_all(&self.tail)?;
             self.tail.clear();
         }
         self.tail.extend_from_slice(entry);

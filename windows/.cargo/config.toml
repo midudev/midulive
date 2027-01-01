@@ -1,3 +1,8 @@
 # The portable beta must launch on a clean Windows 11 installation.
+# /DEPENDENTLOADFLAG:0x800 (LOAD_LIBRARY_SEARCH_SYSTEM32) instructs the Windows
+# PE loader to resolve all static imports (including raw-dylib) from System32.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = [
+  "-C", "target-feature=+crt-static",
+  "-C", "link-arg=/DEPENDENTLOADFLAG:0x800",
+]

@@ -9,7 +9,7 @@
 //! momento, porque el proceso termina justo después.
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -113,13 +113,13 @@ pub fn path() -> Option<&'static Path> {
 }
 
 fn open(dir: &Path) -> std::io::Result<(PathBuf, File)> {
-    std::fs::create_dir_all(dir)?;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     let path = dir.join("midulive.log");
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() > ROTATE_BYTES) {
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() > ROTATE_BYTES) {
         let _ = std::fs::rename(&path, dir.join("midulive.old.log"));
     }
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let file = OpenOptions::new().create(true).append(true).mode(0o600).open(&path)?;
+    let file = platform::fs::open_append_nofollow(&path, true)?;
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     Ok((path, file))
 }
@@ -187,7 +187,7 @@ pub fn init() {
 pub fn flush() {
     if let Some(path) = path()
         && let Some(pending) = PENDING.get()
-        && let Ok(mut file) = OpenOptions::new().append(true).open(path)
+        && let Ok(mut file) = platform::fs::open_append_nofollow(path, false)
     {
         for line in pending.try_iter().take(QUEUE_LINES) {
             let _ = file.write_all(line.as_bytes());
@@ -203,7 +203,7 @@ fn install_panic_hook() {
         let location = info.location().map(|l| l.to_string()).unwrap_or_default();
         let _ = writeln!(std::io::stderr(), "[PANIC] {location}");
         if let Some(path) = path()
-            && let Ok(mut file) = OpenOptions::new().append(true).open(path)
+            && let Ok(mut file) = platform::fs::open_append_nofollow(path, false)
         {
             let thread = std::thread::current();
             let name = sanitize(thread.name().unwrap_or("sin nombre").into());

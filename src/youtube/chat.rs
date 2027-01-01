@@ -488,7 +488,8 @@ impl Poller {
         chat.page_token = page.next_page_token.or(chat.page_token.take());
         // Rápido si hay conversación; si no, cada vez más despacio hasta SLOW.
         chat.interval = if fresh > 0 { chat.fast } else { (chat.interval * 3 / 2).min(SLOW) };
-        chat.next = Instant::now() + chat.interval.max(page.polling_interval);
+        let wait = chat.interval.max(page.polling_interval).min(Duration::from_secs(300));
+        chat.next = Instant::now().checked_add(wait).unwrap_or_else(|| Instant::now() + SLOW);
         if std::mem::take(&mut self.errored) { Poll::Recovered } else { Poll::Continue }
     }
 

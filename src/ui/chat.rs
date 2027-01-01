@@ -759,9 +759,21 @@ fn find_link(word: &str) -> Option<(Range<usize>, String)> {
         None => (lower.as_str(), format!("https://{label}")),
     };
     let host = rest.split(['/', '?', '#']).next()?;
-    let (name, ending) = host.split(':').next()?.rsplit_once('.')?;
+    if host.contains(['@', '\\']) || host.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return None;
+    }
+    let host_only = match host.rsplit_once(':') {
+        Some((h, port)) => {
+            if port.parse::<u16>().ok().filter(|&p| p != 0).is_none() || h.contains(':') {
+                return None;
+            }
+            h
+        }
+        None => host,
+    };
+    let (name, ending) = host_only.rsplit_once('.')?;
     let valid = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '-');
-    let explicit = rest.len() != lower.len() || host.starts_with("www.");
+    let explicit = rest.len() != lower.len() || host_only.starts_with("www.");
     (name.split('.').all(valid) && valid(ending) && (explicit || LINK_ENDINGS.contains(&ending)))
         .then(|| (start..start + label.len(), url))
 }
@@ -1462,7 +1474,22 @@ mod tests {
         assert_eq!(link("(midu.dev)."), found("midu.dev", "https://midu.dev"));
         assert_eq!(link("¡www.Ejemplo.cat/Ñ!"), found("www.Ejemplo.cat/Ñ", "https://www.Ejemplo.cat/Ñ"));
         assert_eq!(link("https://es.wikipedia.org/wiki/Go_(lenguaje)"), found("https://es.wikipedia.org/wiki/Go_(lenguaje)", "https://es.wikipedia.org/wiki/Go_(lenguaje)"));
-        for word in ["hola", "hola...", "3.5", "main.rs", "ana@midu.dev", "https://", ".com", "a..com", "javascript:alert(1)", "file:///etc/hosts"] {
+        for word in [
+            "hola",
+            "hola...",
+            "3.5",
+            "main.rs",
+            "ana@midu.dev",
+            "https://midu.dev:@evil.example/phish",
+            "midu.dev:80@evil.example",
+            "https://midu.dev:0/x",
+            "https://midu.dev:abc/x",
+            "https://",
+            ".com",
+            "a..com",
+            "javascript:alert(1)",
+            "file:///etc/hosts",
+        ] {
             assert_eq!(link(word), None, "{word}");
         }
     }

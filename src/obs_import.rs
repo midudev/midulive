@@ -173,6 +173,49 @@ fn first_entry(dir: &Path, keep: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     entries.into_iter().next()
 }
 
+fn is_single_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains(['/', '\\', '\0'])
+        && matches!(Path::new(name).components().collect::<Vec<_>>().as_slice(), [std::path::Component::Normal(_)])
+}
+
+fn is_sensitive_path(path: &Path) -> bool {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    for prefix in ["/etc", "/private/etc", "/System", "/Library", "/var/db", "/private/var/db"] {
+        let p = std::fs::canonicalize(prefix).unwrap_or_else(|_| PathBuf::from(prefix));
+        if canon.starts_with(&p) {
+            return true;
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        let home = std::fs::canonicalize(&home).unwrap_or(home);
+        let lib = std::fs::canonicalize(home.join("Library")).unwrap_or_else(|_| home.join("Library"));
+        if canon.starts_with(&lib) {
+            return true;
+        }
+        if let Ok(rel) = canon.strip_prefix(&home)
+            && let Some(std::path::Component::Normal(first)) = rel.components().next()
+            && first.to_string_lossy().starts_with('.')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_text_file_bounded(path: &str) -> Option<String> {
+    use std::io::Read;
+    const MAX_TEXT_BYTES: u64 = 64 * 1024;
+    let p = Path::new(path);
+    if is_sensitive_path(p) {
+        return None;
+    }
+    let file = platform::fs::open_read_regular_nonblock(p).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_TEXT_BYTES).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// Perfil y colección de escenas activos.
 fn locate(dir: &Path) -> Result<(PathBuf, PathBuf)> {
     let global = Ini::read(&dir.join("global.ini"));
@@ -181,17 +224,26 @@ fn locate(dir: &Path) -> Result<(PathBuf, PathBuf)> {
     let basic = |key: &str| user.get("Basic", key).or_else(|| global.get("Basic", key)).map(str::to_string);
     // OBS permite mover perfiles y colecciones a otra carpeta.
     let root = |key: &str| {
-        global.get("Locations", key).map(|p| Path::new(p).join("obs-studio")).unwrap_or_else(|| dir.to_path_buf())
+        global
+            .get("Locations", key)
+            .filter(|p| {
+                let path = Path::new(p);
+                !path.components().any(|c| matches!(c, std::path::Component::ParentDir)) && !is_sensitive_path(path)
+            })
+            .map(|p| Path::new(p).join("obs-studio"))
+            .unwrap_or_else(|| dir.to_path_buf())
     };
     let profiles = root("Profiles").join("basic").join("profiles");
     let scenes = root("SceneCollections").join("basic").join("scenes");
 
     let profile = basic("ProfileDir")
+        .filter(|d| is_single_name(d))
         .map(|d| profiles.join(d))
         .filter(|p| p.join("basic.ini").is_file())
         .or_else(|| first_entry(&profiles, |p| p.join("basic.ini").is_file()))
         .with_context(|| format!("No hay perfiles de OBS en {}", profiles.display()))?;
     let collection = basic("SceneCollectionFile")
+        .filter(|f| is_single_name(f))
         .map(|f| if f.ends_with(".json") { f } else { format!("{f}.json") })
         .map(|f| scenes.join(f))
         .filter(|p| p.is_file())
@@ -723,7 +775,14 @@ impl Importer<'_> {
             "text_ft2_source" | "text_ft2_source_v2" => {
                 let from_file = s["from_file"].as_bool() == Some(true);
                 let text = if from_file {
-                    s["text_file"].as_str().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default()
+                    match s["text_file"].as_str() {
+                        Some(p) if is_sensitive_path(Path::new(p)) => {
+                            self.note(format!("«{name}»: se omitió el archivo de texto en ruta protegida"));
+                            String::new()
+                        }
+                        Some(p) => read_text_file_bounded(p).unwrap_or_default(),
+                        None => String::new(),
+                    }
                 } else {
                     s["text"].as_str().unwrap_or("").to_string()
                 };
@@ -1133,7 +1192,7 @@ pub fn cli(args: &[String]) -> i32 {
 /// ¿Hay otra instancia de Midulive (la app, no esta orden) en marcha?
 fn app_running() -> bool {
     let own = std::process::id().to_string();
-    std::process::Command::new("pgrep")
+    std::process::Command::new("/usr/bin/pgrep")
         .args(["-x", "midulive"])
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).lines().any(|pid| pid.trim() != own))

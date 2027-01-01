@@ -591,13 +591,18 @@ impl PublicationClock {
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
 impl Drop for Worker {
     fn drop(&mut self) {
         use zeroize::Zeroize;
         self.key.zeroize();
         self.server.zeroize();
     }
+}
+
+fn is_tls_cert_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| {
+        matches!(e.downcast_ref::<rustls::Error>(), Some(rustls::Error::InvalidCertificate(_)))
+    })
 }
 
 impl Worker {
@@ -608,17 +613,26 @@ impl Worker {
     fn run(self) {
         let mut attempt = 0u32;
         while !self.stopped() {
-            let error = match RtmpClient::connect(&self.server, &self.key, self.hevc) {
+            let (error, fatal) = match RtmpClient::connect(&self.server, &self.key, self.hevc) {
                 Ok(client) => {
                     attempt = 0;
                     match self.publish(client) {
                         Exit::Stopped => break,
-                        Exit::Error(error) => error,
+                        Exit::Error(error) => (error, false),
                     }
                 }
                 // `{:#}` incluye la causa (p. ej. clave incorrecta, DNS, TLS).
-                Err(error) => format!("{error:#}"),
+                Err(error) => {
+                    let fatal = is_tls_cert_error(&error);
+                    (format!("{error:#}"), fatal)
+                }
             };
+            if fatal {
+                log::error!("[{}] {error}", self.status.name);
+                self.status.set(DestState::Failed(error));
+                while self.rx.try_recv().is_ok() {}
+                break;
+            }
             // Una caída larga reintenta cada 10 s: el registro no anota todos.
             if attempt < 12 || attempt.is_multiple_of(30) {
                 log::warn!("[{}] {error} (intento {})", self.status.name, attempt + 1);

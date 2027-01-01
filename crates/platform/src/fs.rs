@@ -33,6 +33,36 @@ pub fn is_writable(path: &Path) -> bool {
     unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
 }
 
+/// Abre un archivo regular en modo append sin seguir enlaces simbólicos (`O_NOFOLLOW`),
+/// con permisos `0600` si se crea.
+pub fn open_append_nofollow(path: &Path, create: bool) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(create)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "la ruta no es un archivo regular"));
+    }
+    Ok(file)
+}
+
+/// Abre un archivo regular de sólo lectura sin bloquear (`O_NONBLOCK`) ni seguir
+/// enlaces simbólicos (`O_NOFOLLOW`), comprobando `is_file()` sobre el descriptor.
+pub fn open_read_regular_nonblock(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "la ruta no es un archivo regular"));
+    }
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

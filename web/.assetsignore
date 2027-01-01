@@ -3,3 +3,4 @@ wrangler.jsonc
 .wrangler
 cloudflare.config.ts
 .cloudflare
+.DS_Store

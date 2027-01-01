@@ -12,6 +12,14 @@ struct Session {
     generation: u64,
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.access.zeroize();
+        self.refresh.zeroize();
+    }
+}
+
 type RefreshCallback = Box<dyn Fn(String, String) + Send + Sync>;
 
 pub struct TokenStore {
@@ -59,14 +67,17 @@ impl TokenStore {
             if s.generation != generation {
                 return Ok(());
             }
-            s.refresh.clone()
+            zeroize::Zeroizing::new(s.refresh.clone())
         };
         let (access, refresh) = renew(&refresh)?;
         let (access, refresh) = {
+            use zeroize::Zeroize;
             let mut s = self.session.lock();
-            s.access = access;
+            let mut old_access = std::mem::replace(&mut s.access, access);
+            old_access.zeroize();
             if let Some(refresh) = refresh {
-                s.refresh = refresh;
+                let mut old_refresh = std::mem::replace(&mut s.refresh, refresh);
+                old_refresh.zeroize();
             }
             s.generation += 1;
             (s.access.clone(), s.refresh.clone())

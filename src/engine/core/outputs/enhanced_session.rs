@@ -169,10 +169,10 @@ impl Engine {
             Ok(plan)
         });
         let error = match built {
-            Ok(plan) => {
+            Ok(mut plan) => {
                 log::info!("Twitch Enhanced Broadcasting: {}", plan.summary());
                 *self.inner.outputs.enhanced.state.lock() =
-                    Some(EnhancedState::Active { summary: plan.summary(), warning: plan.warning });
+                    Some(EnhancedState::Active { summary: plan.summary(), warning: plan.warning.take() });
                 return;
             }
             Err(error) => {
@@ -275,7 +275,9 @@ impl Engine {
             });
         }
         let vertical_changed = sizes[ix(Canvas::Vertical)].is_some_and(|vsize| self.inner.set_vertical_size(Some(vsize)));
-        let target = Destination { server: plan.server.clone(), key: plan.key.clone(), ..dest.clone() };
+        let mut target = dest.clone();
+        target.server = plan.server.clone();
+        target.key = plan.key.clone();
         let options = BroadcastOptions {
             // Sin `fourCcList`: cada paquete multipista lleva el FourCC de su códec.
             hevc: false,

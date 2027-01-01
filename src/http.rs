@@ -39,9 +39,9 @@ impl Response {
     }
 }
 
-/// Descarga un recurso pequeño.
-pub fn download(url: &str) -> Result<Vec<u8>> {
-    downloaded(request("GET", url, &[], Body::None)?)
+/// Descarga un recurso pequeño validando el host en cada salto.
+pub fn download_trusted(url: &str, allowed: fn(&str) -> bool) -> Result<Vec<u8>> {
+    downloaded(fetch(None::<&mut Downloads>, "GET", url, &[], Body::None, MAX_RESPONSE, Some(allowed), &mut |_, _| {})?)
 }
 
 #[derive(Debug)]
@@ -96,13 +96,18 @@ struct Kept<L> {
 
 impl Downloads {
     pub fn new() -> Self {
-        Self { connect: |host, port| tls_connect(host, port, TIMEOUT), kept: Vec::new() }
+        Self { connect: |host, port| tls_connect_public(host, port, TIMEOUT), kept: Vec::new() }
     }
 }
 
 impl<L: Link> Downloads<L> {
+    #[cfg(test)]
     pub fn download(&mut self, url: &str) -> Result<Vec<u8>> {
-        downloaded(fetch(Some(self), "GET", url, &[], Body::None, MAX_RESPONSE, &mut |_, _| {})?)
+        downloaded(fetch(Some(self), "GET", url, &[], Body::None, MAX_RESPONSE, None, &mut |_, _| {})?)
+    }
+
+    pub fn download_trusted(&mut self, url: &str, allowed: fn(&str) -> bool) -> Result<Vec<u8>> {
+        downloaded(fetch(Some(self), "GET", url, &[], Body::None, MAX_RESPONSE, Some(allowed), &mut |_, _| {})?)
     }
 
     /// Cuándo caduca la primera conexión guardada, si hay alguna.
@@ -192,12 +197,58 @@ impl Link for Tls {
 
 /// Abre una conexión TLS con timeouts de lectura y escritura.
 pub fn tls_connect(host: &str, port: u16, timeout: Duration) -> Result<Tls> {
-    tls_connect_with(crate::tls::config(), host, port, timeout)
+    tls_connect_with(crate::tls::config(), host, port, timeout, false)
 }
 
-fn tls_connect_with(config: Arc<rustls::ClientConfig>, host: &str, port: u16, timeout: Duration) -> Result<Tls> {
-    let addrs: Vec<_> =
+/// Abre una conexión TLS rechazando direcciones privadas, loopback o link-local.
+fn tls_connect_public(host: &str, port: u16, timeout: Duration) -> Result<Tls> {
+    tls_connect_with(crate::tls::config(), host, port, timeout, true)
+}
+
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            let cgnat = a == 100 && (b & 0xC0) == 64;
+            let benchmark = a == 198 && (b == 18 || b == 19);
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || cgnat
+                || benchmark)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(std::net::IpAddr::V4(v4));
+            }
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local())
+        }
+    }
+}
+
+fn tls_connect_with(
+    config: Arc<rustls::ClientConfig>,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    public_only: bool,
+) -> Result<Tls> {
+    let mut addrs: Vec<_> =
         (host, port).to_socket_addrs().with_context(|| trf!("No se pudo resolver {host}", "Could not resolve {host}"))?.collect();
+    if public_only {
+        addrs.retain(|addr| is_public_ip(addr.ip()));
+        if addrs.is_empty() {
+            bail!("{}", tr("Dirección IP no permitida", "Disallowed IP address"));
+        }
+    }
     let mut last_err = None;
     let per_addr = if addrs.len() > 1 { timeout.min(Duration::from_secs(4)) } else { timeout };
     let deadline = Instant::now() + timeout;
@@ -225,16 +276,23 @@ fn tls_connect_with(config: Arc<rustls::ClientConfig>, host: &str, port: u16, ti
 
 /// `https://host[:puerto]/ruta?consulta` → (host, puerto, "/ruta?consulta").
 fn split_url(url: &str) -> Result<(&str, u16, &str)> {
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        bail!("{}", tr("URL no válida", "Invalid URL"));
+    }
     let rest = url.strip_prefix("https://").ok_or_else(|| anyhow!(tr("Sólo se admiten URLs https", "Only https URLs are supported")))?;
+    let rest = rest.split_once('#').map_or(rest, |(before, _)| before);
     let (authority, path) = match rest.find('/') {
         Some(ix) => rest.split_at(ix),
         None => (rest, "/"),
     };
+    if authority.contains(['@', '?', '#', '\\']) {
+        bail!("{}", tr("URL no válida", "Invalid URL"));
+    }
     let (host, port) = match authority.rsplit_once(':') {
         Some((host, port)) => (host, port.parse().context(tr("Puerto inválido", "Invalid port"))?),
         None => (authority, 443),
     };
-    if host.is_empty() {
+    if host.is_empty() || port == 0 {
         bail!("{}", tr("URL sin servidor", "URL without a server"));
     }
     Ok((host, port, path))
@@ -302,17 +360,22 @@ pub enum Body<'a> {
 }
 
 pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Body) -> Result<Response> {
-    fetch(None::<&mut Downloads>, method, url, headers, body, MAX_RESPONSE, &mut |_, _| {})
+    fetch(None::<&mut Downloads>, method, url, headers, body, MAX_RESPONSE, None, &mut |_, _| {})
 }
 
-/// Descarga grande (p. ej. una versión nueva de la app) de hasta `max` bytes.
-/// `progress(recibido, total)` se llama tras cada lectura del cuerpo final (el
-/// de después de las redirecciones); `total` es `None` si el servidor no lo dice.
-pub fn download_with_progress(url: &str, max: usize, progress: &mut dyn FnMut(usize, Option<usize>)) -> Result<Vec<u8>> {
-    downloaded(fetch(None::<&mut Downloads>, "GET", url, &[], Body::None, max, progress)?)
+/// Descarga grande (p. ej. una versión nueva de la app) de hasta `max` bytes,
+/// restringida a hosts permitidos en cada salto y sólo en el puerto 443.
+pub fn download_with_progress_trusted(
+    url: &str,
+    max: usize,
+    allowed: fn(&str) -> bool,
+    progress: &mut dyn FnMut(usize, Option<usize>),
+) -> Result<Vec<u8>> {
+    downloaded(fetch(None::<&mut Downloads>, "GET", url, &[], Body::None, max, Some(allowed), progress)?)
 }
 
 /// Con `reuse`, la petición (un `GET` sin cuerpo) va por las conexiones guardadas.
+#[allow(clippy::too_many_arguments)]
 fn fetch<L: Link>(
     mut reuse: Option<&mut Downloads<L>>,
     method: &str,
@@ -320,6 +383,7 @@ fn fetch<L: Link>(
     headers: &[(&str, &str)],
     body: Body,
     max: usize,
+    allowed_host: Option<fn(&str) -> bool>,
     progress: &mut dyn FnMut(usize, Option<usize>),
 ) -> Result<Response> {
     let (content_type, payload) = match body {
@@ -327,18 +391,26 @@ fn fetch<L: Link>(
         Body::Form(text) => (Some("application/x-www-form-urlencoded"), text.into_bytes()),
         Body::Json(value) => (Some("application/json"), serde_json::to_vec(value)?),
     };
-    let origin_host = split_url(url)?.0.to_string();
+    let (origin_host, origin_port, _) = split_url(url)?;
+    let origin_host = origin_host.to_string();
     let mut current_url = url.to_string();
     for _ in 0..=5 {
         let (host, port, path) = split_url(&current_url)?;
-        let same_host = host.eq_ignore_ascii_case(&origin_host);
+        if let Some(allowed) = allowed_host {
+            let allow_test_port = cfg!(test) && host.eq_ignore_ascii_case("localhost");
+            if !allowed(host) || (!allow_test_port && port != 443) {
+                bail!("{}", tr("Servidor no permitido", "Disallowed host"));
+            }
+        }
+        let same_origin = port == origin_port && host.eq_ignore_ascii_case(&origin_host);
+        let host_header = if port == 443 { host.to_string() } else { format!("{host}:{port}") };
         let mut head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Midulive/{}\r\nAccept: application/json\r\nConnection: {}\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: Midulive/{}\r\nAccept: application/json\r\nConnection: {}\r\n",
             env!("CARGO_PKG_VERSION"),
             if reuse.is_some() { "keep-alive" } else { "close" }
         );
         for (name, value) in headers {
-            if !same_host && name.eq_ignore_ascii_case("authorization") {
+            if !same_origin && name.eq_ignore_ascii_case("authorization") {
                 continue;
             }
             let clean_name: String = name.chars().filter(|c| *c != '\r' && *c != '\n').collect();
@@ -356,7 +428,11 @@ fn fetch<L: Link>(
         let received = if let Some(downloads) = reuse.as_deref_mut() {
             downloads.get(host, port, &head, max)?
         } else {
-            let mut stream = tls_connect(host, port, TIMEOUT)?;
+            let mut stream = if allowed_host.is_some() {
+                tls_connect_public(host, port, TIMEOUT)?
+            } else {
+                tls_connect(host, port, TIMEOUT)?
+            };
             stream.write_all(head.as_bytes())?;
             stream.write_all(&payload)?;
             stream.flush()?;
@@ -366,7 +442,9 @@ fn fetch<L: Link>(
             && matches!(received.response.status, 301 | 302 | 303 | 307 | 308)
             && let Some(loc) = received.location
         {
-            current_url = if loc.starts_with('/') {
+            current_url = if loc.starts_with("//") {
+                format!("https:{loc}")
+            } else if loc.starts_with('/') {
                 if port == 443 { format!("https://{host}{loc}") } else { format!("https://{host}:{port}{loc}") }
             } else {
                 loc
@@ -456,20 +534,33 @@ fn parse_head(buf: &[u8]) -> Result<Option<Head>> {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| anyhow!(trf!("Respuesta HTTP no válida: {status_line}", "Invalid HTTP response: {status_line}")))?;
-    let (mut content_length, mut chunked, mut location) = (None, false, None);
+    let (mut content_length, mut has_te, mut chunked, mut location) = (None, false, false, None);
     let mut keep_alive = status_line.starts_with("HTTP/1.1 ");
     for line in lines {
         let Some((name, value)) = line.split_once(':') else { continue };
         let value = value.trim();
         if name.eq_ignore_ascii_case("content-length") {
-            content_length = Some(value.parse().context(tr("Content-Length inválido", "Invalid Content-Length"))?);
+            let parsed: usize = value.parse().context(tr("Content-Length inválido", "Invalid Content-Length"))?;
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                bail!("{}", tr("Content-Length conflictivo", "Conflicting Content-Length"));
+            }
+            content_length = Some(parsed);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            chunked = value.to_ascii_lowercase().contains("chunked");
+            has_te = true;
+            chunked |= value.to_ascii_lowercase().contains("chunked");
         } else if name.eq_ignore_ascii_case("location") && !value.is_empty() {
+            if value.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+                bail!("{}", tr("Cabecera Location no válida", "Invalid Location header"));
+            }
             location = Some(value.to_string());
         } else if name.eq_ignore_ascii_case("connection") && value.to_ascii_lowercase().contains("close") {
             keep_alive = false;
         }
+    }
+    if has_te && (!chunked || content_length.is_some()) {
+        bail!("{}", tr("Cabeceras HTTP ambiguas", "Ambiguous HTTP framing headers"));
     }
     Ok(Some(Head { status, body_start: end + 4, content_length, chunked, location, keep_alive }))
 }
@@ -578,7 +669,35 @@ mod tests {
     fn splits_urls() {
         assert_eq!(split_url("https://api.twitch.tv/helix/users?id=1").unwrap(), ("api.twitch.tv", 443, "/helix/users?id=1"));
         assert_eq!(split_url("https://localhost:8443").unwrap(), ("localhost", 8443, "/"));
+        assert_eq!(split_url("https://api.twitch.tv/a#frag").unwrap(), ("api.twitch.tv", 443, "/a"));
         assert!(split_url("http://api.twitch.tv/").is_err());
+        assert!(split_url("https://api.twitch.tv/a\r\nX-Injected: 1").is_err());
+        assert!(split_url("https://api.twitch.tv/a b").is_err());
+        assert!(split_url("https://user@api.twitch.tv/a").is_err());
+        assert!(split_url("https://api.twitch.tv:0/a").is_err());
+    }
+
+    #[test]
+    fn rejects_control_chars_in_location() {
+        let raw = b"HTTP/1.1 302 Found\r\nLocation: /ok bad\r\nContent-Length: 0\r\n\r\n";
+        assert!(parse_head(raw).is_err());
+    }
+
+    #[test]
+    fn rejects_ambiguous_framing_and_non_public_ips() {
+        assert!(parse_head(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\n").is_err());
+        assert!(parse_head(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n").is_err());
+        assert!(parse_head(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n").is_err());
+        assert!(parse_head(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\n").is_ok());
+
+        use std::net::IpAddr;
+        assert!(is_public_ip("1.1.1.1".parse::<IpAddr>().unwrap()));
+        assert!(!is_public_ip("127.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(!is_public_ip("10.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(!is_public_ip("169.254.169.254".parse::<IpAddr>().unwrap()));
+        assert!(!is_public_ip("100.64.0.1".parse::<IpAddr>().unwrap()));
+        assert!(!is_public_ip("::1".parse::<IpAddr>().unwrap()));
+        assert!(!is_public_ip("::ffff:127.0.0.1".parse::<IpAddr>().unwrap()));
     }
 
     #[test]
@@ -792,6 +911,66 @@ mod reuse_tests {
         assert_eq!(downloads.kept.iter().map(|k| k.port).collect::<Vec<_>>(), [c]);
     }
 
+    #[test]
+    fn download_trusted_blocks_disallowed_initial_and_redirect_hosts() {
+        let (port, _) = serve(&[&[
+            "HTTP/1.1 302 Found\r\nLocation: https://evil.example/img.png\r\nContent-Length: 0\r\n\r\n",
+        ]]);
+        let mut downloads = plain();
+        assert!(downloads.download_trusted("https://evil.example/x.png", |h| h == "localhost").is_err());
+        assert!(
+            downloads
+                .download_trusted(&format!("https://localhost:{port}/start"), |h| h == "localhost")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn cross_port_redirect_strips_authorization_header() {
+        let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_b = listener_b.local_addr().unwrap().port();
+        let listener_a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_a = listener_a.local_addr().unwrap().port();
+        let seen_b = Arc::new(Mutex::new(String::new()));
+        let seen_b_t = seen_b.clone();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener_a.accept().unwrap();
+            let _ = read_request(&mut s);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: https://localhost:{port_b}/next\r\nContent-Length: 0\r\n\r\n"
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+        });
+        std::thread::spawn(move || {
+            let (mut s, _) = listener_b.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") {
+                if s.read(&mut byte).unwrap() == 0 {
+                    break;
+                }
+                head.push(byte[0]);
+            }
+            *seen_b_t.lock().unwrap() = String::from_utf8_lossy(&head).into_owned();
+            s.write_all(OK.as_bytes()).unwrap();
+        });
+        let mut downloads = plain();
+        let resp = fetch(
+            Some(&mut downloads),
+            "GET",
+            &format!("https://localhost:{port_a}/start"),
+            &[("Authorization", "Bearer secret-token")],
+            Body::None,
+            MAX_RESPONSE,
+            None,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(resp.body, b"foto");
+        let head_b = seen_b.lock().unwrap();
+        assert!(!head_b.to_ascii_lowercase().contains("authorization"), "leaked auth across ports: {head_b}");
+    }
+
     /// Certificado de usar y tirar para «localhost».
     fn certificate() -> (rustls::pki_types::CertificateDer<'static>, rustls::pki_types::PrivateKeyDer<'static>) {
         use rustls::pki_types::pem::PemObject;
@@ -844,7 +1023,7 @@ mod reuse_tests {
             served
         });
         let mut downloads = Downloads {
-            connect: |_, port| tls_connect_with(CLIENT.get().unwrap().clone(), "localhost", port, TIMEOUT),
+            connect: |_, port| tls_connect_with(CLIENT.get().unwrap().clone(), "localhost", port, TIMEOUT, false),
             kept: Vec::new(),
         };
         for n in 0..7 {
@@ -876,7 +1055,11 @@ mod network_tests {
         println!("helix: {} {}", r.status, r.error_message());
         assert_eq!(r.status, 401);
         // Insignia «broadcaster» del CDN de Twitch.
-        let png = download("https://static-cdn.jtvnw.net/badges/v1/5527c58c-fb7d-422d-b71b-f309dcb85cc1/2").unwrap();
+        let png = download_trusted(
+            "https://static-cdn.jtvnw.net/badges/v1/5527c58c-fb7d-422d-b71b-f309dcb85cc1/2",
+            |h| h == "static-cdn.jtvnw.net",
+        )
+        .unwrap();
         println!("badge: {} bytes", png.len());
         assert!(png.starts_with(b"\x89PNG"));
     }

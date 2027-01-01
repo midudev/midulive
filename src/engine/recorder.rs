@@ -110,13 +110,11 @@ impl Recorder {
         request_keyframe: super::video_encoder::KeyframeRequester,
         workers: &OutputWorkers,
     ) -> Result<(Self, Recording)> {
-        std::fs::create_dir_all(dir).with_context(|| trf!("No se pudo crear la carpeta {dir}", "Could not create the folder {dir}"))?;
+        create_recording_dir(dir).with_context(|| trf!("No se pudo crear la carpeta {dir}", "Could not create the folder {dir}"))?;
         let dir_path = Path::new(dir);
         check_free_space(dir_path)?;
         #[cfg(target_os = "macos")]
-        let path = unique_path(dir_path, "mp4");
-        #[cfg(target_os = "macos")]
-        let file = File::create(&path).with_context(|| trf!("No se pudo crear {}", "Could not create {}", path.display()))?;
+        let (file, path) = create_unique_mp4(dir_path)?;
         #[cfg(any(windows, target_os = "linux"))]
         let (file, path) = crate::files::create_mp4(dir_path)?;
         Self::start_file(file, path, info, headers, request_keyframe, workers, RECORD_QUEUE_CAPACITY)
@@ -131,7 +129,10 @@ impl Recorder {
         workers: &OutputWorkers,
         capacity: usize,
     ) -> Result<(Self, Recording)> {
+        #[cfg(not(unix))]
         let space_dir = path.parent().context("MP4 sin carpeta")?.to_owned();
+        #[cfg(unix)]
+        let _ = path.parent().context("MP4 sin carpeta")?;
         let writer = BufWriter::with_capacity(1 << 20, file);
         let mut container = Mp4Writer::new(writer, &info)?;
         let (tx, rx) = bounded::<MediaPacket>(capacity);
@@ -199,6 +200,9 @@ impl Recorder {
                             // escritura hasta llenar el búfer de 1 MiB.
                             container.flush_data()?;
                             check_output(container.w.get_ref())?;
+                            #[cfg(unix)]
+                            check_free_space_file(container.w.get_ref())?;
+                            #[cfg(not(unix))]
                             check_free_space(&space_dir)?;
                         }
                         Ok(())
@@ -353,13 +357,19 @@ fn check_output(file: &File) -> std::io::Result<()> {
 #[cfg(windows)]
 use crate::disk::check_output;
 
-fn check_free_space(dir: &Path) -> std::io::Result<()> {
+fn create_recording_dir(dir: &str) -> std::io::Result<()> {
     #[cfg(unix)]
-    let Ok(stats) = rustix::fs::statvfs(dir) else { return Ok(()) };
-    #[cfg(unix)]
-    let free = stats.f_bavail.saturating_mul(stats.f_frsize);
-    #[cfg(windows)]
-    let free = crate::disk::free_bytes(dir)?;
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+fn check_free_bytes(free: u64) -> std::io::Result<()> {
     if free < MIN_FREE_BYTES {
         let gb = free as f64 / 1e9;
         return Err(std::io::Error::other(trf!(
@@ -370,16 +380,53 @@ fn check_free_space(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-fn unique_path(dir: &Path, ext: &str) -> PathBuf {
-    let stamp = local_timestamp();
-    let mut path = dir.join(format!("Midulive {stamp}.{ext}"));
-    let mut n = 2;
-    while path.exists() {
-        path = dir.join(format!("Midulive {stamp} ({n}).{ext}"));
-        n += 1;
+#[cfg(unix)]
+fn check_free_space_file(file: &File) -> std::io::Result<()> {
+    match rustix::fs::fstatvfs(file) {
+        Ok(stats) => check_free_bytes(stats.f_bavail.saturating_mul(stats.f_frsize)),
+        Err(e) if matches!(e, rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => Ok(()),
+        Err(e) => {
+            log::warn!("No se pudo comprobar el espacio libre del archivo de grabación: {e}");
+            Ok(())
+        }
     }
-    path
+}
+
+fn check_free_space(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        match rustix::fs::statvfs(dir) {
+            Ok(stats) => check_free_bytes(stats.f_bavail.saturating_mul(stats.f_frsize)),
+            Err(e) if matches!(e, rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => Ok(()),
+            Err(e) => {
+                log::warn!("No se pudo comprobar el espacio libre en {}: {e}", dir.display());
+                Ok(())
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let free = crate::disk::free_bytes(dir)?;
+        check_free_bytes(free)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn create_unique_mp4(dir: &Path) -> Result<(File, PathBuf)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let stamp = local_timestamp();
+    for n in 1..=10_000u32 {
+        let name = if n == 1 { format!("Midulive {stamp}.mp4") } else { format!("Midulive {stamp} ({n}).mp4") };
+        let path = dir.join(name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+            Ok(file) => return Ok((file, path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| trf!("No se pudo crear {}", "Could not create {}", path.display()));
+            }
+        }
+    }
+    anyhow::bail!("{}", tr("Demasiadas grabaciones con el mismo nombre", "Too many recordings with the same name"))
 }
 
 #[cfg(target_os = "macos")]

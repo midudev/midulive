@@ -86,17 +86,25 @@ impl YouTube {
     /// Al abrir la ventana: retoma la sesión guardada, si la hay.
     pub fn start(&mut self, account: Option<YouTubeAccount>, window: AnyWindowHandle, cx: &mut Context<Self>) {
         self.window = Some(window);
-        let Some(account) = account else { return };
-        let channel = api::Channel { handle: account.handle, id: account.channel_id, title: account.title };
-        let Some(credentials) = self.credentials(cx) else {
+        let Some(mut account) = account else { return };
+        let channel = api::Channel {
+            handle: std::mem::take(&mut account.handle),
+            id: std::mem::take(&mut account.channel_id),
+            title: std::mem::take(&mut account.title),
+        };
+        let Some(mut credentials) = self.credentials(cx) else {
             self.channel = Some(channel);
             self.expired = true;
             self.status = Status::Error(tr("falta el Client ID de YouTube", "YouTube Client ID missing").into());
             cx.notify();
             return;
         };
-        let client =
-            Arc::new(api::Client::new(credentials.id, credentials.secret, account.access_token, account.refresh_token));
+        let client = Arc::new(api::Client::new(
+            std::mem::take(&mut credentials.id),
+            credentials.secret.take(),
+            std::mem::take(&mut account.access_token),
+            std::mem::take(&mut account.refresh_token),
+        ));
         self.begin_session(client, channel, false, cx);
     }
 
@@ -158,11 +166,13 @@ impl YouTube {
     // ----- inicio de sesión -----
 
     pub fn begin_login(&mut self, cx: &mut Context<Self>) {
-        let Some(youtube::Credentials { id: client_id, secret: client_secret }) = self.credentials(cx) else {
+        let Some(mut credentials) = self.credentials(cx) else {
             self.login = Login::Failed(tr("Falta el Client ID de YouTube.", "YouTube Client ID missing.").into());
             cx.notify();
             return;
         };
+        let client_id = std::mem::take(&mut credentials.id);
+        let client_secret = credentials.secret.take();
         let auth = match api::Authorization::start(&client_id) {
             Ok(auth) => auth,
             Err(e) => {
@@ -186,7 +196,7 @@ impl YouTube {
             let id = client_id.clone();
             let flag = cancel.clone();
             let tokens = blocking(move || auth.finish(&id, secret.as_deref(), &flag)).await;
-            let tokens = match tokens {
+            let mut tokens = match tokens {
                 Ok(tokens) => tokens,
                 Err(e) => {
                     this.update(cx, |this, cx| {
@@ -215,8 +225,8 @@ impl YouTube {
             let client = Arc::new(api::Client::new(
                 client_id,
                 client_secret,
-                tokens.access_token,
-                tokens.refresh_token,
+                std::mem::take(&mut tokens.access_token),
+                std::mem::take(&mut tokens.refresh_token),
             ));
             let c = client.clone();
             // Sin clave (canal sin emisiones activadas) la cuenta se conecta igual.
@@ -508,7 +518,7 @@ fn to_message(m: yt_chat::Message, channel: Option<&api::Channel>) -> combined::
 ///
 /// Una clave ya puesta no se toca: es la que decide a qué directo programado va
 /// la señal, y la de la cuenta puede ser la de otro (p. ej. el vertical).
-fn apply_ingest(m: &mut MainView, ingest: api::Ingest, enable: bool) -> bool {
+fn apply_ingest(m: &mut MainView, mut ingest: api::Ingest, enable: bool) -> bool {
     let primary = m.config.primary_destination(Platform::YouTube).map(|d| d.id);
     let ix = match m.config.destinations.iter().position(|d| Some(d.id) == primary) {
         Some(ix) => ix,
@@ -526,8 +536,8 @@ fn apply_ingest(m: &mut MainView, ingest: api::Ingest, enable: bool) -> bool {
     let enable = enable && (fill || dest.is_configured());
     let changed = fill || (enable && !dest.enabled);
     if fill {
-        dest.server = ingest.server;
-        dest.key = ingest.key;
+        dest.server = std::mem::take(&mut ingest.server);
+        dest.key = std::mem::take(&mut ingest.key);
     }
     if enable {
         dest.enabled = true;
