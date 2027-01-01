@@ -22,6 +22,14 @@ pub enum Encoder {
     Nvidia,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VideoPath {
+    Queued,
+    Composited,
+    #[cfg(test)]
+    Serial,
+}
+
 pub struct Settings {
     pub source: Source,
     pub overlay: bool,
@@ -39,7 +47,9 @@ pub struct Settings {
     #[cfg(test)]
     pub offline: bool,
     #[cfg(test)]
-    pub single_layer_compositor: bool,
+    pub path: VideoPath,
+    #[cfg(test)]
+    pub simulate_desktop: bool,
 }
 
 impl Default for Settings {
@@ -61,7 +71,9 @@ impl Default for Settings {
             #[cfg(test)]
             offline: false,
             #[cfg(test)]
-            single_layer_compositor: false,
+            path: VideoPath::Queued,
+            #[cfg(test)]
+            simulate_desktop: false,
         }
     }
 }
@@ -119,6 +131,16 @@ impl Settings {
 
     pub fn recording_or_live(&self) -> bool {
         self.directory.is_some() || !self.destinations.is_empty()
+    }
+
+    pub fn video_path(&self) -> VideoPath {
+        if self.overlay {
+            return VideoPath::Composited;
+        }
+        #[cfg(test)]
+        return self.path;
+        #[cfg(not(test))]
+        VideoPath::Queued
     }
 
     pub fn realtime(&self) -> bool {

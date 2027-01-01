@@ -138,30 +138,38 @@ fn compare_single_source_paths() -> Result<()> {
     };
     gst::init()?;
     let dir = tempfile::tempdir()?;
-    for (number, compositor) in [false, true, true, false, false, true, true, false]
-        .into_iter()
-        .enumerate()
-    {
-        let mut s = synthetic(dir.path());
-        s.single_layer_compositor = compositor;
-        s.height = 1080;
-        s.seconds = Some(if number < 2 { 1 } else { 6 });
-        s.offline = true;
-        let expected = u64::from(s.seconds.unwrap()) * 60;
-        let start = Instant::now();
-        let used = cpu();
-        let report = session::run(s, Arc::default(), |_| {}, None)?;
-        let elapsed = start.elapsed();
-        assert_eq!(report.frames, expected);
-        let recording = report.recording.unwrap();
-        assert_eq!(recording.dropped_packets(), 0);
-        println!(
-            "1080p60 · compositor {compositor} · {expected} frames · {} ms · {} CPU ms · {} bytes",
-            elapsed.as_millis(),
-            (cpu() - used).as_millis(),
-            std::fs::metadata(&recording.path)?.len()
-        );
-        std::fs::remove_file(recording.path)?;
+    use crate::settings::VideoPath::{Composited, Queued, Serial};
+    // First pass warms each path. Rotate their order for each of the
+    // three measured rounds and change only the scheduling boundary.
+    for desktop in [false, true] {
+        let format = if desktop { "BGRx" } else { "NV12" };
+        let mut order = [Serial, Queued, Composited];
+        for round in 0..4 {
+            for path in order {
+                let mut s = synthetic(dir.path());
+                s.path = path;
+                s.simulate_desktop = desktop;
+                s.height = 1080;
+                s.seconds = Some(if round == 0 { 1 } else { 6 });
+                s.offline = true;
+                let expected = u64::from(s.seconds.unwrap()) * 60;
+                let start = Instant::now();
+                let used = cpu();
+                let report = session::run(s, Arc::default(), |_| {}, None)?;
+                let elapsed = start.elapsed();
+                assert_eq!(report.frames, expected);
+                let recording = report.recording.unwrap();
+                assert_eq!(recording.dropped_packets(), 0);
+                println!(
+                    "1080p60 · {format} · {path:?} · {expected} frames · {} ms · {} CPU ms · {} bytes",
+                    elapsed.as_millis(),
+                    (cpu() - used).as_millis(),
+                    std::fs::metadata(&recording.path)?.len()
+                );
+                std::fs::remove_file(recording.path)?;
+            }
+            order.rotate_left(1);
+        }
     }
     Ok(())
 }

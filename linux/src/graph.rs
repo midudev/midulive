@@ -2,7 +2,7 @@
 //! downscaled preview cross the application boundary.
 use crate::{
     portal::Grant,
-    settings::{Encoder, Settings, Source},
+    settings::{Encoder, Settings, Source, VideoPath},
 };
 use anyhow::{Context, Result, bail, ensure};
 use gst::prelude::*;
@@ -86,9 +86,19 @@ impl Encoder {
         let mode = match self {
             Self::Nvidia => format!("gop-size={gop} bframes=0 zerolatency=true rc-mode=cbr"),
             Self::Va => format!("key-int-max={gop} b-frames=0 rate-control=cbr"),
-            Self::Cpu => format!(
-                "key-int-max={gop} bframes=0 tune=zerolatency speed-preset=superfast byte-stream=true"
-            ),
+            Self::Cpu => {
+                // Zero-latency x264 uses slices per frame. Additional slices
+                // beyond eight cost CPU and bits at our maximum of 1080p.
+                // Keep x264's own selection for smaller or constrained hosts.
+                let threads = if std::thread::available_parallelism().is_ok_and(|n| n.get() > 8) {
+                    8
+                } else {
+                    0
+                };
+                format!(
+                    "key-int-max={gop} bframes=0 tune=zerolatency speed-preset=superfast byte-stream=true threads={threads}"
+                )
+            }
             Self::Auto => unreachable!(),
         };
         format!("{} name=encoder bitrate={} {mode}", self.plugin(), s.kbps)
@@ -136,16 +146,6 @@ fn audio(s: &Settings) -> String {
     )
 }
 
-fn single_layer_compositor(s: &Settings) -> bool {
-    #[cfg(test)]
-    return s.single_layer_compositor;
-    #[cfg(not(test))]
-    {
-        let _ = s;
-        false
-    }
-}
-
 fn video(s: &Settings) -> String {
     let info = s.info();
     // A standalone preview doesn't need an encoder-sized canvas or a YUV
@@ -170,10 +170,16 @@ fn video(s: &Settings) -> String {
                 .filter(|_| !s.mic && !s.system)
                 .map(|sec| format!("num-buffers={}", sec * fps))
                 .unwrap_or_default();
-            format!(
-                "videotestsrc pattern=ball is-live={} {limit} ! {caps}",
-                s.realtime()
-            )
+            let source = format!("videotestsrc pattern=ball is-live={} {limit}", s.realtime());
+            #[cfg(test)]
+            let source = if s.simulate_desktop {
+                format!(
+                    "{source} ! video/x-raw,format=BGRx,width={w},height={h},framerate={fps}/1 ! videoconvertscale n-threads=2"
+                )
+            } else {
+                source
+            };
+            format!("{source} ! {caps}")
         }
         Source::X11 => format!(
             "ximagesrc name=screen use-damage=true ! video/x-raw,framerate={fps}/1 ! {LATEST} ! videoconvertscale n-threads=2 ! {caps}"
@@ -188,7 +194,7 @@ fn video(s: &Settings) -> String {
         ),
     };
     // Avoid a second full-frame pass entirely when there is no overlay.
-    if !s.overlay && !single_layer_compositor(s) {
+    if s.video_path() != VideoPath::Composited {
         return main;
     }
     let overlay = if s.overlay {
@@ -220,11 +226,7 @@ fn description(s: &Settings, encoder: Option<Encoder>, preview: bool) -> String 
     };
     let preview_path = if preview {
         format!("tee name=split split. ! {LATEST} ! {PREVIEW} split. ! {NEXT} !")
-    } else if encoder == Encoder::Cpu
-        && !s.overlay
-        && s.source != Source::Portal
-        && !single_layer_compositor(s)
-    {
+    } else if encoder == Encoder::Cpu && s.source != Source::Portal && s.video_path() == VideoPath::Queued {
         // The compositor normally supplies a scheduling boundary. Without
         // one, conversion of frame N+1 would wait for H.264 of frame N.
         format!("{NEXT} !")
