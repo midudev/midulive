@@ -361,26 +361,31 @@ impl Gpu {
     }
     pub fn compose(&self, screen: Option<&Layer>, camera: Option<&Layer>, corner: usize) -> Result<()> {
         let (w, h) = (self.format.width as f32, self.format.height as f32);
-        unsafe {
-            self.context
-                .ClearRenderTargetView(&self.target, &[0.018, 0.022, 0.035, 1.]);
-        }
-        if let Some(layer) = screen {
-            self.draw(layer, &self.target, fit(layer.size, w, h), &self.copy);
-        }
-        if let Some(layer) = camera {
-            let mut rect = fit(layer.size, w, h);
-            if screen.is_some() {
-                rect.Width *= 0.26;
-                rect.Height *= 0.26;
-                let gap = h * 0.035;
-                rect.TopLeftX = if corner.is_multiple_of(2) {
-                    w - rect.Width - gap
-                } else {
-                    gap
-                };
-                rect.TopLeftY = if corner < 2 { h - rect.Height - gap } else { gap };
+        // A display matching the canvas needs neither a clear nor a resize pass.
+        // Single-camera mode can take the same path for a matching BGRA source.
+        let primary = screen.or(camera);
+        if let Some(layer) = primary.filter(|l| l.size == self.canvas.size && l.format == BGRA) {
+            unsafe { self.context.CopyResource(&self.canvas.texture, &layer.texture) };
+        } else {
+            unsafe {
+                self.context
+                    .ClearRenderTargetView(&self.target, &[0.018, 0.022, 0.035, 1.]);
             }
+            if let Some(layer) = primary {
+                self.draw(layer, &self.target, fit(layer.size, w, h), &self.copy);
+            }
+        }
+        if let (Some(_), Some(layer)) = (screen, camera) {
+            let mut rect = fit(layer.size, w, h);
+            rect.Width *= 0.26;
+            rect.Height *= 0.26;
+            let gap = h * 0.035;
+            rect.TopLeftX = if corner.is_multiple_of(2) {
+                w - rect.Width - gap
+            } else {
+                gap
+            };
+            rect.TopLeftY = if corner < 2 { h - rect.Height - gap } else { gap };
             self.draw(layer, &self.target, rect, &self.copy);
         }
         if let Some(swap) = &self.preview {
@@ -618,6 +623,55 @@ fn camera_dxgi_sample_is_copied_and_cropped_on_device() -> Result<()> {
             assert_eq!(actual, &pixels[row * 16..row * 16 + 8]);
         }
         gpu.context.Unmap(&stage, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn nv12_planes_match_bt709_studio_range() -> Result<()> {
+    let _com = mf::Apartment::new()?;
+    let _media = mf::Media::start()?;
+    let gpu = Gpu::new(
+        Format {
+            width: 4,
+            height: 4,
+            fps: 30,
+            kbps: 700,
+        },
+        None,
+        true,
+    )?;
+    let y = Plane::new(&gpu.device, (4, 4), DXGI_FORMAT_R8_UNORM)?;
+    let uv = Plane::new(&gpu.device, (2, 2), DXGI_FORMAT_R8G8_UNORM)?;
+    let mut layer = None;
+    for (bgra, expected) in [
+        ([0, 0, 0, 255], [16, 128, 128]),
+        ([255, 255, 255, 255], [235, 128, 128]),
+        ([0, 0, 255, 255], [63, 102, 240]),
+        ([0, 255, 0, 255], [173, 42, 26]),
+        ([255, 0, 0, 255], [32, 240, 118]),
+    ] {
+        for size in [1, 4] {
+            gpu.upload(&mut layer, (size, size), &bgra.repeat((size * size) as usize))?;
+            gpu.compose(layer.as_ref(), None, 0)?;
+            gpu.convert(&y.view, &uv.view);
+            unsafe {
+                gpu.context.CopyResource(&y.cpu, &y.gpu);
+                gpu.context.CopyResource(&uv.cpu, &uv.gpu);
+            }
+            let sample = mf::sample_with(24, |out| {
+                y.read(&gpu.context, 4, &mut out[..16])?;
+                uv.read(&gpu.context, 4, &mut out[16..])
+            })?;
+            let data = mf::bytes(&sample)?;
+            for (i, value) in data.into_iter().enumerate() {
+                let channel = if i < 16 { 0 } else { 1 + i % 2 };
+                assert!(
+                    value.abs_diff(expected[channel]) <= 1,
+                    "{bgra:?} channel {channel} produced {value}"
+                );
+            }
+        }
     }
     Ok(())
 }

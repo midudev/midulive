@@ -20,7 +20,8 @@ float4 copyColor(Vertex v) : SV_Target {
 // BT.709 studio range. On the half-size UV viewport the bilinear tap
 // averages the four corresponding RGB pixels at their common centre.
 float luma(Vertex v) : SV_Target {
-    float3 rgb = sourceTexture.Sample(linearClamp, v.uv).rgb;
+    // Luma and canvas have identical dimensions. No filtering is needed.
+    float3 rgb = sourceTexture.Load(int3(v.position.xy, 0)).rgb;
     return (16 + 219 * dot(rgb, float3(0.2126, 0.7152, 0.0722))) / 255;
 }
 
