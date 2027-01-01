@@ -249,7 +249,11 @@ fn unpack(sample: &IMFSample, layout: Layout) -> Result<Vec<u8>> {
     Ok(pixels)
 }
 
-type Frame = Result<Option<Vec<u8>>>;
+enum Pixels {
+    D3d(windows::core::AgileReference<IMFSample>),
+    Cpu(Vec<u8>),
+}
+type Frame = Result<Option<Pixels>>;
 #[implement(IMFSourceReaderCallback)]
 struct Callback {
     frame: crossbeam_channel::Sender<Frame>,
@@ -275,7 +279,17 @@ impl IMFSourceReaderCallback_Impl for Callback_Impl {
                 "Camera disconnected or format changed"
             );
             let layout = self.layout.get().context("Camera layout")?;
-            sample.as_ref().map(|s| unpack(s, *layout)).transpose()
+            sample
+                .as_ref()
+                .map(|s| {
+                    if unsafe { s.GetBufferByIndex(0)?.cast::<IMFDXGIBuffer>() }.is_ok()
+                        && let Ok(reference) = windows::core::AgileReference::new(s)
+                    {
+                        return Ok(Pixels::D3d(reference));
+                    }
+                    unpack(s, *layout).map(Pixels::Cpu)
+                })
+                .transpose()
         };
         let _ = self.frame.try_send(read());
         Ok(())
@@ -291,10 +305,19 @@ pub struct Camera {
     source: IMFMediaSource,
     reader: IMFSourceReader,
     rx: crossbeam_channel::Receiver<Frame>,
-    size: (u32, u32),
+    layout: Layout,
 }
 impl Camera {
-    pub fn start(link: &str) -> Result<Self> {
+    pub fn start(link: &str, gpu: &Gpu) -> Result<Self> {
+        if !gpu.warp
+            && let Ok(manager) = gpu.manager()
+            && let Ok(camera) = Self::open(link, Some(&manager))
+        {
+            return Ok(camera);
+        }
+        Self::open(link, None)
+    }
+    fn open(link: &str, manager: Option<&IMFDXGIDeviceManager>) -> Result<Self> {
         unsafe {
             let attrs = video_attributes()?;
             attrs.SetString(&LINK, &HSTRING::from(link))?;
@@ -309,6 +332,10 @@ impl Camera {
             let options = mf::attributes()?;
             options.SetUnknown(&MF_SOURCE_READER_ASYNC_CALLBACK, &callback)?;
             options.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
+            if let Some(manager) = manager {
+                options.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, manager)?;
+                options.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+            }
             let reader = MFCreateSourceReaderFromMediaSource(&source, &options)?;
             let rgb = mf::media_type(MFMediaType_Video, MFVideoFormat_RGB32)?;
             // Prefer a 720p source for PiP. Leave format negotiation to MF if not available.
@@ -342,7 +369,7 @@ impl Camera {
                 source,
                 reader,
                 rx,
-                size,
+                layout: Layout { size, stride },
             };
             camera.request()?;
             Ok(camera)
@@ -359,7 +386,15 @@ impl Camera {
             let data = result?;
             self.request()?;
             if let Some(data) = data {
-                gpu.upload(slot, self.size, &data)?;
+                match data {
+                    Pixels::Cpu(data) => gpu.upload(slot, self.layout.size, &data)?,
+                    Pixels::D3d(surface) => {
+                        let sample = surface.resolve()?;
+                        if !gpu.camera_surface(slot, &sample, self.layout.size)? {
+                            gpu.upload(slot, self.layout.size, &unpack(&sample, self.layout)?)?;
+                        }
+                    }
+                }
                 return Ok(true);
             }
         }

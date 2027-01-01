@@ -46,3 +46,5 @@ jobs:
           path: windows/test-output.mp4
           if-no-files-found: error
           retention-days: 2
+      - name: Capture, resize and record a test window
+        run: cargo test --locked --release -- --ignored capture_window_resize_preview_and_record --nocapture

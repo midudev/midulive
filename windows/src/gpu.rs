@@ -51,6 +51,7 @@ pub struct Layer {
     texture: ID3D11Texture2D,
     view: ID3D11ShaderResourceView,
     size: (u32, u32),
+    format: DXGI_FORMAT,
 }
 pub struct Gpu {
     pub device: ID3D11Device,
@@ -117,10 +118,13 @@ fn target(
 }
 impl Layer {
     fn new(device: &ID3D11Device, size: (u32, u32)) -> Result<Self> {
+        Self::with_format(device, size, BGRA)
+    }
+    fn with_format(device: &ID3D11Device, size: (u32, u32), format: DXGI_FORMAT) -> Result<Self> {
         let texture = texture(
             device,
             size,
-            BGRA,
+            format,
             (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as _,
         )?;
         let mut view = None;
@@ -131,6 +135,7 @@ impl Layer {
             texture,
             view: view.context("CreateShaderResourceView")?,
             size,
+            format,
         })
     }
 }
@@ -251,7 +256,7 @@ impl Gpu {
         }
     }
     fn layer<'a>(&self, slot: &'a mut Option<Layer>, size: (u32, u32)) -> Result<&'a Layer> {
-        if slot.as_ref().is_none_or(|l| l.size != size) {
+        if slot.as_ref().is_none_or(|l| l.size != size || l.format != BGRA) {
             *slot = Some(Layer::new(&self.device, size)?);
         }
         Ok(slot.as_ref().unwrap())
@@ -264,6 +269,65 @@ impl Gpu {
             self.context.CopyResource(&dest.texture, source);
         }
         Ok(())
+    }
+    pub fn manager(&self) -> Result<IMFDXGIDeviceManager> {
+        unsafe {
+            let mut manager = None;
+            let mut token = 0;
+            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+            let manager = manager.context("DXGI manager")?;
+            manager.ResetDevice(&self.device, token)?;
+            Ok(manager)
+        }
+    }
+    pub fn camera_surface(
+        &self,
+        slot: &mut Option<Layer>,
+        sample: &IMFSample,
+        size: (u32, u32),
+    ) -> Result<bool> {
+        unsafe {
+            let Ok(surface) = sample.GetBufferByIndex(0)?.cast::<IMFDXGIBuffer>() else {
+                return Ok(false);
+            };
+            let mut ptr = ptr::null_mut();
+            surface.GetResource(&ID3D11Texture2D::IID, &mut ptr)?;
+            let source = ID3D11Texture2D::from_raw(ptr);
+            let mut desc = Default::default();
+            source.GetDesc(&mut desc);
+            if source.GetDevice()? != self.device
+                || !matches!(desc.Format, BGRA | DXGI_FORMAT_B8G8R8X8_UNORM)
+                || desc.Width < size.0
+                || desc.Height < size.1
+            {
+                return Ok(false);
+            }
+            if slot
+                .as_ref()
+                .is_none_or(|l| l.size != size || l.format != desc.Format)
+            {
+                *slot = Some(Layer::with_format(&self.device, size, desc.Format)?);
+            }
+            let region = D3D11_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: size.0,
+                bottom: size.1,
+                back: 1,
+            };
+            self.context.CopySubresourceRegion(
+                &slot.as_ref().unwrap().texture,
+                0,
+                0,
+                0,
+                0,
+                &source,
+                surface.GetSubresourceIndex()?,
+                Some(&region),
+            );
+            Ok(true)
+        }
     }
     pub fn upload(&self, slot: &mut Option<Layer>, size: (u32, u32), pixels: &[u8]) -> Result<()> {
         ensure!(
@@ -292,7 +356,7 @@ impl Gpu {
                 rect.Width *= 0.26;
                 rect.Height *= 0.26;
                 let gap = h * 0.035;
-                rect.TopLeftX = if corner % 2 == 0 {
+                rect.TopLeftX = if corner.is_multiple_of(2) {
                     w - rect.Width - gap
                 } else {
                     gap
@@ -363,10 +427,11 @@ enum Input {
 
 impl Video {
     pub fn new(gpu: &Gpu, software: bool) -> Result<Self> {
-        if !software && !gpu.warp {
-            if let Ok(hw) = Self::hardware(gpu) {
-                return Ok(hw);
-            }
+        if !software
+            && !gpu.warp
+            && let Ok(hw) = Self::hardware(gpu)
+        {
+            return Ok(hw);
         }
         let (w, h) = (gpu.format.width, gpu.format.height);
         let y = Plane::new(&gpu.device, (w, h), DXGI_FORMAT_R8_UNORM)?;
@@ -382,11 +447,7 @@ impl Video {
 
     fn hardware(gpu: &Gpu) -> Result<Self> {
         unsafe {
-            let mut manager = None;
-            let mut token = 0;
-            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
-            let manager = manager.context("DXGI manager")?;
-            manager.ResetDevice(&gpu.device, token)?;
+            let manager = gpu.manager()?;
             let adapter = gpu
                 .device
                 .cast::<IDXGIDevice>()?

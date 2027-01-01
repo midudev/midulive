@@ -142,7 +142,7 @@ impl Sources {
             scene
                 .camera
                 .as_deref()
-                .map(Camera::start)
+                .map(|link| Camera::start(link, gpu))
                 .transpose()
                 .context(tr("Cámara", "Camera"))?
         } else {
