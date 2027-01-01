@@ -1,0 +1,35 @@
+# Arch package, built from a tagged release.
+pkgname=midulive
+_tag=linux-v0.7.0-alpha.1
+pkgver=0.7.0alpha1
+pkgrel=1
+pkgdesc='Stream and record your screen, camera and microphone (alpha)'
+arch=(x86_64 aarch64)
+url='https://github.com/midudev/midulive'
+license=(GPL-3.0-only)
+depends=(gtk4 gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly
+         gst-plugin-pipewire libx11 xdg-desktop-portal)
+makedepends=(cargo cmake clang)
+optdepends=('gst-plugin-va: AMD and Intel encoding'
+            'gnome-keyring: remember stream keys'
+            'kwallet: remember stream keys'
+            'xdg-desktop-portal-hyprland: screen capture on Hyprland'
+            'xdg-desktop-portal-wlr: screen capture on Sway and other wlroots desktops')
+options=(!lto !debug)
+source=("$pkgname-$_tag.tar.gz::$url/archive/refs/tags/$_tag.tar.gz")
+sha256sums=('SKIP') # Replaced with the checksum of the tag when it is published.
+
+prepare() {
+  cd "$pkgname-$_tag/linux"
+  cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
+}
+
+build() {
+  cd "$pkgname-$_tag/linux"
+  CARGO_TARGET_DIR=target cargo build --frozen --release
+}
+
+package() {
+  cd "$pkgname-$_tag/linux"
+  packaging/install.sh target/release/midulive "$pkgdir"
+}

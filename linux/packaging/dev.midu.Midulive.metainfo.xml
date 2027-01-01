@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.midu.Midulive</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>Midulive</name>
+  <summary>Stream and record your screen, camera and microphone</summary>
+  <summary xml:lang="es">Emite y graba tu pantalla, cámara y micrófono</summary>
+  <developer id="dev.midu">
+    <name>midudev</name>
+  </developer>
+  <description>
+    <p>Midulive is a native live streaming studio. Combine your screen, cameras, images and text in scenes, mix your microphone with the system sound, and stream to up to three destinations while you record.</p>
+    <p xml:lang="es">Midulive es un estudio de directos nativo. Combina pantalla, cámaras, imágenes y texto en escenas, mezcla el micrófono con el sonido del sistema y emite a un máximo de tres destinos mientras grabas.</p>
+    <p>The Linux version is an alpha.</p>
+    <p xml:lang="es">La versión para Linux es una alfa.</p>
+  </description>
+  <launchable type="desktop-id">dev.midu.Midulive.desktop</launchable>
+  <url type="homepage">https://github.com/midudev/midulive</url>
+  <url type="bugtracker">https://github.com/midudev/midulive/issues</url>
+  <provides>
+    <binary>midulive</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="@VERSION@" date="@DATE@" type="development"/>
+  </releases>
+</component>

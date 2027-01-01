@@ -13,7 +13,10 @@ on:
       - 'src/engine/recorder.rs'
       - 'src/engine/recorder/index.rs'
       - 'src/engine/voice.rs'
+      - 'src/engine/core/outputs/governor.rs'
       - 'src/engine/core/outputs/test_server.rs'
+      - 'src/http.rs'
+      - 'src/twitch/chat.rs'
       - 'docs/icon.png'
       - 'src/config/output.rs'
       - 'src/i18n.rs'
@@ -29,7 +32,10 @@ on:
       - 'src/engine/recorder.rs'
       - 'src/engine/recorder/index.rs'
       - 'src/engine/voice.rs'
+      - 'src/engine/core/outputs/governor.rs'
       - 'src/engine/core/outputs/test_server.rs'
+      - 'src/http.rs'
+      - 'src/twitch/chat.rs'
       - 'docs/icon.png'
       - 'src/config/output.rs'
       - 'src/i18n.rs'
@@ -58,7 +64,8 @@ jobs:
             gstreamer1.0-pipewire gstreamer1.0-pulseaudio gstreamer1.0-x \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
-            dbus-x11 xvfb xauth pulseaudio pulseaudio-utils
+            dbus-x11 xvfb xauth pulseaudio pulseaudio-utils gnome-keyring \
+            ffmpeg openssl jq rpm desktop-file-utils appstream
       - run: rustup show active-toolchain
       - run: cargo fmt --check
       - run: cargo check --locked --no-default-features
@@ -74,6 +81,12 @@ jobs:
         env:
           MIDULIVE_TEST_XVFB: '1'
         run: timeout 60s xvfb-run -a -s '-screen 0 1280x720x24' cargo test --locked --release -- --ignored x11_recordings_release_shared_images
+      - name: Disposable microphone, display and keyring
+        run: |
+          binary=$(cargo test --locked --release --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and .executable != null).executable')
+          ./check-devices.sh "$binary"
+          ./check-keyring.sh "$binary"
       - run: cargo build --locked --release
       - name: Real-time synthetic 1080p60
         run: timeout 60s target/release/midulive --selftest --encoder cpu --output target/diagnostic
@@ -97,23 +110,14 @@ jobs:
           test "$(find target/fixtures -name '*.mp4' -size +1k -perm 0600 | wc -l)" = 1
       - name: Compare single-source paths
         run: cargo test --locked --release -- --ignored compare_single_source_paths --nocapture
-      - name: Assemble and verify the Linux x64 test build
-        if: github.event_name == 'push' && github.ref == 'refs/heads/perf-native'
+      - name: Build and check the packages
         run: |
-          name="Midulive-linux-x64-alpha-${GITHUB_SHA:0:8}"
-          mkdir -p "target/$name" target/package target/verify
-          cp target/release/midulive README.md THIRD_PARTY_LICENSES.md \
-            ../LICENSE ../NOTICE.md ../TRADEMARKS.md "target/$name/"
-          printf 'https://github.com/%s/tree/%s\n' "$GITHUB_REPOSITORY" "$GITHUB_SHA" > "target/$name/SOURCE.txt"
-          cd target
-          tar -czf "package/$name.tar.gz" "$name"
-          tar -xzf "package/$name.tar.gz" -C verify
-          cmp release/midulive "verify/$name/midulive"
-          "verify/$name/midulive" --help | grep 'Linux alpha'
-          cd package
-          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          ./package.sh
+          desktop-file-validate packaging/dev.midu.Midulive.desktop
+          dpkg-deb -x target/package/*.deb target/verify
+          cmp target/release/midulive target/verify/usr/bin/midulive
+          appstreamcli validate --no-net target/verify/usr/share/metainfo/*.xml
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        if: github.event_name == 'push' && github.ref == 'refs/heads/perf-native'
         with:
           name: linux-x64-alpha-test
           path: linux/target/package/*
@@ -127,3 +131,33 @@ jobs:
             linux/target/fixtures/*.mp4
           if-no-files-found: error
           retention-days: 2
+  # Dependencies differ between distributions: install each package on a clean
+  # system, and record with whatever encoders it brings.
+  install:
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['ubuntu:24.04', 'debian:trixie-slim', 'fedora:latest']
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: linux-x64-alpha-test
+          path: package
+      - run: |
+          docker run --rm -v "$PWD/package:/package:ro" -v "$PWD/linux:/linux:ro" \
+            "${{ matrix.image }}" bash /linux/check-package.sh
+  arch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container: archlinux:latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: linux/check-arch.sh

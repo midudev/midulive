@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Midulive
+GenericName=Live streaming studio
+GenericName[es]=Estudio de directos
+Comment=Stream and record your screen, camera and microphone
+Comment[es]=Emite y graba tu pantalla, cámara y micrófono
+Exec=midulive
+Icon=dev.midu.Midulive
+Terminal=false
+StartupNotify=true
+StartupWMClass=dev.midu.Midulive
+Categories=AudioVideo;Video;Recorder;
+Keywords=stream;streaming;live;record;rtmp;twitch;youtube;directo;grabar;emitir;
