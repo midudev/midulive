@@ -70,6 +70,23 @@ The profile remembers the last version that opened it (`last_version`). When a n
 
 The download and verification have a network test (`cargo test -- --ignored downloads_and_verifies_the_latest_release`), and `MIDULIVE_UPDATE_FROM` (see Diagnostics) rehearses the whole update against the latest release.
 
+### Windows and Linux releases
+
+Their updaters look through the releases of this repository for the newest tag of their platform, so publishing one is enough for installed copies to offer it. `crates/portable/update.rs` is shared. `windows/src/update.rs` and `linux/src/update.rs` put the new version in place.
+
+1. Set the version in `windows/Cargo.toml` or `linux/Cargo.toml` and push it to `main`. Linux also has it in `packaging/PKGBUILD`.
+2. Download the package artifact of that commit's run of the Windows or Linux workflow. Only `main` gives the Windows package its final name.
+3. Create the release with the tag `windows-v<version>` or `linux-v<version>`, and attach every file of the artifact with its original name:
+
+```sh
+gh release create windows-v0.7.0-beta.2 --target <commit> --prerelease --latest=false Midulive-0.7.0-beta.2-windows-x64.zip*
+gh release create linux-v0.7.0-alpha.1 --target <commit> --prerelease --latest=false midulive* SHA256SUMS
+```
+
+**Always use `--prerelease --latest=false`.** The macOS app up to 0.7.0 only reads the latest release, and would stop finding its own updates. A release without its checksum is ignored until the upload ends. A beta or an alpha offers later prereleases and final versions; a final version only offers final versions.
+
+`MIDULIVE_UPDATE_FROM=0.0.1-beta.1` rehearses an update on both, and `MIDULIVE_NO_UPDATE_CHECK=1` turns the check off. Windows CI runs the whole update against the published beta with `windows/check-update.ps1`. Linux CI installs its own `.deb` the way the updater does.
+
 ### Minimum macOS version
 
 The minimum is `MidulivePlatformMinimum` in `resources/Info.plist`, and the app checks it at launch (`src/requirements.rs`). `LSMinimumSystemVersion` and the binaries' deployment target stay at 14.0 on purpose: the updater in 0.4.0 doesn't check the minimum of what it installs, so on macOS 14 it would leave an app that can't open. This way it opens, explains it and offers 0.4.0. For the same reason, don't link symbols that macOS 14 lacks (see `kVTCompressionPropertyKey_MaximumRealTimeFrameRate` in `crates/platform/src/consts.rs`).
