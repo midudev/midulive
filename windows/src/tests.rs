@@ -298,3 +298,50 @@ fn repeated_recordings_release_windows_handles() -> Result<()> {
     assert!(handles()? <= warm + 24, "Growing process handle count");
     Ok(())
 }
+
+#[test]
+fn unchanged_canvas_preserves_all_frames_and_invalidates_on_change() -> Result<()> {
+    let _com = Apartment::new()?;
+    let _media = Media::start()?;
+    let gpu = Gpu::new(
+        Format {
+            width: 1280,
+            height: 720,
+            fps: 60,
+            kbps: 4000,
+        },
+        None,
+        true,
+    )?;
+    let dir = tempfile::tempdir()?;
+    let mut layer = None;
+    for reuse in [false, true] {
+        let mut session = Session::new(&gpu, true)?;
+        session.outputs.record(dir.path().to_str().unwrap())?;
+        let initial = gpu.conversions.get();
+        let start = Instant::now();
+        for index in 0..120 {
+            if index % 60 == 0 {
+                let pixels = [0, (index * 3) as u8, 195, 255].repeat(1280 * 720);
+                gpu.upload(&mut layer, (1280, 720), &pixels)?;
+            }
+            if !reuse || index % 60 == 0 {
+                gpu.compose(layer.as_ref(), None, 0)?;
+            }
+            assert!(session.video(&gpu, index)?);
+            while session.audio_samples < (index + 1) * 800 {
+                session.audio(&[0; BLOCK * 2])?;
+            }
+        }
+        let (file, count) = session.finish_counted()?;
+        let conversions = gpu.conversions.get() - initial;
+        println!(
+            "Static 720p · reuse {reuse} · {count} encoded · {conversions} conversions · {} ms",
+            start.elapsed().as_millis()
+        );
+        assert_eq!(count, 120);
+        assert_eq!(conversions, if reuse { 2 } else { 120 });
+        assert_eq!(file.unwrap().dropped_packets(), 0);
+    }
+    Ok(())
+}

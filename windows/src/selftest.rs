@@ -67,8 +67,15 @@ pub fn run(software: bool) -> Result<()> {
         while session.audio_samples + BLOCK as u64 <= audio_due {
             session.audio(&[0; BLOCK * 2])?;
         }
-        if session.started.elapsed().as_nanos() * 60 < u128::from(next) * 1_000_000_000 || next <= tick {
-            std::thread::sleep(Duration::from_millis(1));
+        let wait = crate::session::wait_time(
+            session.started.elapsed(),
+            next,
+            format.fps,
+            session.audio_samples,
+            next <= tick,
+        );
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
         }
     }
     let frames = session.frames;

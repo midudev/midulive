@@ -16,7 +16,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use windows::Win32::Media::MediaFoundation::IMFSample;
 
@@ -24,6 +24,30 @@ pub const BLOCK: usize = 1024;
 const TICKS: i64 = 10_000_000;
 pub fn timestamp(n: u64, rate: u32) -> i64 {
     (n as i64 * TICKS) / i64::from(rate)
+}
+/// Return to the OS until the earliest audio or video deadline. A hardware
+/// encoder without input credit needs a bounded retry, not a spin loop.
+pub fn wait_time(elapsed: Duration, next: u64, fps: u32, samples: u64, retry: bool) -> Duration {
+    let until = |number: u64, rate: u32| {
+        let nanos = (u128::from(number) * 1_000_000_000).div_ceil(u128::from(rate));
+        Duration::from_nanos(nanos.saturating_sub(elapsed.as_nanos()).min(50_000_000) as u64)
+    };
+    let video = if retry {
+        Duration::from_millis(1)
+    } else {
+        until(next, fps)
+    };
+    video.min(until(samples + BLOCK as u64, 48_000))
+}
+
+#[test]
+fn clock_sleeps_until_work_and_never_through_backpressure() {
+    let wait = |ms, n, pcm, retry| wait_time(Duration::from_millis(ms), n, 60, pcm, retry);
+    assert_eq!(wait(0, 1, 0, false).as_nanos(), 16_666_667);
+    assert_eq!(wait(17, 2, 0, false).as_nanos(), 4_333_334);
+    assert_eq!(wait(17, 1, 0, false), Duration::ZERO);
+    assert_eq!(wait(17, 1, 0, true), Duration::from_millis(1));
+    assert_eq!(wait(25, 1, 0, true), Duration::ZERO);
 }
 
 pub struct Session {

@@ -2,7 +2,10 @@
 //! Only the software encoder uses staging textures.
 use crate::mf::{self, Format, Transform};
 use anyhow::{Context, Result, ensure};
-use std::ptr;
+use std::{
+    cell::{Cell, RefCell},
+    ptr,
+};
 use windows::{
     Win32::{
         Foundation::HWND,
@@ -12,6 +15,7 @@ use windows::{
             Dxgi::{Common::*, *},
         },
         Media::MediaFoundation::*,
+        UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, IsIconic, IsWindowVisible},
     },
     core::{Interface, PCSTR, s},
 };
@@ -47,6 +51,7 @@ fn shader(entry: PCSTR, profile: PCSTR) -> Result<Vec<u8>> {
 const BGRA: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const ONE: DXGI_SAMPLE_DESC = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
 
+#[derive(Clone)]
 pub struct Layer {
     texture: ID3D11Texture2D,
     view: ID3D11ShaderResourceView,
@@ -64,9 +69,20 @@ pub struct Gpu {
     pub format: Format,
     canvas: Layer,
     target: ID3D11RenderTargetView,
-    preview: Option<IDXGISwapChain1>,
+    direct: RefCell<Option<Layer>>,
+    generation: Cell<u64>,
+    #[cfg(test)]
+    pub conversions: Cell<u64>,
+    preview: Option<Preview>,
     pub warp: bool,
     pub adapter: String,
+}
+struct Preview {
+    swap: IDXGISwapChain1,
+    back: ID3D11Texture2D,
+    window: HWND,
+    root: HWND,
+    pending: Cell<bool>,
 }
 
 fn texture(
@@ -230,7 +246,14 @@ impl Gpu {
                     Scaling: DXGI_SCALING_STRETCH,
                     ..Default::default()
                 };
-                Some(factory.CreateSwapChainForHwnd(&device, window, &desc, None, None)?)
+                let swap = factory.CreateSwapChainForHwnd(&device, window, &desc, None, None)?;
+                Some(Preview {
+                    back: swap.GetBuffer(0)?,
+                    swap,
+                    window,
+                    root: GetAncestor(window, GA_ROOT),
+                    pending: Cell::new(false),
+                })
             } else {
                 None
             };
@@ -245,6 +268,10 @@ impl Gpu {
                 format,
                 canvas,
                 target,
+                direct: RefCell::new(None),
+                generation: Cell::new(0),
+                #[cfg(test)]
+                conversions: Cell::new(0),
                 preview,
                 warp,
                 adapter,
@@ -361,18 +388,30 @@ impl Gpu {
     }
     pub fn compose(&self, screen: Option<&Layer>, camera: Option<&Layer>, corner: usize) -> Result<()> {
         let (w, h) = (self.format.width as f32, self.format.height as f32);
-        // A display matching the canvas needs neither a clear nor a resize pass.
-        // Single-camera mode can take the same path for a matching BGRA source.
+        // The source is already an owned D3D texture. If there is no overlay,
+        // the encoder and preview can read it directly at native resolution.
         let primary = screen.or(camera);
-        if let Some(layer) = primary.filter(|l| l.size == self.canvas.size && l.format == BGRA) {
-            unsafe { self.context.CopyResource(&self.canvas.texture, &layer.texture) };
-        } else {
-            unsafe {
-                self.context
-                    .ClearRenderTargetView(&self.target, &[0.018, 0.022, 0.035, 1.]);
+        let native = primary.filter(|l| l.size == self.canvas.size && l.format == BGRA);
+        if let Some(layer) = native.filter(|_| screen.is_none() || camera.is_none()) {
+            let mut active = self.direct.borrow_mut();
+            if active.as_ref().is_none_or(|a| a.texture != layer.texture) {
+                *active = Some(layer.clone());
             }
-            if let Some(layer) = primary {
-                self.draw(layer, &self.target, fit(layer.size, w, h), &self.copy);
+        } else {
+            self.direct.take();
+            if let Some(layer) = native {
+                unsafe { self.context.CopyResource(&self.canvas.texture, &layer.texture) };
+            } else {
+                let rect = primary.map(|l| fit(l.size, w, h));
+                if rect.is_none_or(|r| r.Width < w || r.Height < h) {
+                    unsafe {
+                        self.context
+                            .ClearRenderTargetView(&self.target, &[0.018, 0.022, 0.035, 1.]);
+                    }
+                }
+                if let (Some(layer), Some(rect)) = (primary, rect) {
+                    self.draw(layer, &self.target, rect, &self.copy);
+                }
             }
         }
         if let (Some(_), Some(layer)) = (screen, camera) {
@@ -388,22 +427,39 @@ impl Gpu {
             rect.TopLeftY = if corner < 2 { h - rect.Height - gap } else { gap };
             self.draw(layer, &self.target, rect, &self.copy);
         }
-        if let Some(swap) = &self.preview {
-            unsafe {
-                let back: ID3D11Texture2D = swap.GetBuffer(0)?;
-                self.context.CopyResource(&back, &self.canvas.texture);
-                let result = swap.Present(0, DXGI_PRESENT_DO_NOT_WAIT);
-                if result != DXGI_ERROR_WAS_STILL_DRAWING {
-                    result.ok()?;
-                }
+        self.generation.set(self.generation.get().wrapping_add(1));
+        if let Some(preview) = &self.preview {
+            preview.pending.set(true);
+            self.present()?;
+        }
+        Ok(())
+    }
+
+    pub fn present(&self) -> Result<()> {
+        let Some(p) = &self.preview else { return Ok(()) };
+        unsafe {
+            if !p.pending.get() || !IsWindowVisible(p.window).as_bool() || IsIconic(p.root).as_bool() {
+                return Ok(());
+            }
+            let direct = self.direct.borrow();
+            self.context
+                .CopyResource(&p.back, &direct.as_ref().unwrap_or(&self.canvas).texture);
+            let result = p.swap.Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+            if result != DXGI_ERROR_WAS_STILL_DRAWING {
+                result.ok()?;
+                p.pending.set(false);
             }
         }
         Ok(())
     }
     fn convert(&self, y: &ID3D11RenderTargetView, uv: &ID3D11RenderTargetView) {
+        #[cfg(test)]
+        self.conversions.set(self.conversions.get() + 1);
         let (w, h) = (self.format.width as f32, self.format.height as f32);
-        self.draw(&self.canvas, y, viewport(0., 0., w, h), &self.y);
-        self.draw(&self.canvas, uv, viewport(0., 0., w / 2., h / 2.), &self.uv);
+        let direct = self.direct.borrow();
+        let source = direct.as_ref().unwrap_or(&self.canvas);
+        self.draw(source, y, viewport(0., 0., w, h), &self.y);
+        self.draw(source, uv, viewport(0., 0., w / 2., h / 2.), &self.uv);
     }
 }
 
@@ -456,8 +512,13 @@ pub struct Video {
     path: Input,
 }
 enum Input {
-    Hardware(IMFVideoSampleAllocatorEx, IMFDXGIDeviceManager),
-    Software(Plane, Plane),
+    Hardware(IMFVideoSampleAllocatorEx, IMFDXGIDeviceManager, Vec<Views>),
+    Software(Plane, Plane, Option<(u64, IMFMediaBuffer)>),
+}
+struct Views {
+    texture: ID3D11Texture2D,
+    y: ID3D11RenderTargetView,
+    uv: ID3D11RenderTargetView,
 }
 
 impl Video {
@@ -478,7 +539,7 @@ impl Video {
         Ok(Self {
             codec: Transform::h264(gpu.format, None)?,
             fallback_reason: Some(reason),
-            path: Input::Software(y, uv),
+            path: Input::Software(y, uv, None),
         })
     }
     pub fn accelerated(&self) -> bool {
@@ -523,7 +584,7 @@ impl Video {
             options.SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET.0 as u32)?;
             options.SetUINT32(&MF_SA_D3D11_USAGE, D3D11_USAGE_DEFAULT.0 as u32)?;
             pool.InitializeSampleAllocatorEx(4, 16, &options, &gpu.format.video_type(MFVideoFormat_NV12)?)?;
-            let path = Input::Hardware(pool, manager.clone());
+            let mut path = Input::Hardware(pool, manager.clone(), Vec::with_capacity(16));
             // Fail over before publishing if either NV12 plane cannot be rendered.
             drop(path.hardware_sample(gpu)?);
             let mut last_error = None;
@@ -548,7 +609,17 @@ impl Video {
     pub fn frame(&mut self, gpu: &Gpu, time: i64, duration: i64) -> Result<()> {
         let sample = match &mut self.path {
             Input::Hardware(..) => self.path.hardware_sample(gpu)?,
-            Input::Software(y, uv) => {
+            Input::Software(y, uv, cached) => {
+                // Every timestamp gets a separate sample. The immutable
+                // NV12 payload can be shared until the composition changes.
+                let generation = gpu.generation.get();
+                if let Some((id, buffer)) = cached
+                    && *id == generation
+                {
+                    let sample = unsafe { MFCreateSample()? };
+                    unsafe { sample.AddBuffer(&*buffer)? };
+                    return self.codec.input(&sample, time, duration);
+                }
                 gpu.convert(&y.view, &uv.view);
                 unsafe {
                     gpu.context.CopyResource(&y.cpu, &y.gpu);
@@ -556,19 +627,21 @@ impl Video {
                 }
                 let width = gpu.format.width as usize;
                 let pixels = width * gpu.format.height as usize;
-                mf::sample_with(pixels * 3 / 2, |data| {
+                let sample = mf::sample_with(pixels * 3 / 2, |data| {
                     let (luma, chroma) = data.split_at_mut(pixels);
                     y.read(&gpu.context, width, luma)?;
                     uv.read(&gpu.context, width, chroma)
-                })?
+                })?;
+                *cached = Some((generation, unsafe { sample.GetBufferByIndex(0)? }));
+                sample
             }
         };
         self.codec.input(&sample, time, duration)
     }
 }
 impl Input {
-    fn hardware_sample(&self, gpu: &Gpu) -> Result<IMFSample> {
-        let Self::Hardware(pool, _manager) = self else {
+    fn hardware_sample(&mut self, gpu: &Gpu) -> Result<IMFSample> {
+        let Self::Hardware(pool, _manager, views) = self else {
             unreachable!()
         };
         unsafe {
@@ -580,9 +653,21 @@ impl Input {
             surface.GetResource(&ID3D11Texture2D::IID, &mut ptr)?;
             let texture = ID3D11Texture2D::from_raw(ptr);
             ensure!(surface.GetSubresourceIndex()? == 0, "Unexpected NV12 subresource");
-            let y = target(&gpu.device, &texture, DXGI_FORMAT_R8_UNORM)?;
-            let uv = target(&gpu.device, &texture, DXGI_FORMAT_R8G8_UNORM)?;
-            gpu.convert(&y, &uv);
+            // Same bound as the allocator. Cache descriptors, never in-flight samples.
+            let view = if let Some(v) = views.iter().find(|v| v.texture == texture) {
+                v
+            } else {
+                if views.len() == 16 {
+                    views.clear();
+                }
+                views.push(Views {
+                    y: target(&gpu.device, &texture, DXGI_FORMAT_R8_UNORM)?,
+                    uv: target(&gpu.device, &texture, DXGI_FORMAT_R8G8_UNORM)?,
+                    texture,
+                });
+                views.last().unwrap()
+            };
+            gpu.convert(&view.y, &view.uv);
             buffer.SetCurrentLength(gpu.format.width * gpu.format.height * 3 / 2)?;
             Ok(sample)
         }

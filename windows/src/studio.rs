@@ -180,6 +180,8 @@ impl Sources {
         }
         if dirty {
             gpu.compose(self.primary.as_ref(), self.overlay.as_ref(), self.current.corner)?;
+        } else {
+            gpu.present()?;
         }
         Ok(())
     }
@@ -253,6 +255,7 @@ fn run(
     let mut session: Option<Session> = None;
     let mut dirty = true;
     let mut next = 0u64;
+    let mut retry = false;
     let mut skipped = 0u64;
     let mut last_encoded = 0;
     let mut progress = Instant::now();
@@ -263,20 +266,14 @@ fn run(
     let result = (|| -> Result<()> {
         loop {
             let mut acknowledged = false;
-            // A synchronous encoder can consume the whole frame budget. Poll
-            // commands without an extra timer sleep if the next frame is due.
             let wait = match &session {
-                None => 10,
-                Some(s)
-                    if !s.accelerated()
-                        && s.started.elapsed().as_nanos() * u128::from(format.fps)
-                            >= u128::from(next) * 1_000_000_000 =>
-                {
-                    0
+                None if dirty => Duration::ZERO,
+                None => Duration::from_millis(32).saturating_sub(last_preview.elapsed()),
+                Some(s) => {
+                    crate::session::wait_time(s.started.elapsed(), next, format.fps, s.audio_samples, retry)
                 }
-                Some(_) => 2,
             };
-            match commands.recv_timeout(Duration::from_millis(wait)) {
+            match commands.recv_timeout(wait) {
                 Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(Command::Scene(scene)) => {
                     // If the selected source cannot be opened, end capture. Never keep
@@ -296,6 +293,7 @@ fn run(
                             if session.is_none() {
                                 session = Some(Session::new(&gpu, software)?);
                                 next = 0;
+                                retry = false;
                                 skipped = 0;
                                 last_encoded = 0;
                                 progress = Instant::now();
@@ -352,7 +350,8 @@ fn run(
                 if index >= next {
                     sources.update(&gpu, dirty)?;
                     dirty = false;
-                    if s.video(&gpu, index)? {
+                    retry = !s.video(&gpu, index)?;
+                    if !retry {
                         skipped += index - next;
                         next = index + 1;
                     }
@@ -383,7 +382,9 @@ fn run(
                 dirty = false;
                 last_preview = Instant::now();
             }
-            if acknowledged || last_status.elapsed() >= Duration::from_millis(200) {
+            // A modal dialog can block the UI for an arbitrary period. Keep
+            // only one periodic update pending without dropping command replies.
+            if acknowledged || (events.is_empty() && last_status.elapsed() >= Duration::from_millis(200)) {
                 let mut status = Status {
                     acknowledged,
                     ready: sources.ready(),
