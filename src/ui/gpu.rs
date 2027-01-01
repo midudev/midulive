@@ -29,7 +29,7 @@ fn dot(level: Level, cx: &App) -> Div {
 }
 
 fn findings(s: &Stats, configured: EncoderKind) -> Vec<Finding> {
-    gpu::diagnose(&s.gpu, &s.encoders, configured, s.frames_lagged)
+    gpu::diagnose(&s.gpu, &s.encoders, configured, s.losses.composition_skipped)
 }
 
 /// «● GPU 39 %» en la barra de estado. Al hacer clic abre el panel.

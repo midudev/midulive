@@ -865,7 +865,7 @@ impl SourceEditor {
                 }
                 match crop.filter(|c| *c != current) {
                     Some(crop) => m.set_crop(id, crop, cx),
-                    None => m.scene_changed(cx),
+                    None => m.source_edited(id, cx),
                 }
             })
             .ok();

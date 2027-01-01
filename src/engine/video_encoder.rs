@@ -167,11 +167,13 @@ pub struct VideoEncoder {
     cfg: VideoEncoderConfig,
     input_size: (u32, u32),
     ctx: Arc<CallbackCtx>,
-    bitrate_kbps: AtomicU32,
 }
 
 /// Lo que comparte el codificador con el hilo que recrea su sesión.
 struct Shared {
+    /// Serializa los cambios de bitrate con el relevo de sesión. El envío
+    /// de fotogramas sólo necesita el cerrojo breve de live.
+    bitrate_kbps: Mutex<u32>,
     live: Mutex<Live>,
     keyframes: Arc<KeyframeClock>,
     /// Envíos seguidos que VideoToolbox ha rechazado.
@@ -342,8 +344,22 @@ fn open_session(cfg: &VideoEncoderConfig, input_size: (u32, u32), kbps: u32, ctx
     Ok((Live { session: Arc::new(session), cbr, hardware }, generation))
 }
 
+fn apply_bitrate(session: &CompressionSession, cbr: bool, cfg: &VideoEncoderConfig, kbps: u32) -> bool {
+    let bps = (u64::from(kbps) * 1000).min(i32::MAX as u64) as i32;
+    if cbr {
+        session.set(kVTCompressionPropertyKey_ConstantBitRate(), &CFNumber::new_i32(bps)) == 0
+    } else {
+        set_average(session, bps, cfg.rate_control, cfg.real_time)
+    }
+}
+
 /// Hace vigente la sesión `live`: desde aquí se descarta lo que entregue la anterior.
-fn install(shared: &Shared, ctx: &CallbackCtx, (live, generation): (Live, u64)) -> Live {
+fn install(shared: &Shared, ctx: &CallbackCtx, cfg: &VideoEncoderConfig, opened_kbps: u32, (live, generation): (Live, u64)) -> Result<Live> {
+    // Durante el precalentamiento pueden haberse añadido o retirado destinos.
+    let latest = shared.bitrate_kbps.lock();
+    if *latest != opened_kbps && !apply_bitrate(&live.session, live.cbr, cfg, *latest) {
+        bail!("VideoToolbox no aceptó el bitrate actual de {} kbps", *latest);
+    }
     let mut current = shared.live.lock();
     shared.hardware.store(hardware_code(live.hardware), Ordering::Relaxed);
     shared.stall_from_ns.store(super::sys::now_ns(), Ordering::Relaxed);
@@ -352,7 +368,7 @@ fn install(shared: &Shared, ctx: &CallbackCtx, (live, generation): (Live, u64)) 
     shared.rejected.store(0, Ordering::Relaxed);
     // La sesión nueva empieza en keyframe (y, en un grupo, todas las calidades con ella).
     shared.keyframes.request(KeyframeNeed::Now);
-    std::mem::replace(&mut *current, live)
+    Ok(std::mem::replace(&mut *current, live))
 }
 
 /// ¿Codifica HEVC este Mac por hardware? En Apple Silicon, siempre; en un Intel
@@ -416,6 +432,7 @@ impl VideoEncoder {
         Ok(Self {
             shared: Arc::new(Shared {
                 hardware,
+                bitrate_kbps: Mutex::new(kbps),
                 last_submit_ns: AtomicU64::new(0),
                 stall_from_ns: AtomicU64::new(super::sys::now_ns()),
                 live: Mutex::new(live),
@@ -428,7 +445,6 @@ impl VideoEncoder {
             cfg: cfg.clone(),
             input_size,
             ctx,
-            bitrate_kbps: AtomicU32::new(kbps),
         })
     }
 
@@ -442,25 +458,21 @@ impl VideoEncoder {
 
     /// Bitrate de vídeo actual (kbps).
     pub fn bitrate_kbps(&self) -> u32 {
-        self.bitrate_kbps.load(Ordering::Relaxed)
+        *self.shared.bitrate_kbps.lock()
     }
 
     /// Cambia el bitrate sin reiniciar la sesión (bitrate dinámico).
     /// Suelta el cerrojo antes de llamar a VideoToolbox para no frenar `encode`.
     pub fn set_bitrate(&self, kbps: u32) -> bool {
         let kbps = kbps.clamp(100, 500_000);
-        let bps = (u64::from(kbps) * 1000).min(i32::MAX as u64) as i32;
+        let mut current = self.shared.bitrate_kbps.lock();
         let (session, cbr) = {
             let live = self.shared.live.lock();
             (live.session.clone(), live.cbr)
         };
-        let ok = if cbr {
-            session.set(kVTCompressionPropertyKey_ConstantBitRate(), &CFNumber::new_i32(bps)) == 0
-        } else {
-            set_average(&session, bps, self.cfg.rate_control, self.cfg.real_time)
-        };
+        let ok = apply_bitrate(&session, cbr, &self.cfg, kbps);
         if ok {
-            self.bitrate_kbps.store(kbps, Ordering::Relaxed);
+            *current = kbps;
         }
         ok
     }
@@ -561,13 +573,15 @@ impl VideoEncoder {
         let (w, h) = (self.cfg.width, self.cfg.height);
         log::warn!("Codificador {} {w}×{h} sin respuesta ({reason}): se recrea la sesión", self.cfg.kind.label());
         let (shared, ctx, cfg, input_size) = (self.shared.clone(), self.ctx.clone(), self.cfg.clone(), self.input_size);
-        let kbps = self.bitrate_kbps();
         let rebuild = move || {
             platform::process::set_thread_qos(platform::process::ThreadQos::UserInitiated);
-            let opened = objc2::rc::autoreleasepool(|_| open_session(&cfg, input_size, kbps, &ctx));
-            match opened {
-                Ok(opened) => {
-                    let old = install(&shared, &ctx, opened);
+            let rebuilt = objc2::rc::autoreleasepool(|_| {
+                let kbps = *shared.bitrate_kbps.lock();
+                let opened = open_session(&cfg, input_size, kbps, &ctx)?;
+                install(&shared, &ctx, &cfg, kbps, opened)
+            });
+            match rebuilt {
+                Ok(old) => {
                     shared.rebuilds.fetch_add(1, Ordering::Relaxed);
                     log::info!("Codificador {w}×{h} recreado");
                     // La anterior está dañada o colgada: invalidarla evita que su
@@ -732,6 +746,25 @@ fn encoders_emit_periodic_keyframes_in_media_time() {
         let keyframes: Vec<_> = rx.into_iter().filter(|p| !p.header && p.keyframe).map(|p| p.ts_ms).collect();
         assert!(keyframes.starts_with(&[0]) && keyframes.len() >= 2, "{kind:?}: {keyframes:?}");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn replacement_session_applies_bitrate_changes_that_arrived_during_warmup() {
+    let cfg = VideoEncoderConfig {
+        width: 640, height: 360, fps: 30, bitrate_kbps: 10_000, keyframe_sec: 2,
+        kind: EncoderKind::H264Hardware, profile: H264Profile::High, rate_control: RateControl::Cbr,
+        real_time: true, quality: None,
+    };
+    let encoder = VideoEncoder::new(&cfg, Box::new(|_| {})).unwrap();
+    let opened = open_session(&cfg, encoder.input_size, 10_000, &encoder.ctx).unwrap();
+    assert!(encoder.set_bitrate(8_000));
+    let old = install(&encoder.shared, &encoder.ctx, &cfg, 10_000, opened).unwrap();
+    old.session.invalidate();
+    let live = encoder.shared.live.lock();
+    let key = if live.cbr { kVTCompressionPropertyKey_ConstantBitRate() } else { kVTCompressionPropertyKey_AverageBitRate() };
+    let actual = live.session.get(key).unwrap();
+    assert_eq!(actual.downcast_ref::<CFNumber>().unwrap().as_i32(), Some(8_000_000));
 }
 
 #[cfg(test)]

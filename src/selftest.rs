@@ -296,7 +296,7 @@ pub fn run(args: &[String]) -> i32 {
             std::thread::sleep(Duration::from_millis(100));
         }
         // Como la interfaz cada segundo: reabre cámaras y micro caídos o colgados.
-        engine.check_audio_devices();
+        engine.check_audio_devices(true);
         if resync && (i + 1 == secs / 3 || i + 1 == secs * 2 / 3) {
             if !engine.resync_stream() {
                 eprintln!("FALLO: ningún destino conectado para resincronizar");
@@ -354,11 +354,16 @@ pub fn run(args: &[String]) -> i32 {
             if levels.system_live { "" } else { " (sin señal)" },
         );
         println!(
-            "t={}s fps={:.1} codificados={} retrasados={} kbps={} cpu={:.1}% mem={:.0}MB grab={}KB destinos={:?}",
+            "t={}s fps={:.1} codificados={} retrasados={} composición_fallida={} codificación_fallida={} pistas_tardías={} red_perdidos={} grabación_paquetes_perdidos={} kbps={} cpu={:.1}% mem={:.0}MB grab={}KB destinos={:?}",
             i + 1,
             s.render_fps,
             s.frames_encoded,
-            s.frames_lagged,
+            s.losses.composition_skipped,
+            s.losses.composition_failed,
+            s.losses.encoding_failed,
+            s.losses.encoding_late,
+            s.losses.network_dropped,
+            s.losses.recording_packets,
             s.total_kbps,
             s.cpu_percent,
             s.mem_mb,

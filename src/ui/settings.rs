@@ -327,7 +327,12 @@ impl SettingsView {
         };
         let [name_placeholder, server_placeholder, key_placeholder] = dest_placeholders();
         let name = field(&dest.name, name_placeholder, false, |d, v| d.name = if v.is_empty() { d.platform.label().into() } else { v }, cx);
-        let server = field(&dest.server, server_placeholder, false, |d, v| d.server = v, cx);
+        let server = field(&dest.server, server_placeholder, false, |d, v| {
+            if d.platform == Platform::Twitch && d.server != v {
+                d.key.clear();
+            }
+            d.server = v;
+        }, cx);
         let key = field(&dest.key, key_placeholder, true, |d, v| d.key = v, cx);
         self.dests.push(DestInputs { id, name, server, key });
     }
@@ -414,6 +419,7 @@ impl SettingsView {
     fn remove_dest(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let m = self.main.read(cx);
         let Some(dest) = m.config.destinations.iter().find(|d| d.id == id) else { return };
+        if m.starting_output() { return; }
         let detail = if m.engine.is_streaming() {
             tr(
                 "Se desconectará este destino y se borrarán sus ajustes. Si es el último, terminará la transmisión.",
@@ -434,6 +440,7 @@ impl SettingsView {
                 return;
             }
             this.update(cx, |this, cx| {
+                if this.main.read(cx).starting_output() { return; }
                 this.main.update(cx, |m, cx| {
                     m.disconnect_destination(id);
                     m.config.destinations.retain(|d| d.id != id);
@@ -607,7 +614,7 @@ enum TwitchOption {
 /// Cambia una opción de Twitch del destino `id`.
 fn set_twitch(main: &Entity<MainView>, id: u64, option: TwitchOption) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
     on(main, move |m: &mut MainView, on: &bool, _, cx| {
-        if matches!(option, TwitchOption::TestMode) && m.engine.is_streaming() {
+        if matches!(option, TwitchOption::TestMode) && (m.engine.is_streaming() || m.starting_output()) {
             return;
         }
         if let Some(d) = m.config.destinations.iter_mut().find(|d| d.id == id) {
@@ -629,7 +636,7 @@ fn twitch_block(ix: usize, dest: &Destination, main: &Entity<MainView>, m: &Main
     let main = main.clone();
     let id = dest.id;
     let vertical_on = m.config.vertical.enabled;
-    let streaming = m.engine.is_streaming();
+    let streaming = m.engine.is_streaming() || m.starting_output();
     let status = (dest.enhanced && m.stats.streaming).then(|| m.stats.enhanced.clone()).flatten().map(|state| match state {
         EnhancedState::Preparing => {
             (tr("Pidiendo las calidades a Twitch…", "Requesting qualities from Twitch…").to_string(), theme.muted_foreground)
@@ -815,8 +822,8 @@ impl SettingsView {
                 )
                 .child(footnote(
                     tr(
-                        "Las claves se guardan sólo en este Mac (archivo con permisos 600).",
-                        "Keys are stored only on this Mac (file with 600 permissions).",
+                        "Las claves y los tokens se guardan en el llavero de macOS.",
+                        "Stream keys and tokens are stored in macOS Keychain.",
                     ),
                     cx,
                 )),
@@ -912,7 +919,7 @@ impl SettingsView {
                 div()
                     .debug_selector(move || format!("settings-dest-on-{ix}"))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(Switch::new(("settings-dest-on", ix)).small().checked(dest.enabled).on_change(switch_changed)),
+                    .child(Switch::new(("settings-dest-on", ix)).disabled(m.starting_output()).small().checked(dest.enabled).on_change(switch_changed)),
             )
             .child(lucide(if expanded { "chevron-down" } else { "chevron-right" }).size(px(16.)).text_color(muted));
         let details = expanded.then(|| {
@@ -937,9 +944,9 @@ impl SettingsView {
                 })
                 .when(linked_youtube, |el| el.child(super::youtube::settings_block(&youtube, &main, cx)))
                 .when(named, |el| el.child(labeled(tr("Nombre", "Name"), Input::new(&inputs.name).small(), cx)))
-                .child(labeled(tr("Servidor", "Server"), Input::new(&inputs.server).small(), cx))
                 .when(!key_from_account, |el| {
-                    el.child(labeled(tr("Clave de emisión", "Stream key"), Input::new(&inputs.key).small().mask_toggle(), cx))
+                    el.child(labeled(tr("Servidor", "Server"), Input::new(&inputs.server).disabled(m.starting_output()).small(), cx))
+                        .child(labeled(tr("Clave de emisión", "Stream key"), Input::new(&inputs.key).disabled(m.starting_output()).small().mask_toggle(), cx))
                         .child(
                             h_flex()
                                 .gap_1p5()
@@ -954,7 +961,7 @@ impl SettingsView {
                     let options = Canvas::ALL.map(|canvas| (canvas.label().into(), canvas)).to_vec();
                     el.child(labeled(
                         tr("Lienzo", "Canvas"),
-                        h_flex().child(super::dropdown(("settings-dest-canvas", ix), options, dest.canvas, false, move |canvas, _, cx| {
+                        h_flex().child(super::dropdown(("settings-dest-canvas", ix), options, dest.canvas, m.starting_output(), move |canvas, _, cx| {
                             weak.update(cx, |m, cx| {
                                 if let Some(d) = m.config.destinations.iter_mut().find(|d| d.id == id) {
                                     d.canvas = canvas;
@@ -979,6 +986,7 @@ impl SettingsView {
                     el.child(
                         h_flex().justify_end().child(div().debug_selector(move || format!("remove-destination-{ix}")).child(
                             Button::new(("settings-dest-del", ix))
+                                .disabled(m.starting_output())
                                 .ghost()
                                 .small()
                                 .icon(IconName::Delete)

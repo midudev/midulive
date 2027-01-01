@@ -31,11 +31,14 @@ pub enum DestState {
 pub struct DestStatus {
     pub id: u64,
     pub name: String,
+    max_video_kbps: u32,
     /// Modo de la clave publicada, independiente de los ajustes posteriores.
     pub test_mode: bool,
     delivery: Mutex<Delivery>,
     video_bytes_sent: AtomicU64,
+    /// Descartes por congestión, sin incluir pistas que ya llegaron tarde.
     pub dropped_frames: AtomicU64,
+    pub late_frames: AtomicU64,
     /// Fotogramas de vídeo recibidos para este destino, enviados o descartados.
     pub total_frames: AtomicU64,
     pub kbps: AtomicU32,
@@ -64,10 +67,13 @@ impl PendingHeaders {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DropCause { Congestion, LateTrack }
+
 struct Delivery {
     state: DestState,
-    /// Pistas que esperan un keyframe tras llenarse la cola.
-    recovery: BTreeMap<u8, Option<Instant>>,
+    /// Hasta el siguiente keyframe, los deltas se pierden por la misma causa.
+    recovery: BTreeMap<u8, (DropCause, Option<Instant>)>,
     pending_headers: PendingHeaders,
     overflows: u64,
 }
@@ -75,6 +81,12 @@ struct Delivery {
 impl Delivery {
     fn new(state: DestState) -> Self {
         Self { state, recovery: BTreeMap::new(), pending_headers: PendingHeaders::default(), overflows: 0 }
+    }
+
+    fn congestion(&mut self, track: u8) {
+        // Si se pierde el propio keyframe, los siguientes deltas ya dependen de él.
+        // Conserva el plazo de la última petición para no saturar el codificador.
+        self.recovery.entry(track).or_insert((DropCause::Congestion, None)).0 = DropCause::Congestion;
     }
 
     fn enqueue(&mut self, tx: &Sender<Msg>, pkt: &MediaPacket) -> Result<(), TrySendError<Msg>> {
@@ -85,7 +97,7 @@ impl Delivery {
     }
 
     fn keyframes_due(&mut self, now: Instant) -> Vec<u8> {
-        self.recovery.iter_mut().filter_map(|(&track, last)| {
+        self.recovery.iter_mut().filter_map(|(&track, (_, last))| {
             if last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1)) {
                 return None;
             }
@@ -108,11 +120,13 @@ impl DestStatus {
         Self {
             id: dest.id,
             name: dest.name.clone(),
+            max_video_kbps: dest.platform.max_bitrate_kbps(),
             test_mode: dest.platform == crate::config::Platform::Twitch
                 && dest.key.trim().split_once('?').is_some_and(|(_, query)| query.split('&').any(|p| p == "bandwidthtest=true")),
             delivery: Mutex::new(Delivery::new(DestState::Connecting)),
             video_bytes_sent: AtomicU64::new(0),
             dropped_frames: AtomicU64::new(0),
+            late_frames: AtomicU64::new(0),
             total_frames: AtomicU64::new(0),
             kbps: AtomicU32::new(0),
         }
@@ -320,6 +334,14 @@ impl Broadcaster {
         self.outputs.is_empty()
     }
 
+    pub(super) fn uses_secondary_audio(&self) -> bool {
+        self.outputs.iter().any(|o| o.audio_track != 0)
+    }
+
+    pub(super) fn max_video_kbps(&self) -> Option<u32> {
+        self.outputs.iter().map(|o| o.status.max_video_kbps).min()
+    }
+
     pub fn statuses(&self) -> Vec<Arc<DestStatus>> {
         self.outputs.iter().map(|o| o.status.clone()).collect()
     }
@@ -344,11 +366,8 @@ impl Broadcaster {
         for out in &self.outputs {
             let mut delivery = out.status.delivery.lock();
             if delivery.state == DestState::Live {
-                delivery.recovery.entry(track).or_insert(None);
-                if track == 0 {
-                    out.status.total_frames.fetch_add(1, Ordering::Relaxed);
-                    out.status.dropped_frames.fetch_add(1, Ordering::Relaxed);
-                }
+                delivery.recovery.entry(track).or_insert((DropCause::LateTrack, None));
+                out.status.late_frames.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -385,6 +404,12 @@ impl Broadcaster {
             if delivery.state != DestState::Live {
                 continue;
             }
+            if is_video_frame && !pkt.keyframe
+                && matches!(delivery.recovery.get(&pkt.track), Some((DropCause::LateTrack, _)))
+            {
+                out.status.late_frames.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             // Con varias pistas sólo cuenta la principal (son las mismas imágenes).
             if is_video_frame && pkt.track == 0 {
                 out.status.total_frames.fetch_add(1, Ordering::Relaxed);
@@ -414,7 +439,7 @@ impl Broadcaster {
                 if pkt.track == 0 {
                     out.status.dropped_frames.fetch_add(1, Ordering::Relaxed);
                 }
-                delivery.recovery.entry(pkt.track).or_insert(None);
+                delivery.congestion(pkt.track);
                 continue;
             }
             match delivery.enqueue(&out.tx, pkt) {
@@ -433,7 +458,7 @@ impl Broadcaster {
                     }
                     // Sólo los fotogramas de la pista afectada dependen del vídeo perdido.
                     if pkt.kind == PacketKind::Video {
-                        delivery.recovery.entry(pkt.track).or_insert(None);
+                        delivery.congestion(pkt.track);
                     }
                 }
                 Err(TrySendError::Disconnected(_)) => {}
@@ -918,6 +943,21 @@ mod tests {
         let mut audio = audio_frame(&[], 1240);
         assert!(clock.prepare(&mut audio));
         assert_eq!(audio.ts_ms, 740);
+    }
+
+    #[test]
+    fn late_encoded_tracks_are_not_network_drops() {
+        let (broadcaster, status, _rx) = output_with_one_slot();
+        status.set(DestState::Live);
+        broadcaster.late_video(0);
+        broadcaster.push(&crate::engine::flv::video_frame(&[], false, 40, 0, false));
+        assert_eq!(status.late_frames.load(Ordering::Relaxed), 2);
+        assert_eq!(status.total_frames.load(Ordering::Relaxed), 0);
+        broadcaster.push(&crate::engine::flv::video_frame(&[], true, 80, 0, false));
+        broadcaster.push(&crate::engine::flv::video_frame(&[], false, 120, 0, false));
+        assert_eq!(status.total_frames.load(Ordering::Relaxed), 2);
+        assert_eq!(status.dropped_frames.load(Ordering::Relaxed), 1);
+        assert_eq!(status.late_frames.load(Ordering::Relaxed), 2);
     }
 
     #[test]

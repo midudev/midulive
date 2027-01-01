@@ -45,6 +45,15 @@ fn deleting_a_destination_stops_only_that_publication_after_confirmation(cx: &mu
     cx.update(|window, cx| {
         main.update(cx, |m, cx| {
             m.start_stream(window, cx);
+            m.start_stream(window, cx);
+            assert!(m.starting_output());
+            assert!(!m.stats.streaming);
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        main.update(cx, |m, cx| {
+            assert!(m.stats.streaming && !m.starting_output());
             m.engine.start_record(&m.config).unwrap();
             settings::open(m, window, cx);
         });
@@ -89,6 +98,23 @@ fn deleting_a_destination_stops_only_that_publication_after_confirmation(cx: &mu
 }
 
 #[gpui_kit::test]
+fn read_only_profile_shows_a_persistent_warning_and_cannot_save_on_close(cx: &mut TestAppContext) {
+    let mut config = test_config();
+    config.read_only = true;
+    let path = crate::config::Config::path();
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    let mut cx = VisualTestContext::from_window(handle, cx);
+    cx.executor().advance_clock(Duration::from_secs(7));
+    cx.update(|window, cx| assert_eq!(window.notifications(cx).len(), 1));
+    main.update(&mut cx, |m, _| {
+        m.save_now();
+        assert!(!path.exists());
+        m.engine.shutdown();
+    });
+}
+
+#[gpui_kit::test]
 fn lost_recording_stops_rec_and_leaves_a_persistent_error(cx: &mut TestAppContext) {
     // El hilo real del MP4 despierta la tarea de notificación de GPUI.
     cx.executor().allow_parking();
@@ -101,7 +127,18 @@ fn lost_recording_stops_rec_and_leaves_a_persistent_error(cx: &mut TestAppContex
     let main = shell.read_with(cx, |s, _| s.main().clone());
     let mut cx = VisualTestContext::from_window(handle, cx);
     main.update(&mut cx, |m, _| m.engine.start_stream(&m.config).unwrap());
-    let toggle = |cx: &mut VisualTestContext| cx.update(|window, cx| main.update(cx, |m, cx| m.toggle_record(window, cx)));
+    let toggle = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| main.update(cx, |m, cx| {
+            let start = !m.stats.recording;
+            m.toggle_record(window, cx);
+            if start {
+                assert!(m.starting_output());
+                assert!(!m.stats.recording);
+                m.toggle_record(window, cx);
+            }
+        }));
+        cx.run_until_parked();
+    };
     toggle(&mut cx);
     assert!(main.read_with(&cx, |m, _| m.stats.recording));
     let path = files.path().read_dir().unwrap().next().unwrap().unwrap().path();
@@ -141,4 +178,52 @@ fn lost_recording_stops_rec_and_leaves_a_persistent_error(cx: &mut TestAppContex
         assert!(m.stats.record_error.is_none());
         m.engine.shutdown();
     });
+}
+
+#[gpui_kit::test]
+fn failed_destination_start_rolls_back_without_stopping_the_stream(cx: &mut TestAppContext) {
+    let mut config = test_config();
+    let mut invalid = test_support::local_dest();
+    invalid.server = "invalid".into();
+    invalid.enabled = false;
+    let id = invalid.id;
+    config.destinations = vec![test_support::local_dest(), invalid];
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    let mut cx = VisualTestContext::from_window(handle, cx);
+    cx.update(|window, cx| main.update(cx, |m, cx| {
+        m.engine.start_stream(&m.config).unwrap();
+        m.set_destination_enabled(id, true, window, cx);
+        assert!(m.starting_output());
+    }));
+    cx.run_until_parked();
+    main.read_with(&cx, |m, _| {
+        assert!(!m.starting_output());
+        assert!(!m.config.destinations[1].enabled);
+        assert!(m.stats.streaming);
+        assert_eq!(m.stats.dests.len(), 1);
+        m.engine.shutdown();
+    });
+}
+
+#[gpui_kit::test]
+fn queued_recording_cannot_start_after_shutdown(cx: &mut TestAppContext) {
+    let files = tempfile::tempdir().unwrap();
+    let mut config = test_config();
+    config.output.record_dir = files.path().to_string_lossy().into_owned();
+    let (handle, shell) = open_shell(cx, config);
+    let main = shell.read_with(cx, |s, _| s.main().clone());
+    let mut cx = VisualTestContext::from_window(handle, cx);
+    cx.update(|window, cx| main.update(cx, |m, cx| {
+        m.toggle_record(window, cx);
+        assert!(m.starting_output());
+        m.engine.shutdown();
+    }));
+    cx.run_until_parked();
+    main.read_with(&cx, |m, _| {
+        assert!(!m.starting_output());
+        assert!(!m.engine.is_recording());
+        assert!(m.stats.encoders.is_empty());
+    });
+    assert!(files.path().read_dir().unwrap().next().is_none());
 }
