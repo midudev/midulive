@@ -15,6 +15,7 @@ type Stereo = [f32; 2];
 struct Input {
     client: IAudioClient,
     capture: IAudioCaptureClient,
+    channels: u16,
     queue: VecDeque<Stereo>,
     peak: f32,
 }
@@ -25,13 +26,25 @@ impl Input {
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)?;
             let device =
                 devices.GetDefaultAudioEndpoint(if loopback { eRender } else { eCapture }, eMultimedia)?;
+            // Some microphone drivers only expose a mono capture pin, even
+            // with shared-mode sample rate conversion. Use a fresh client on retry.
+            let stereo = Self::open(&device, loopback, 2);
+            if loopback {
+                stereo
+            } else {
+                stereo.or_else(|_| Self::open(&device, false, 1))
+            }
+        }
+    }
+    fn open(device: &IMMDevice, loopback: bool, channels: u16) -> Result<Self> {
+        unsafe {
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             let format = WAVEFORMATEX {
                 wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
-                nChannels: 2,
+                nChannels: channels,
                 nSamplesPerSec: 48000,
-                nAvgBytesPerSec: 48000 * 8,
-                nBlockAlign: 8,
+                nAvgBytesPerSec: 48000 * 4 * u32::from(channels),
+                nBlockAlign: 4 * channels,
                 wBitsPerSample: 32,
                 cbSize: 0,
             };
@@ -44,6 +57,7 @@ impl Input {
             Ok(Self {
                 client,
                 capture,
+                channels,
                 queue: VecDeque::with_capacity(8192),
                 peak: 0.,
             })
@@ -61,8 +75,9 @@ impl Input {
                 if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
                     self.queue.extend(std::iter::repeat_n([0.; 2], n as usize));
                 } else {
-                    let frames = std::slice::from_raw_parts(data.cast::<Stereo>(), n as usize);
-                    for &frame in frames {
+                    let channels = self.channels as usize;
+                    let samples = std::slice::from_raw_parts(data.cast::<f32>(), n as usize * channels);
+                    for frame in stereo_frames(samples, channels) {
                         self.peak = self.peak.max(frame[0].abs()).max(frame[1].abs());
                         self.queue.push_back(frame);
                     }
@@ -75,6 +90,21 @@ impl Input {
         self.queue.drain(..excess);
         Ok(())
     }
+}
+fn stereo_frames(samples: &[f32], channels: usize) -> impl Iterator<Item = Stereo> + '_ {
+    samples
+        .chunks_exact(channels)
+        .map(move |frame| [frame[0], frame[channels - 1]])
+}
+
+#[test]
+fn mono_is_centred_and_stereo_preserves_channels() {
+    let pcm = [-0.5, 0.1, 0.7, -0.3];
+    assert_eq!(stereo_frames(&pcm, 1).collect::<Vec<_>>(), pcm.map(|v| [v, v]));
+    assert_eq!(
+        stereo_frames(&pcm, 2).collect::<Vec<_>>(),
+        [[-0.5, 0.1], [0.7, -0.3]]
+    );
 }
 impl Drop for Input {
     fn drop(&mut self) {

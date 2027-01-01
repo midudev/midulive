@@ -42,6 +42,8 @@ pub enum Command {
 }
 #[derive(Default)]
 pub struct Status {
+    /// Only a response to an output command may unlock the start/stop buttons.
+    pub acknowledged: bool,
     pub ready: bool,
     pub live: bool,
     pub rec: bool,
@@ -260,6 +262,7 @@ fn run(
     let mut pending: Vec<Recording> = Vec::new();
     let result = (|| -> Result<()> {
         loop {
+            let mut acknowledged = false;
             // A synchronous encoder can consume the whole frame budget. Poll
             // commands without an extra timer sleep if the next frame is due.
             let wait = match &session {
@@ -309,7 +312,8 @@ fn run(
                                 }
                             }
                             Command::StopRecord => report(events, session.take().unwrap().finish()),
-                            Command::StopStream => s.outputs.stop_stream(),
+                            Command::StopStream if s.outputs.file.is_some() => s.outputs.stop_stream(),
+                            Command::StopStream => report(events, session.take().unwrap().finish()),
                             _ => {}
                         }
                         Ok(())
@@ -317,7 +321,7 @@ fn run(
                     if let Err(e) = action {
                         events.send(Event::Notice(format!("{e:#}")))?;
                     }
-                    last_status = Instant::now() - Duration::from_secs(1);
+                    acknowledged = true;
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -379,8 +383,9 @@ fn run(
                 dirty = false;
                 last_preview = Instant::now();
             }
-            if last_status.elapsed() >= Duration::from_millis(200) {
+            if acknowledged || last_status.elapsed() >= Duration::from_millis(200) {
                 let mut status = Status {
+                    acknowledged,
                     ready: sources.ready(),
                     levels: sources.sound.levels(),
                     ..Default::default()

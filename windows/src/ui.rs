@@ -536,15 +536,19 @@ impl App {
         while let Some(worker) = &self.studio {
             match worker.rx.try_recv() {
                 Ok(Event::Status(s)) => {
-                    if (s.ready && !self.status.ready) || self.pending {
+                    if s.acknowledged {
+                        self.pending = false;
+                    }
+                    let message = text(w.get(STATUS));
+                    if (s.ready && message == tr("Iniciando captura…", "Starting capture…"))
+                        || (s.acknowledged && message == tr("Procesando…", "Working…"))
+                    {
                         set(w.get(STATUS), "");
                     }
-                    self.pending = false;
                     self.status = s;
                     changed = true;
                 }
                 Ok(Event::Notice(e)) => {
-                    self.pending = false;
                     changed = true;
                     set(w.get(STATUS), &e);
                     unsafe {
@@ -578,7 +582,6 @@ impl App {
                     }
                 }
                 Ok(Event::Saved(path)) => {
-                    self.pending = false;
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                     set(
                         w.get(STATUS),
@@ -592,6 +595,9 @@ impl App {
                     self.studio = None;
                     self.status = Status::default();
                     self.pending = false;
+                    if text(w.get(STATUS)) == tr("Iniciando captura…", "Starting capture…") {
+                        set(w.get(STATUS), "");
+                    }
                     changed = true;
                     if self.closing {
                         return true;

@@ -245,3 +245,56 @@ fn reconnect_and_stop_recording_without_interrupting_a_healthy_stream() -> Resul
     assert_eq!(first.payload[0] >> 4, 1, "restarted without an IDR");
     Ok(())
 }
+
+/// Check process-wide handles in an isolated test process so other test
+/// threads opening sockets and windows cannot contaminate the count.
+#[test]
+#[ignore = "Run separately to sample process handles between recordings"]
+fn repeated_recordings_release_windows_handles() -> Result<()> {
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+    let handles = || -> Result<u32> {
+        let mut count = 0;
+        unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count)? };
+        Ok(count)
+    };
+    let _com = Apartment::new()?;
+    let _media = Media::start()?;
+    let gpu = Gpu::new(
+        Format {
+            width: 320,
+            height: 180,
+            fps: 30,
+            kbps: 700,
+        },
+        None,
+        true,
+    )?;
+    let dir = tempfile::tempdir()?;
+    let mut layer = None;
+    gpu.upload(&mut layer, (1, 1), &[29, 180, 236, 255])?;
+    gpu.compose(layer.as_ref(), None, 0)?;
+    let mut warm = 0;
+    for cycle in 1..=55 {
+        let mut session = Session::new(&gpu, true)?;
+        session.outputs.record(dir.path().to_str().unwrap())?;
+        for i in 0..8 {
+            assert!(session.video(&gpu, i)?);
+            while session.audio_samples < (i + 1) * 1600 {
+                session.audio(&[0; BLOCK * 2])?;
+            }
+        }
+        let file = session.finish()?.unwrap();
+        assert_eq!(file.dropped_packets(), 0);
+        std::fs::remove_file(file.path)?;
+        if cycle % 10 == 5 {
+            std::thread::sleep(Duration::from_millis(100));
+            let count = handles()?;
+            println!("{cycle} recording cycles · {count} process handles");
+            if cycle == 5 {
+                warm = count;
+            }
+        }
+    }
+    assert!(handles()? <= warm + 24, "Growing process handle count");
+    Ok(())
+}
