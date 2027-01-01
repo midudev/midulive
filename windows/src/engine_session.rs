@@ -25,6 +25,24 @@ const TICKS: i64 = 10_000_000;
 pub fn timestamp(n: u64, rate: u32) -> i64 {
     (n as i64 * TICKS) / i64::from(rate)
 }
+
+/// A short driver stall need not punch a hole in the output timeline. Allow
+/// one overdue frame, then return to the wall clock on sustained overload.
+/// The regular capture, composition and encoder path still runs for each tick.
+pub fn scheduled_tick(now: u64, next: u64) -> u64 {
+    if now.saturating_sub(next) == 1 { next } else { now }
+}
+
+#[test]
+fn clock_recovers_one_overdue_frame_without_accumulating_delay() {
+    let mut next = 0;
+    for (now, expected) in [(0, 0), (2, 1), (2, 2), (3, 3), (6, 6), (7, 7), (36000, 36000)] {
+        let tick = scheduled_tick(now, next);
+        assert_eq!(tick, expected);
+        assert!(tick >= next && now - tick <= 1);
+        next = tick + 1;
+    }
+}
 /// Return to the OS until the earliest audio or video deadline. A hardware
 /// encoder without input credit needs a bounded retry, not a spin loop.
 pub fn wait_time(elapsed: Duration, next: u64, fps: u32, samples: u64, retry: bool) -> Duration {
@@ -98,6 +116,7 @@ impl Session {
         self.video.accelerated()
     }
 
+    #[cfg(test)]
     pub fn threaded(&self) -> bool {
         matches!(self.video.codec, crate::encoder::Codec::Threaded(_))
     }

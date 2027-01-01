@@ -45,7 +45,9 @@ jobs:
       run:
         working-directory: windows
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - run: rustup show active-toolchain
       - run: cargo fmt --check
       - run: cargo test --locked --release -- --test-threads=1 --show-output
@@ -57,17 +59,17 @@ jobs:
       - run: ./smoke.ps1
       - run: cargo test --locked --release -- --ignored hosted_display_frame
       - run: cargo test --locked --release -- --ignored studio_layout
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: studio-preview
           path: windows/target/studio.bmp
           retention-days: 2
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: windows-x64
           path: windows/target/release/Midulive.exe
           if-no-files-found: error
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: synthetic-mp4
           path: |
@@ -78,7 +80,7 @@ jobs:
       - name: Capture, resize and record a test window
         run: cargo test --locked --release -- --ignored capture_window_resize_preview_and_record --nocapture
       - run: ./package.ps1
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: windows-beta-package
           path: windows/target/package/*
@@ -91,7 +93,7 @@ jobs:
           if ((Get-FileHash target/base.zip).Hash -ne 'aca8f930071086291436be0663d9ee3c5c1f267687d87a86bdec78aa3ad07a33') { throw 'Unexpected reference package' }
           Expand-Archive target/base.zip target/base
           ./benchmark.ps1 -Baseline (Resolve-Path target/base/Midulive.exe)
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: github.event_name == 'push' && github.ref == 'refs/heads/perf-native' && github.repository == 'midudev/midulive'
         with:
           name: windows-paired

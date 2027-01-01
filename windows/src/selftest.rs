@@ -30,14 +30,13 @@ pub fn run(software: bool) -> Result<()> {
     session.outputs.record(folder.to_str().context("Output path")?)?;
     let encoder = if session.accelerated() {
         "hardware"
-    } else if session.threaded() {
-        "software (pipelined)"
     } else {
-        "software"
+        "software (pipelined)"
     };
     const SECONDS: u64 = 10;
     let mut next = 0;
     let mut longest_gap = 0;
+    let mut recovered = 0;
     let mut late = Vec::with_capacity(600);
     let mut work = Vec::with_capacity(600);
     let scheduled = session.clock.scheduled();
@@ -46,7 +45,8 @@ pub fn run(software: bool) -> Result<()> {
         if now >= Duration::from_secs(SECONDS).as_nanos() {
             break;
         }
-        let tick = (now * 60 / 1_000_000_000) as u64;
+        let due = (now * 60 / 1_000_000_000) as u64;
+        let tick = crate::session::scheduled_tick(due, next);
         if tick >= next {
             let deadline = u128::from(next) * 1_000_000_000 / 60;
             for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -63,6 +63,7 @@ pub fn run(software: bool) -> Result<()> {
             gpu.upload(&mut scene, (320, 180), &pixels)?;
             gpu.compose(scene.as_ref(), camera.as_ref(), (tick / 150) as usize % 4)?;
             if session.video(&gpu, tick)? {
+                recovered += u64::from(due > tick);
                 late.push(((now - deadline) / 1000) as u64);
                 work.push(((session.started.elapsed().as_nanos() - now) / 1000) as u64);
                 longest_gap = longest_gap.max(tick - next);
@@ -116,6 +117,7 @@ pub fn run(software: bool) -> Result<()> {
         600u64.saturating_sub(frames)
     )?;
     writeln!(report, "Encoded: {encoded}/600")?;
+    writeln!(report, "Overdue frames recovered: {recovered}")?;
     writeln!(report, "Recording packets dropped: {}", file.dropped_packets())?;
     ensure!(frames > 0, "No frames submitted");
     writeln!(report, "MMCSS capture: {scheduled}")?;
