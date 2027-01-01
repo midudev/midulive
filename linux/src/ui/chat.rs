@@ -38,6 +38,8 @@ pub struct Panel {
     list: gtk::Box,
     lines: RefCell<VecDeque<Line>>,
     handle: RefCell<Option<ChatHandle>>,
+    /// Tells the events of this connection from those of the one before.
+    session: Cell<u32>,
     /// Keep following new messages until somebody scrolls back.
     follow: Rc<Cell<bool>>,
 }
@@ -88,6 +90,7 @@ impl Panel {
             list,
             lines: RefCell::default(),
             handle: RefCell::default(),
+            session: Cell::new(0),
             follow,
         }
     }
@@ -165,12 +168,16 @@ impl Panel {
         let (events, received) = async_channel::bounded(256);
         self.handle
             .replace(Some(chat::connect(Arc::new(Client::guest()), name, events)));
+        let session = self.session.get().wrapping_add(1);
+        self.session.set(session);
         let weak = app.weak.get().cloned().unwrap_or_default();
         // Ends by itself: dropping the handle closes the sending side.
         glib::spawn_future_local(async move {
             while let Ok(event) = received.recv().await {
                 match weak.upgrade() {
-                    Some(app) if app.chat.handle.borrow().is_some() => app.chat.apply(event),
+                    Some(app) if app.chat.handle.borrow().is_some() && app.chat.session.get() == session => {
+                        app.chat.apply(event);
+                    }
                     _ => break,
                 }
             }

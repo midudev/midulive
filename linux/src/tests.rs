@@ -65,7 +65,13 @@ fn record_and_publish_locally(height: u32, seconds: u32) -> Result<()> {
     }
     let report = session::run(s, Arc::default(), |_| {}, None)?;
     assert_eq!(report.frames, u64::from(seconds) * 60);
-    assert_eq!(report.audio, (u64::from(seconds) * 48_000).div_ceil(1024));
+    // Some encoders also deliver the blocks of their own delay.
+    let blocks = (u64::from(seconds) * 48_000).div_ceil(1024);
+    assert!(
+        (blocks..=blocks + 3).contains(&report.audio),
+        "{} of {blocks} blocks",
+        report.audio
+    );
     assert_eq!((report.connected, report.destinations), (3, 3));
     let recording = report.recording.unwrap();
     assert_eq!(recording.dropped_packets(), 0);

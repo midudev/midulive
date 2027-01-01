@@ -161,8 +161,13 @@ fn draw(key: &Key) -> Result<(gst::Buffer, VideoOverlayFormatFlags)> {
 }
 
 impl Overlays {
-    /// Layers from the back to the front. Only draws what changed.
-    pub fn compose(&mut self, layers: &[(u64, Kind, Pixels)]) -> Result<Option<VideoOverlayComposition>> {
+    /// Layers from the back to the front. Only draws what changed. One that
+    /// cannot be drawn is left out, and the first problem is returned too.
+    pub fn compose(
+        &mut self,
+        layers: &[(u64, Kind, Pixels)],
+    ) -> (Option<VideoOverlayComposition>, Option<anyhow::Error>) {
+        let mut problem = None;
         self.0
             .retain(|id, _| layers.iter().any(|(layer, ..)| layer == id));
         let mut boxes = Vec::with_capacity(layers.len());
@@ -176,8 +181,16 @@ impl Overlays {
                 height: ((f64::from(at.h) * shrink) as i32).max(1),
             };
             if self.0.get(id).is_none_or(|drawn| drawn.key != key) {
-                let (pixels, format) = draw(&key)?;
-                self.0.insert(*id, Drawn { key, pixels, format });
+                match draw(&key) {
+                    Ok((pixels, format)) => {
+                        self.0.insert(*id, Drawn { key, pixels, format });
+                    }
+                    Err(error) => {
+                        self.0.remove(id);
+                        problem.get_or_insert(error);
+                        continue;
+                    }
+                }
             }
             let drawn = &self.0[id];
             boxes.push(VideoOverlayRectangle::new_raw(
@@ -190,8 +203,37 @@ impl Overlays {
             ));
         }
         if boxes.is_empty() {
-            return Ok(None);
+            return (None, problem);
         }
-        Ok(Some(VideoOverlayComposition::new(boxes.iter())?))
+        match VideoOverlayComposition::new(boxes.iter()) {
+            Ok(composition) => (Some(composition), problem),
+            Err(error) => (None, Some(error.into())),
+        }
     }
+}
+
+#[test]
+fn a_missing_picture_does_not_take_the_others_with_it() -> Result<()> {
+    gst::init()?;
+    let at = Pixels {
+        x: 0,
+        y: 0,
+        w: 200,
+        h: 60,
+    };
+    let text = |text: &str| Kind::Text {
+        text: text.into(),
+        color: 0xff_ffff,
+        backdrop: true,
+    };
+    let gone = Kind::Image {
+        path: "/nonexistent/logo.png".into(),
+    };
+    let mut overlays = Overlays::default();
+    let (shown, problem) = overlays.compose(&[(1, text("a"), at), (2, gone, at), (3, text("b"), at)]);
+    assert_eq!(shown.context("Nothing was drawn")?.n_rectangles(), 2);
+    assert!(problem.is_some());
+    let (shown, problem) = overlays.compose(&[(1, text("a"), at)]);
+    assert!(shown.is_some() && problem.is_none());
+    Ok(())
 }

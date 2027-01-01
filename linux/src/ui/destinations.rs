@@ -260,6 +260,8 @@ fn row(app: &Rc<App>, target: &Target) -> Row {
                 target.enabled = on;
             }
         });
+        // It also says how much the chosen platforms accept.
+        super::settings::rebuild(app);
     }));
     remove.connect_clicked(app.on(move |app| {
         if app.collection.borrow().remember_keys {
@@ -365,13 +367,15 @@ fn hint() -> gtk::Label {
 pub fn refresh(app: &Rc<App>, snapshot: &Snapshot) {
     let panel = &app.destinations;
     let live = snapshot.live_since.is_some();
+    // Receivers are matched by order, so the list waits while it connects.
+    let fixed = live || snapshot.busy;
     panel
         .add
-        .set_sensitive(!live && panel.rows.borrow().len() < MAX_DESTINATIONS);
-    panel.plain.set_sensitive(!live);
+        .set_sensitive(!fixed && panel.rows.borrow().len() < MAX_DESTINATIONS);
+    panel.plain.set_sensitive(!fixed);
     let mut receivers = snapshot.receivers.iter();
     for row in &*panel.rows.borrow() {
-        row.root.set_sensitive(!live);
+        row.root.set_sensitive(!fixed);
         let receiver = if live && row.enabled.is_active() {
             receivers.next()
         } else {

@@ -44,6 +44,8 @@ pub struct Snapshot {
     pub recording_since: Option<Instant>,
     /// Preparing the encoder or closing files.
     pub busy: bool,
+    /// The outputs have stopped and their last data is being written.
+    pub finishing: bool,
     pub receivers: Vec<Viewer>,
     pub encoder: Option<Encoder>,
     pub kbps: u32,
@@ -67,13 +69,17 @@ pub struct Program {
 }
 
 impl Program {
-    pub fn start(stage: Arc<Mutex<Option<Arc<Stage>>>>) -> Result<Self> {
+    /// Whoever replaces the canvas holds `changing` until the new one is in
+    /// place, so that no output starts on a canvas that is being abandoned.
+    pub fn start(stage: Arc<Mutex<Option<Arc<Stage>>>>, changing: Arc<Mutex<()>>) -> Result<Self> {
         let (commands, receiver) = crossbeam_channel::unbounded();
         let shared: Arc<Mutex<Snapshot>> = Arc::default();
         let worker = Worker {
             stage,
+            changing,
             shared: shared.clone(),
             encode: None,
+            closing: None,
         };
         let thread = std::thread::Builder::new()
             .name("midulive-output".into())
@@ -86,8 +92,10 @@ impl Program {
     }
 
     pub fn send(&self, command: Command) {
+        // Queued under the lock. The output thread clears `busy` under it too,
+        // and only when nothing is waiting.
+        let mut shared = self.shared.lock();
         if matches!(command, Command::Stream(_) | Command::Record(_)) {
-            let mut shared = self.shared.lock();
             shared.busy = true;
             shared.error = None;
         }
@@ -126,8 +134,11 @@ struct Encode {
 
 struct Worker {
     stage: Arc<Mutex<Option<Arc<Stage>>>>,
+    changing: Arc<Mutex<()>>,
     shared: Arc<Mutex<Snapshot>>,
     encode: Option<Encode>,
+    /// A file that is being completed while the broadcast goes on.
+    closing: Option<Recording>,
 }
 
 fn build(video: &Video, encoder: Encoder) -> Result<(gst::Pipeline, AppSrc, AppSrc)> {
@@ -204,7 +215,10 @@ impl Encode {
         let tap = Arc::new(self.tap.resume(picture, sound));
         self.stage.set_tap(Some(tap.clone()));
         let old = std::mem::replace(&mut self.pipeline, pipeline);
-        let _ = old.set_state(gst::State::Null);
+        // A driver that hangs may never let go of its encoder.
+        let _ = std::thread::Builder::new()
+            .name("midulive-encoder".into())
+            .spawn(move || old.set_state(gst::State::Null));
         self.media.resume(&self.pipeline)?;
         self.tap = tap;
         self.encoder = Encoder::Cpu;
@@ -239,6 +253,9 @@ impl Encode {
     }
 
     fn request(&mut self, command: Command, error: &mut Option<String>) {
+        if let Command::Stream(destinations) = &command {
+            self.media.limit = Destination::bitrate_target(u32::MAX, None, destinations);
+        }
         if self.opened {
             open(&mut self.media.outputs, command, error);
         } else {
@@ -252,17 +269,22 @@ impl Encode {
 
     /// Let the last frames out, then close connections and files.
     fn finish(mut self, drain: bool) -> Option<Recording> {
-        self.stage.set_tap(None);
         if drain && self.opened {
-            let _ = self.tap.video.end_of_stream();
-            let _ = self.tap.audio.end_of_stream();
-            let limit = Instant::now() + Duration::from_secs(5);
-            while !self.media.ended() && Instant::now() < limit {
+            self.tap.close();
+            let start = Instant::now();
+            let mut waiting = true;
+            while !self.media.ended() && start.elapsed() < Duration::from_secs(5) {
+                // Only a canvas that has failed delivers no sound.
+                if waiting && start.elapsed() > Duration::from_millis(500) {
+                    let _ = self.tap.audio.end_of_stream();
+                    waiting = false;
+                }
                 if self.media.pump(None, |_| Ok(())).is_err() {
                     break;
                 }
             }
         }
+        self.stage.set_tap(None);
         let _ = self.pipeline.set_state(gst::State::Null);
         self.media.outputs.finish()
     }
@@ -291,17 +313,20 @@ impl Worker {
                 None => {}
             }
             self.pump(&mut error);
-            self.report(&mut error);
+            self.report(commands, &mut error);
         }
         self.close(true, &mut error);
-        self.report(&mut error);
+        self.report(commands, &mut error);
     }
 
     fn handle(&mut self, command: Command, error: &mut Option<String>) {
         match command {
             command @ (Command::Stream(_) | Command::Record(_)) => {
                 if self.encode.is_none() {
-                    let stage = self.stage.lock().clone();
+                    let stage = {
+                        let _settled = self.changing.lock();
+                        self.stage.lock().clone()
+                    };
                     match stage.context("Nothing on the canvas").and_then(Encode::new) {
                         Ok(encode) => self.encode = Some(encode),
                         Err(e) => {
@@ -319,6 +344,7 @@ impl Worker {
                     encode.pending.retain(|c| !matches!(c, Command::Stream(_)));
                     if encode.media.outputs.file.is_some() {
                         encode.media.outputs.stop_stream();
+                        encode.media.limit = u32::MAX;
                     } else {
                         self.close(true, error);
                     }
@@ -331,7 +357,8 @@ impl Worker {
                         // The sound of the last frame is still on its way.
                         let now = encode.media.position().mseconds() as u32;
                         let file = encode.media.outputs.detach_file(now);
-                        self.saved(file, error);
+                        self.saved(file.as_ref(), error);
+                        self.closing = file;
                     } else {
                         self.close(true, error);
                     }
@@ -344,7 +371,7 @@ impl Worker {
         }
     }
 
-    fn saved(&self, recording: Option<Recording>, error: &mut Option<String>) {
+    fn saved(&self, recording: Option<&Recording>, error: &mut Option<String>) {
         if let Some(recording) = recording {
             if let Some(e) = recording.error() {
                 *error = Some(e);
@@ -358,9 +385,23 @@ impl Worker {
             {
                 let mut shared = self.shared.lock();
                 shared.busy = true;
+                shared.finishing = true;
+                shared.live_since = None;
+                shared.recording_since = None;
+                shared.receivers.clear();
             }
             let recording = encode.finish(drain);
-            self.saved(recording, error);
+            self.saved(recording.as_ref(), error);
+            self.check_closing(error);
+            self.closing = None;
+        }
+    }
+
+    /// The end of a file is written after the recording has stopped.
+    fn check_closing(&mut self, error: &mut Option<String>) {
+        if let Some(e) = self.closing.as_ref().and_then(Recording::error) {
+            *error = Some(e);
+            self.closing = None;
         }
     }
 
@@ -369,6 +410,12 @@ impl Worker {
             return;
         };
         let Err(failure) = encode.pump(error) else {
+            let file = encode.media.outputs.file.as_ref();
+            if file.is_some_and(|(_, file)| file.error().is_some()) {
+                // A full disk. Only the recording ends.
+                self.handle(Command::StopRecord, error);
+            }
+            self.check_closing(error);
             return;
         };
         log::error!("{} stopped: {failure:#}", encode.encoder.plugin());
@@ -386,13 +433,15 @@ impl Worker {
         }
     }
 
-    fn report(&mut self, error: &mut Option<String>) {
+    fn report(&mut self, commands: &Receiver<Command>, error: &mut Option<String>) {
         let mut shared = self.shared.lock();
+        let waiting = !commands.is_empty();
         if let Some(e) = error.take() {
             shared.error = Some(e);
         }
         let Some(encode) = &mut self.encode else {
             *shared = Snapshot {
+                busy: waiting,
                 saved: shared.saved.take(),
                 error: shared.error.take(),
                 ..Snapshot::default()
@@ -403,7 +452,8 @@ impl Worker {
         let outputs = &encode.media.outputs;
         shared.live_since = since(outputs.live.is_some(), shared.live_since);
         shared.recording_since = since(outputs.file.is_some(), shared.recording_since);
-        shared.busy = !encode.opened;
+        shared.busy = waiting || !encode.opened;
+        shared.finishing = false;
         shared.encoder = Some(encode.encoder);
         // The rest changes slowly and locks each connection.
         let (then, frames) = encode.measured;
@@ -417,9 +467,6 @@ impl Worker {
         shared.dropped = encode.tap.dropped.load(Ordering::Relaxed);
         if let Some((_, file)) = &outputs.file {
             shared.dropped += file.dropped_packets();
-            if let Some(e) = file.error() {
-                shared.error = Some(e);
-            }
         }
         shared.receivers = outputs
             .live
@@ -438,7 +485,6 @@ impl Worker {
 /// A GPU encoder that dies mid-broadcast, without needing a GPU.
 #[test]
 fn losing_the_encoder_keeps_the_same_file_and_timeline() -> Result<()> {
-    use crate::stage::Timebase;
     gst::init()?;
     let dir = tempfile::tempdir()?;
     let video = Video {
@@ -447,7 +493,7 @@ fn losing_the_encoder_keeps_the_same_file_and_timeline() -> Result<()> {
         encoder: Encoder::Cpu,
         ..Video::default()
     };
-    let stage = Arc::new(Stage::new(&video, Timebase::start())?);
+    let stage = Arc::new(Stage::new(&video)?);
     stage.play()?;
     let mut encode = Encode::new(stage)?;
     let mut error = None;
@@ -493,5 +539,96 @@ fn losing_the_encoder_keeps_the_same_file_and_timeline() -> Result<()> {
         position.mseconds() >= 1900 && position.mseconds() < 8000,
         "{position}"
     );
+    Ok(())
+}
+
+/// A broadcast that starts with a title alone, gets its camera and microphone
+/// later and then loses the camera for a while.
+#[test]
+fn sources_come_and_go_during_a_recording() -> Result<()> {
+    use crate::stage::{Port, Timebase};
+    gst::init()?;
+    let dir = tempfile::tempdir()?;
+    let stage = Arc::new(Stage::new(&Video {
+        height: 720,
+        fps: 30,
+        encoder: Encoder::Cpu,
+        ..Video::default()
+    })?);
+    stage.play()?;
+    let mut encode = Encode::new(stage.clone())?;
+    let mut error = None;
+    let record = Command::Record(dir.path().to_str().unwrap().to_owned());
+    encode.request(record, &mut error);
+    let time = Timebase::start();
+    let (camera, mic) = (Arc::<Port>::default(), Arc::<Port>::default());
+    let caps = |text: &str| text.parse::<gst::Caps>();
+    let picture = gst::Sample::builder()
+        .caps(&caps(
+            "video/x-raw,format=NV12,width=320,height=180,framerate=30/1,colorimetry=bt709,chroma-site=mpeg2",
+        )?)
+        .buffer(&gst::Buffer::from_slice(vec![128u8; 320 * 180 * 3 / 2]))
+        .build();
+    let sound = caps("audio/x-raw,format=F32LE,rate=48000,channels=2,layout=interleaved")?;
+    for frames in [30, 60, 90, 120, 150] {
+        while encode.media.frames() < frames {
+            encode.pump(&mut error)?;
+        }
+        if frames == 90 {
+            stage.remove_picture(1);
+        } else if frames == 30 || frames == 120 {
+            stage.add_picture(1, &camera)?;
+            camera.picture(picture.clone())?;
+        } else if frames == 60 {
+            stage.add_sound("microphone", &mic, 1.)?;
+            let start = time.now();
+            for i in 0..30 {
+                let mut buffer = gst::Buffer::from_slice(0.25f32.to_le_bytes().repeat(960));
+                let data = buffer.make_mut();
+                data.set_pts(start + gst::ClockTime::from_mseconds(10) * i);
+                data.set_duration(gst::ClockTime::from_mseconds(10));
+                mic.sound(buffer, &sound, &time);
+            }
+        }
+    }
+    let recording = encode.finish(true).context("No recording")?;
+    assert_eq!((recording.error(), error), (None, None));
+    Ok(())
+}
+
+/// Somebody changes the resolution and starts recording right away.
+#[test]
+fn an_output_waits_for_the_canvas_that_is_being_replaced() -> Result<()> {
+    gst::init()?;
+    let dir = tempfile::tempdir()?;
+    let canvas = |kbps: u32| -> Result<Arc<Stage>> {
+        let video = Video {
+            height: 720,
+            fps: 30,
+            kbps,
+            encoder: Encoder::Cpu,
+            ..Video::default()
+        };
+        let stage = Arc::new(Stage::new(&video)?);
+        stage.play()?;
+        Ok(stage)
+    };
+    let stage = Arc::new(Mutex::new(Some(canvas(1000)?)));
+    let changing: Arc<Mutex<()>> = Arc::default();
+    let program = Program::start(stage.clone(), changing.clone())?;
+    {
+        let _changing = changing.lock();
+        program.send(Command::Record(dir.path().to_str().unwrap().to_owned()));
+        std::thread::sleep(Duration::from_millis(300));
+        let s = program.snapshot();
+        assert!(s.busy && s.encoder.is_none() && s.recording_since.is_none());
+        stage.lock().replace(canvas(3000)?);
+    }
+    let start = Instant::now();
+    while program.snapshot().kbps == 0 {
+        ensure!(start.elapsed() < Duration::from_secs(8), "Nothing was recorded");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(program.snapshot().kbps, 3000);
     Ok(())
 }

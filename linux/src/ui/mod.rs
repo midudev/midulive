@@ -148,6 +148,8 @@ struct App {
     closing: Cell<bool>,
     message: RefCell<Option<(Instant, String)>>,
     shown: RefCell<Snapshot>,
+    /// Keeps the computer awake during a broadcast or a recording.
+    awake: Cell<Option<u32>>,
     weak: OnceCell<std::rc::Weak<App>>,
 }
 
@@ -258,6 +260,7 @@ impl App {
             closing: Cell::new(false),
             message: RefCell::default(),
             shown: RefCell::default(),
+            awake: Cell::new(None),
             weak: OnceCell::new(),
         });
         let _ = this.weak.set(Rc::downgrade(&this));
@@ -491,6 +494,29 @@ impl App {
         });
     }
 
+    /// An idle desktop would lock the captured screen or suspend the stream.
+    fn keep_awake(&self, on: bool) {
+        let Some(app) = self.window.application() else {
+            return;
+        };
+        match (on, self.awake.get()) {
+            (true, None) => {
+                let flags = gtk::ApplicationInhibitFlags::IDLE | gtk::ApplicationInhibitFlags::SUSPEND;
+                let reason = tr("Emitiendo o grabando", "Streaming or recording");
+                self.awake
+                    .set(Some(app.inhibit(Some(&self.window), flags, Some(reason))));
+            }
+            (false, Some(cookie)) => {
+                // Zero means that the desktop has no way to do it.
+                if cookie != 0 {
+                    app.uninhibit(cookie);
+                }
+                self.awake.set(None);
+            }
+            _ => {}
+        }
+    }
+
     fn refresh(&self) {
         let Some((snapshot, canvas, tokens)) = self.studio(|s| (s.snapshot(), s.canvas(), s.tokens())) else {
             return;
@@ -537,6 +563,11 @@ impl App {
             }
         }
         self.status.set_text(&self.status_text(&snapshot));
+        self.keep_awake(snapshot.active());
+        if self.shown.borrow().active() && !snapshot.active() {
+            // Changes that had to wait for the end of the broadcast.
+            self.studio(|s| s.update(&self.collection.borrow()));
+        }
         if self.closing.get() && !snapshot.active() {
             self.window.close();
         }
@@ -593,6 +624,8 @@ impl App {
         }
         if let Some(error) = &s.error {
             parts.push(error.chars().take(160).collect());
+        } else if s.finishing {
+            parts.push(tr("Finalizando…", "Finishing…").into());
         } else if s.busy {
             parts.push(tr("Preparando…", "Preparing…").into());
         } else if parts.is_empty() {

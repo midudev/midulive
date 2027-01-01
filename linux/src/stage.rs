@@ -15,8 +15,9 @@ use std::{
     collections::HashMap,
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 /// PulseAudio delivers every 10 ms, later on a busy machine. Everything mixed
@@ -26,8 +27,8 @@ const AUDIO_LATENCY: ClockTime = ClockTime::from_mseconds(80);
 const RAW_FRAMES: u64 = 4;
 const RAW_SOUND: u64 = 64;
 
-/// Every pipeline of the studio shares one clock and one origin. A timestamp
-/// means the same instant in all of them.
+/// Every pipeline of the studio shares one clock. The sources count from the
+/// start of the program and each canvas from its own.
 #[derive(Clone)]
 pub struct Timebase {
     clock: gst::Clock,
@@ -43,6 +44,11 @@ impl Timebase {
 
     pub fn now(&self) -> ClockTime {
         self.clock.time().saturating_sub(self.base)
+    }
+
+    /// The same instant of another timeline in this one, unless it is earlier.
+    fn translate(&self, time: ClockTime, from: &Self) -> Option<ClockTime> {
+        (time + from.base).checked_sub(self.base)
     }
 
     pub fn apply(&self, pipeline: &gst::Pipeline) {
@@ -81,7 +87,7 @@ pub struct Port {
 
 #[derive(Default)]
 struct Target {
-    input: Option<AppSrc>,
+    input: Option<(AppSrc, Timebase)>,
     last: Option<gst::Sample>,
 }
 
@@ -101,10 +107,10 @@ impl Port {
 
     /// Frames are stamped on arrival. Devices disagree about their own clocks,
     /// and the canvas always wants the latest picture it can get.
-    pub fn picture(&self, sample: gst::Sample, time: &Timebase) -> Result<()> {
+    pub fn picture(&self, sample: gst::Sample) -> Result<()> {
         let info = gst_video::VideoInfo::from_caps(sample.caps().context("Missing video format")?)?;
         let mut target = self.target.lock();
-        if let Some(input) = &target.input {
+        if let Some((input, time)) = &target.input {
             push_picture(input, &sample, time)?;
         }
         target.last = Some(sample);
@@ -113,11 +119,21 @@ impl Port {
         Ok(())
     }
 
-    pub fn sound(&self, sample: &gst::Sample) {
-        if let Some(input) = &self.target.lock().input {
-            // A full queue only happens while the mixer is being rebuilt.
-            let _ = input.push_sample(sample);
-        }
+    /// `time` is the timeline of the buffer.
+    pub fn sound(&self, mut buffer: gst::Buffer, caps: &gst::Caps, time: &Timebase) {
+        let target = self.target.lock();
+        let Some((input, canvas)) = &target.input else {
+            return;
+        };
+        // Recorded before this canvas existed, if there is no answer.
+        let Some(pts) = buffer.pts().and_then(|pts| canvas.translate(pts, time)) else {
+            return;
+        };
+        let data = buffer.make_mut();
+        data.set_pts(pts);
+        data.set_dts(ClockTime::NONE);
+        // A full queue only happens while the mixer is being rebuilt.
+        let _ = input.push_sample(&gst::Sample::builder().caps(caps).buffer(&buffer).build());
     }
 
     pub fn meter(&self, frames: &[[f32; 2]]) {
@@ -213,6 +229,9 @@ pub struct Tap {
     pub video: AppSrc,
     pub audio: AppSrc,
     start: Mutex<Option<ClockTime>>,
+    /// Where the last frame ends, in nanoseconds.
+    end: AtomicU64,
+    closing: AtomicBool,
     /// Frames the encoder had no time for.
     pub dropped: AtomicU64,
 }
@@ -223,6 +242,8 @@ impl Tap {
             video,
             audio,
             start: Mutex::new(None),
+            end: AtomicU64::new(0),
+            closing: AtomicBool::new(false),
             dropped: AtomicU64::new(0),
         }
     }
@@ -233,8 +254,17 @@ impl Tap {
             video,
             audio,
             start: Mutex::new(*self.start.lock()),
+            end: AtomicU64::new(0),
+            closing: AtomicBool::new(false),
             dropped: AtomicU64::new(self.dropped.load(Ordering::Relaxed)),
         }
+    }
+
+    /// No more frames. The sound waits longer in its mixer, so the end of it is
+    /// still to come and closes the other side by itself.
+    pub fn close(&self) {
+        self.closing.store(true, Ordering::Release);
+        let _ = self.video.end_of_stream();
     }
 
     fn shifted(sample: &gst::Sample, start: ClockTime) -> Option<gst::Buffer> {
@@ -247,6 +277,9 @@ impl Tap {
     }
 
     fn picture(&self, sample: &gst::Sample) {
+        if self.closing.load(Ordering::Acquire) {
+            return;
+        }
         let start = *self
             .start
             .lock()
@@ -254,6 +287,8 @@ impl Tap {
         if self.video.current_level_buffers() >= RAW_FRAMES {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         } else if let Some(buffer) = Self::shifted(sample, start) {
+            let end = buffer.pts().unwrap_or_default() + buffer.duration().unwrap_or_default();
+            self.end.store(end.nseconds(), Ordering::Release);
             let _ = self.video.push_buffer(buffer);
         }
     }
@@ -266,6 +301,13 @@ impl Tap {
         if self.audio.current_level_buffers() < RAW_SOUND
             && let Some(buffer) = Self::shifted(sample, start)
         {
+            let past = buffer
+                .pts()
+                .is_some_and(|pts| pts.nseconds() >= self.end.load(Ordering::Acquire));
+            if past && self.closing.load(Ordering::Acquire) {
+                let _ = self.audio.end_of_stream();
+                return;
+            }
             let _ = self.audio.push_buffer(buffer);
         }
     }
@@ -278,6 +320,16 @@ pub struct Stage {
     canvas: Arc<Mutex<Canvas>>,
     sounds: Mutex<HashMap<&'static str, Sound>>,
     tap: Arc<Mutex<Option<Arc<Tap>>>>,
+    failure: Mutex<Option<String>>,
+    anchors: Vec<Anchor>,
+}
+
+struct Anchor {
+    mixer: &'static str,
+    input: AppSrc,
+    pad: gst::Pad,
+    /// Told when the time of the mixer can be trusted.
+    ready: crossbeam_channel::Receiver<()>,
 }
 
 pub fn preview_size(video: &Video) -> (i32, i32) {
@@ -285,7 +337,7 @@ pub fn preview_size(video: &Video) -> (i32, i32) {
 }
 
 impl Stage {
-    pub fn new(video: &Video, time: Timebase) -> Result<Self> {
+    pub fn new(video: &Video) -> Result<Self> {
         let (w, h) = video.size();
         let (pw, ph) = preview_size(video);
         let fps = video.fps;
@@ -296,6 +348,10 @@ impl Stage {
              audiomixer name=sound force-live=true ignore-inactive-pads=true latency={} ! audio/x-raw,format=F32LE,rate={SAMPLE_RATE},channels=2,layout=interleaved ! identity name=master ! audioconvert ! audio/x-raw,format=S16LE ! appsink name=audio sync=false async=false enable-last-sample=false max-buffers=32 wait-on-eos=false",
             AUDIO_LATENCY.nseconds()
         ))?;
+        // The mixers draw every frame since the origin of their timeline. With
+        // that of the program, a canvas made an hour later would first have to
+        // work through that hour, and a recording would start in the middle.
+        let time = Timebase::start();
         time.apply(&pipeline);
         let canvas = Arc::new(Mutex::new(Canvas {
             size: (w, h),
@@ -359,14 +415,19 @@ impl Stage {
                         .build(),
                 );
         }
-        Ok(Self {
+        let mut stage = Self {
             pipeline,
             video: Mutex::new(video.clone()),
             time,
             canvas,
             sounds: Mutex::default(),
             tap,
-        })
+            failure: Mutex::default(),
+            anchors: Vec::new(),
+        };
+        stage.anchor("mix")?;
+        stage.anchor("sound")?;
+        Ok(stage)
     }
 
     pub fn play(&self) -> Result<()> {
@@ -374,6 +435,80 @@ impl Stage {
             self.pipeline.set_state(gst::State::Playing).is_ok(),
             "Could not start the canvas"
         );
+        for Anchor {
+            mixer,
+            input,
+            pad,
+            ready,
+        } in &self.anchors
+        {
+            ensure!(
+                ready.recv_timeout(Duration::from_secs(5)).is_ok(),
+                "The canvas does not start: {mixer}"
+            );
+            if *mixer == "sound" {
+                self.detach(input, pad);
+            }
+        }
+        Ok(())
+    }
+
+    /// An input with nothing to see or hear. A mixer goes back to zero with its
+    /// very first buffer, and during a broadcast that would end it. The one of
+    /// the picture does it again when it loses its last input, so this one
+    /// stays. In the one of the sound it would use up the margin of the others:
+    /// a mixer that misses an input always waits until the last moment.
+    fn anchor(&mut self, name: &'static str) -> Result<()> {
+        let (input, pad) = self.input(&format!("anchor-{name}"), name)?;
+        let size = if name == "mix" {
+            let video = self.video();
+            let info = gst_video::VideoInfo::builder(gst_video::VideoFormat::Nv12, 16, 16)
+                .fps(gst::Fraction::new(video.fps as i32, 1))
+                .colorimetry(&COLORS.parse()?)
+                .chroma_site(gst_video::VideoChromaSite::MPEG2)
+                .build()?;
+            pad.set_property("alpha", 0f64);
+            input.set_caps(Some(&info.to_caps()?));
+            info.size()
+        } else {
+            pad.set_property("volume", 0f64);
+            input.set_caps(Some(&sound_caps("F32LE")));
+            SAMPLE_RATE as usize / 100 * size_of::<[f32; 2]>()
+        };
+        let block = ClockTime::from_mseconds(10);
+        for i in 0..2 {
+            let mut buffer = gst::Buffer::from_mut_slice(vec![0u8; size]);
+            let data = buffer.make_mut();
+            data.set_pts(block * i);
+            data.set_duration(block);
+            let _ = input.push_buffer(buffer);
+        }
+        // The mixer has the first buffer once the second one is on its way.
+        // What it delivers after that, save for one already started, is good.
+        let (arrived, left) = (Arc::new(AtomicU32::new(0)), AtomicU32::new(2));
+        let count = arrived.clone();
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            count.fetch_add(1, Ordering::AcqRel);
+            gst::PadProbeReturn::Ok
+        });
+        let (sender, ready) = crossbeam_channel::bounded(1);
+        self.pipeline
+            .by_name(name)
+            .and_then(|mixer| mixer.static_pad("src"))
+            .context("Missing mixer")?
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                if arrived.load(Ordering::Acquire) < 2 || left.fetch_sub(1, Ordering::AcqRel) > 1 {
+                    return gst::PadProbeReturn::Ok;
+                }
+                let _ = sender.try_send(());
+                gst::PadProbeReturn::Remove
+            });
+        self.anchors.push(Anchor {
+            mixer: name,
+            input,
+            pad,
+            ready,
+        });
         Ok(())
     }
 
@@ -387,13 +522,17 @@ impl Stage {
     }
 
     /// An internal failure of the canvas itself. None is expected.
+    /// It lasts: a canvas that failed has to be replaced.
     pub fn error(&self) -> Option<String> {
-        let bus = self.pipeline.bus()?;
-        let message = bus.pop_filtered(&[gst::MessageType::Error])?;
-        match message.view() {
-            gst::MessageView::Error(e) => Some(e.error().to_string()),
-            _ => None,
+        let mut failure = self.failure.lock();
+        if failure.is_none()
+            && let Some(bus) = self.pipeline.bus()
+            && let Some(message) = bus.pop_filtered(&[gst::MessageType::Error])
+            && let gst::MessageView::Error(e) = message.view()
+        {
+            *failure = Some(e.error().to_string());
         }
+        failure.clone()
     }
 
     fn input(&self, name: &str, mixer: &str) -> Result<(AppSrc, gst::Pad)> {
@@ -425,7 +564,7 @@ impl Stage {
         if let Some(last) = &target.last {
             push_picture(&input, last, &self.time)?;
         }
-        target.input = Some(input.clone());
+        target.input = Some((input.clone(), self.time.clone()));
         self.canvas.lock().pictures.insert(
             id,
             Picture {
@@ -462,7 +601,7 @@ impl Stage {
         input.set_leaky_type(gst_app::AppLeakyType::Downstream);
         pad.set_property("volume", gain);
         input.sync_state_with_parent()?;
-        port.target.lock().input = Some(input.clone());
+        port.target.lock().input = Some((input.clone(), self.time.clone()));
         self.sounds.lock().insert(name, Sound { input, pad });
         Ok(())
     }
@@ -507,6 +646,20 @@ impl Drop for Stage {
     }
 }
 
+/// Every picture that reaches the canvas uses the colors of HD video. With a mix
+/// of them the canvas would follow the source that was added last, and what
+/// follows it expects these.
+pub const COLORS: &str = "bt709";
+
+fn sound_caps(format: &str) -> gst::Caps {
+    gst::Caps::builder("audio/x-raw")
+        .field("format", format)
+        .field("rate", SAMPLE_RATE as i32)
+        .field("channels", 2i32)
+        .field("layout", "interleaved")
+        .build()
+}
+
 /// Raw format on both sides of a [`Tap`].
 pub fn raw_caps(video: &Video) -> (gst::Caps, gst::Caps) {
     let (w, h) = video.size();
@@ -517,12 +670,70 @@ pub fn raw_caps(video: &Video) -> (gst::Caps, gst::Caps) {
             .field("height", h as i32)
             .field("framerate", gst::Fraction::new(video.fps as i32, 1))
             .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
+            .field("colorimetry", COLORS)
+            .field("chroma-site", "mpeg2")
             .build(),
-        gst::Caps::builder("audio/x-raw")
-            .field("format", "S16LE")
-            .field("rate", SAMPLE_RATE as i32)
-            .field("channels", 2i32)
-            .field("layout", "interleaved")
-            .build(),
+        sound_caps("S16LE"),
     )
+}
+
+/// Somebody adds the first source, or changes the resolution, long after the
+/// program was opened.
+#[test]
+fn a_late_canvas_starts_now_and_keeps_the_sound_in_time() -> Result<()> {
+    use std::time::Instant;
+    gst::init()?;
+    let mut program = Timebase::start();
+    program.base = program.base.saturating_sub(ClockTime::from_seconds(600));
+    let stage = Stage::new(&Video {
+        height: 720,
+        fps: 30,
+        ..Video::default()
+    })?;
+    let port = Arc::<Port>::default();
+    stage.add_sound("microphone", &port, 1.)?;
+    let drawn = Arc::new(AtomicU64::new(0));
+    let heard: Arc<Mutex<Option<ClockTime>>> = Arc::default();
+    let end = |name: &str| stage.pipeline.by_name(name)?.static_pad("sink");
+    let count = drawn.clone();
+    end("video")
+        .unwrap()
+        .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            count.fetch_add(1, Ordering::Relaxed);
+            gst::PadProbeReturn::Ok
+        });
+    let first = heard.clone();
+    end("audio")
+        .unwrap()
+        .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            let buffer = info.buffer().unwrap();
+            if buffer.map_readable().unwrap().iter().any(|b| *b != 0) {
+                first.lock().get_or_insert(buffer.pts().unwrap());
+            }
+            gst::PadProbeReturn::Ok
+        });
+    stage.play()?;
+    std::thread::sleep(Duration::from_millis(500));
+    let frames = drawn.load(Ordering::Relaxed);
+    assert!((5..40).contains(&frames), "{frames} frames in half a second");
+
+    let caps = sound_caps("F32LE");
+    let block = ClockTime::from_mseconds(10);
+    let start = program.now();
+    for i in 0..20 {
+        let mut buffer = gst::Buffer::from_slice(0.25f32.to_le_bytes().repeat(960));
+        let data = buffer.make_mut();
+        data.set_pts(start + block * i);
+        data.set_duration(block);
+        port.sound(buffer, &caps, &program);
+    }
+    let since = Instant::now();
+    while heard.lock().is_none() {
+        ensure!(since.elapsed() < Duration::from_secs(5), "Nothing was heard");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let heard = heard.lock().unwrap();
+    let wanted = stage.time.translate(start, &program).unwrap();
+    assert!(heard.absdiff(wanted) <= block * 2, "{heard} instead of {wanted}");
+    Ok(())
 }

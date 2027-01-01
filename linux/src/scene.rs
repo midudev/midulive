@@ -13,6 +13,9 @@ pub const MAX_DESTINATIONS: usize = 3;
 const MAX_TEXT: usize = 500;
 /// Smallest side of a layer, as a fraction of the canvas.
 const MIN_SIDE: f64 = 0.04;
+/// A long line of text can be much thinner than that.
+const THINNEST: f64 = 0.0001;
+const MAX_SIDE: f64 = 8.;
 /// Distance at which a dragged edge sticks to the canvas or its center.
 const SNAP: f64 = 0.012;
 
@@ -102,10 +105,22 @@ impl Rect {
 
     pub fn is_valid(&self) -> bool {
         [self.x, self.y, self.w, self.h].iter().all(|v| v.is_finite())
-            && (MIN_SIDE / 4. ..=8.).contains(&self.w)
-            && (MIN_SIDE / 4. ..=8.).contains(&self.h)
-            && self.x.abs() <= 8.
-            && self.y.abs() <= 8.
+            && (THINNEST..=MAX_SIDE).contains(&self.w)
+            && (THINNEST..=MAX_SIDE).contains(&self.h)
+            && self.x.abs() <= MAX_SIDE
+            && self.y.abs() <= MAX_SIDE
+    }
+
+    /// Shrink around the center, if needed, to what can be saved and drawn.
+    pub fn bounded(self) -> Self {
+        let scale = (MAX_SIDE / self.w.max(self.h)).min(1.);
+        let (w, h) = (self.w * scale, self.h * scale);
+        Self {
+            x: (self.x + (self.w - w) / 2.).clamp(-MAX_SIDE, MAX_SIDE),
+            y: (self.y + (self.h - h) / 2.).clamp(-MAX_SIDE, MAX_SIDE),
+            w: w.max(THINNEST),
+            h: h.max(THINNEST),
+        }
     }
 
     /// The largest box with the picture's own shape inside this one.
@@ -165,7 +180,8 @@ impl Rect {
         // Negative once the pointer crosses the anchor. Stop at the minimum.
         let wide = if corner.left() { anchor_x - x } else { x - anchor_x };
         let high = if corner.top() { anchor_y - y } else { y - anchor_y };
-        let least = (MIN_SIDE / self.w).max(MIN_SIDE / self.h);
+        // What is already thinner can only grow.
+        let least = (MIN_SIDE / self.w).max(MIN_SIDE / self.h).min(1.);
         let mut scale = (wide / self.w).max(high / self.h).max(least);
         for (reached, length, limit) in [
             (wide, self.w, if corner.left() { anchor_x } else { 1. - anchor_x }),
@@ -175,7 +191,8 @@ impl Rect {
                 scale = limit / length;
             }
         }
-        let (w, h) = (self.w * scale.min(8.), self.h * scale.min(8.));
+        let scale = scale.min(MAX_SIDE / self.w.max(self.h));
+        let (w, h) = (self.w * scale, self.h * scale);
         Self {
             x: if corner.left() { anchor_x - w } else { anchor_x },
             y: if corner.top() { anchor_y - h } else { anchor_y },
@@ -681,6 +698,52 @@ mod tests {
         // The right edge sticks to the canvas.
         let edge = r.resized(Corner::BottomRight, 0.995, 0.5);
         assert!((edge.x + edge.w - 1.).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_long_text_stays_saved_after_dragging_or_filling() {
+        // Five hundred characters in one line, in the box of a new text.
+        let canvas = 16. / 9.;
+        let thin = Rect {
+            x: 0.05,
+            y: 0.82,
+            w: 0.5,
+            h: 0.1,
+        }
+        .fitted(183., canvas);
+        let scale = 1. / thin.h;
+        let filled = Rect {
+            x: (1. - thin.w * scale) / 2.,
+            y: 0.,
+            w: thin.w * scale,
+            h: 1.,
+        };
+        let mut c = Collection::default();
+        let text = Kind::Text {
+            text: "x".repeat(500),
+            color: 0,
+            backdrop: false,
+        };
+        let id = c.add("Long", text).unwrap();
+        let corner = Corner::BottomRight;
+        for rect in [
+            thin.moved(0.1, 0.1),
+            thin.resized(corner, 0.9, 0.9),
+            thin.resized(corner, 0., 0.),
+            filled,
+        ] {
+            let rect = rect.bounded();
+            assert!(
+                (rect.w / rect.h / (thin.w / thin.h) - 1.).abs() < 1e-6,
+                "{rect:?}"
+            );
+            c.layer_mut(id).unwrap().rect = rect;
+            assert_eq!(c.clone().repaired().scene().layers.len(), 1, "{rect:?}");
+        }
+        // A short pull of a corner is a small change, whatever the shape.
+        let (x, y) = corner.of(thin);
+        let pulled = thin.resized(corner, x + 0.02, y);
+        assert!(pulled.w < thin.w * 1.1, "{pulled:?}");
     }
 
     #[test]

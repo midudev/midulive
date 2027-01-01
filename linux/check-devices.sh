@@ -13,7 +13,8 @@ pulseaudio -n --daemonize --exit-idle-time=-1 \
   --load="module-null-sink sink_name=microphone_test rate=48000 channels=2" \
   --load="module-sine sink=system_test frequency=880" \
   --load="module-sine sink=microphone_test frequency=440"
-trap 'pactl exit || true; rm -rf "$work"' EXIT
+# The server may still be removing its own files.
+trap 'pactl exit || true; rm -rf "$work" || { sleep 1; rm -rf "$work"; } || true' EXIT
 pactl set-default-sink system_test
 pactl set-default-source microphone_test.monitor
 timeout 60s xvfb-run -a -s '-screen 0 1280x720x24' "$binary" --ignored "$filter" --nocapture

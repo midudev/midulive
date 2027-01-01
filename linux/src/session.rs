@@ -6,7 +6,7 @@ use crate::{
         output::DestState,
         outputs::Outputs,
         recorder::Recording,
-        video_encoder::KeyframeRequester,
+        video_encoder::{KeyframeNeed, KeyframeRequester},
     },
     graph::{Graph, OPENH264, Preview},
     i18n::tr,
@@ -218,6 +218,8 @@ pub struct Media {
     encoder: gst::Element,
     pub outputs: Outputs,
     opened: bool,
+    /// The most that every connected platform accepts, in kbps.
+    pub limit: u32,
 }
 
 impl Media {
@@ -226,7 +228,13 @@ impl Media {
     pub fn new(pipeline: &gst::Pipeline, info: StreamInfo, adaptive: bool) -> Result<Self> {
         let keyframe = Arc::new(AtomicBool::new(false));
         let flag = keyframe.clone();
-        let request: KeyframeRequester = Arc::new(move |_, _| flag.store(true, Ordering::Release));
+        // Everybody shares the encode. One slow receiver waits for the next
+        // regular keyframe instead of spending the bitrate of the others.
+        let request: KeyframeRequester = Arc::new(move |_, need| {
+            if need == KeyframeNeed::Now {
+                flag.store(true, Ordering::Release);
+            }
+        });
         Ok(Self {
             video: Track::new(sink(pipeline, "video")?),
             audio: Track::new(sink(pipeline, "audio")?),
@@ -235,6 +243,7 @@ impl Media {
             encoder: pipeline.by_name("encoder").context("Missing H.264 encoder")?,
             outputs: Outputs::new(info, request, adaptive),
             opened: false,
+            limit: u32::MAX,
         })
     }
 
@@ -276,7 +285,9 @@ impl Media {
 
     pub fn adapt(&mut self, now: Instant) {
         let current = self.bitrate();
-        if let Some(kbps) = self.outputs.adapt(current, now) {
+        let wanted = self.outputs.adapt(current, now).unwrap_or(current);
+        let kbps = wanted.min(self.limit);
+        if kbps != current {
             self.encoder.set_property("bitrate", kbps * self.unit());
             log::info!("Bitrate: {current} → {kbps} kbps");
         }
@@ -352,7 +363,9 @@ impl Media {
         if let Some((_, file)) = &self.outputs.file {
             status.file_drops = file.dropped_packets();
             if let Some(error) = file.error() {
-                bail!("{error}");
+                // A full disk must not end the broadcast. The final report fails.
+                ensure!(self.outputs.live.is_some(), "{error}");
+                status.error = Some(error);
             }
         }
         Ok(())

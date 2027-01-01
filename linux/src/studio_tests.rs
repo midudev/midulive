@@ -315,9 +315,114 @@ fn streaming_and_recording_start_and_stop_on_their_own() -> Result<()> {
             .filter_map(|l| l.split(',').find_map(|v| v.parse::<f64>().ok()));
         let (a, b) = (lengths.next().unwrap(), lengths.next().unwrap());
         assert!(streams.contains("h264") && streams.contains("aac"), "{streams}");
-        assert!(a > 0.9 && (a - b).abs() < 0.12, "{streams}");
+        assert!(a > 0.9 && (a - b).abs() < 0.08, "{streams}");
         let packets = probe(file, "packet=pts_time")?;
         assert!(packets.lines().count() > 60);
+    }
+    Ok(())
+}
+
+/// Small pictures and webcams use other colors than HD video.
+#[test]
+fn recorded_colors_are_those_of_the_source() -> Result<()> {
+    gst::init()?;
+    let dir = tempfile::tempdir()?;
+    let mut c = collection();
+    let path = picture(dir.path(), "green.png", GREEN, false);
+    c.add("small", Kind::Image { path }).unwrap();
+    let studio = Studio::start()?;
+    studio.update(&c);
+    wait_pixel(&studio, (0.5, 0.5), GREEN);
+    studio.record(dir.path().to_str().unwrap().to_owned());
+    wait_snapshot(&studio, "the recording", |s| {
+        s.recording_since.is_some() && s.fps > 0.
+    });
+    studio.stop_record();
+    let s = wait_snapshot(&studio, "the file", |s| !s.active());
+    let output = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(s.saved.context("No recording")?)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "crop=16:16",
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
+        .output()?;
+    let pixel = output.stdout.get(..3).context("No picture")?;
+    assert!(
+        pixel.iter().zip(GREEN).all(|(a, b)| a.abs_diff(b) < 10),
+        "{pixel:?} instead of {GREEN:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_recording_that_fails_leaves_the_stream_alone() -> Result<()> {
+    gst::init()?;
+    let dir = tempfile::tempdir()?;
+    let (port, messages) = fake_server();
+    std::thread::spawn(move || messages.iter().count());
+    let mut c = collection();
+    c.video.kbps = 12_000;
+    c.add("test", Kind::Test).unwrap();
+    let studio = Studio::start()?;
+    studio.update(&c);
+    until("the canvas", || studio.canvas());
+    studio.record(dir.path().to_str().unwrap().to_owned());
+    wait_snapshot(&studio, "the recording", |s| {
+        s.recording_since.is_some() && s.kbps == 12_000
+    });
+    // Both share one encode. The platform sets its maximum from here on.
+    let mut twitch = destination(&format!("rtmp://127.0.0.1:{port}/live"), "local-test", true)?;
+    twitch.platform = crate::config::Platform::Twitch;
+    let limit = twitch.platform.max_bitrate_kbps();
+    studio.stream(vec![twitch]);
+    wait_snapshot(&studio, "the stream", |s| {
+        s.receivers.iter().any(|r| r.state == DestState::Live)
+    });
+    wait_snapshot(&studio, "the limit of the platform", |s| s.kbps == limit);
+    // The file goes away, as with a disk that is unplugged.
+    for file in std::fs::read_dir(dir.path())? {
+        std::fs::remove_file(file?.path())?;
+    }
+    let s = wait_snapshot(&studio, "the failed recording to end", |s| {
+        s.recording_since.is_none()
+    });
+    assert!(s.error.is_some() && s.live_since.is_some() && !s.busy);
+    studio.stop_stream();
+    let s = wait_snapshot(&studio, "everything to end", |s| !s.active());
+    assert!(s.error.is_some());
+    Ok(())
+}
+
+#[test]
+fn pictures_are_read_again_for_a_larger_canvas() -> Result<()> {
+    gst::init()?;
+    let dir = tempfile::tempdir()?;
+    let small = gtk::gdk_pixbuf::Pixbuf::from_file(picture(dir.path(), "small.png", GREEN, false))?;
+    let large = small
+        .scale_simple(2400, 1350, gtk::gdk_pixbuf::InterpType::Nearest)
+        .context("No memory")?;
+    let path = dir.path().join("large.png");
+    large.savev(&path, "png", &[])?;
+    let mut c = collection();
+    let id = c.add("large", Kind::Image { path }).unwrap();
+    let studio = Studio::start()?;
+    for (height, vertical, size) in [
+        (720, false, (1280, 720)),
+        (1080, false, (1920, 1080)),
+        (1080, true, (1920, 1080)),
+    ] {
+        c.video.height = height;
+        c.video.vertical = vertical;
+        studio.update(&c);
+        until("the picture", || (studio.size(id) == Some(size)).then_some(()));
     }
     Ok(())
 }
@@ -431,7 +536,7 @@ fn a_virtual_desktop_and_microphone_record_without_gaps() -> Result<()> {
         .args(["-af", "silencedetect=noise=-50dB:d=0.005", "-f", "null", "-"])
         .output()?;
     let text = String::from_utf8_lossy(&output.stderr).into_owned();
-    let silences: Vec<f64> = text
+    let mut silences: Vec<f64> = text
         .lines()
         .filter_map(|l| {
             l.split("silence_start: ")
@@ -443,6 +548,8 @@ fn a_virtual_desktop_and_microphone_record_without_gaps() -> Result<()> {
         })
         .filter(|start| *start > 0.2)
         .collect();
+    // The encoder rings for an instant at the very moment of muting.
+    silences.dedup_by(|next, start| *next - *start < 0.05);
     // Only the muted end. A late or lost block would be another silence.
     assert_eq!(silences.len(), 1, "{text}");
     assert!((3.5..5.5).contains(&silences[0]), "{silences:?}");

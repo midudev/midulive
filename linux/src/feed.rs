@@ -6,8 +6,8 @@ use crate::{
     graph::LATEST,
     i18n::tr,
     portal::Grant,
-    scene::{Input, Kind, Source},
-    stage::{Port, Timebase, frames_mut, parse},
+    scene::{Input, Kind, Source, Video},
+    stage::{COLORS, Port, Timebase, frames_mut, parse},
 };
 use anyhow::{Context, Result, bail, ensure};
 use gst::prelude::*;
@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -36,8 +36,44 @@ pub enum Phase {
     Ended(String),
 }
 
+/// What the canvas can use of a picture. More would only cost conversion time.
+/// Both orientations of a canvas want the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    long: u32,
+    short: u32,
+    fps: u32,
+}
+
+impl Shape {
+    pub fn of(video: &Video) -> Self {
+        let (w, h) = video.size();
+        Self {
+            long: w.max(h),
+            short: w.min(h),
+            fps: video.fps,
+        }
+    }
+
+    /// Keep the picture's own shape and never enlarge. The mixer places it.
+    fn caps(self) -> gst::Caps {
+        let side = gst::IntRange::new(2, self.long as i32);
+        gst::Caps::builder("video/x-raw")
+            .field("format", "NV12")
+            .field("width", side)
+            .field("height", side)
+            .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
+            .field("colorimetry", COLORS)
+            .field("chroma-site", "mpeg2")
+            .build()
+    }
+}
+
 pub struct Feed {
     pub port: Arc<Port>,
+    /// A picture that is delivered once cannot follow a larger canvas.
+    still: bool,
+    shape: Arc<Mutex<Shape>>,
     stop: Arc<AtomicBool>,
     phase: Arc<Mutex<Phase>>,
     token: Arc<Mutex<Option<String>>>,
@@ -51,14 +87,15 @@ struct Job {
     phase: Arc<Mutex<Phase>>,
     token: Arc<Mutex<Option<String>>>,
     voice: Arc<AtomicBool>,
-    fps: u32,
-    size: (u32, u32),
+    shape: Arc<Mutex<Shape>>,
 }
 
 enum End {
     Stopped,
     /// A still picture was delivered. It stays on the canvas.
     Delivered,
+    /// The canvas wants another size or rate. Open the same source again.
+    Reshaped,
     Revoked,
 }
 
@@ -73,8 +110,8 @@ impl Drop for Feed {
 impl Feed {
     fn spawn(
         time: &Timebase,
-        size: (u32, u32),
-        fps: u32,
+        shape: Shape,
+        still: bool,
         token: Option<String>,
         voice: bool,
         retry: bool,
@@ -82,6 +119,8 @@ impl Feed {
     ) -> Result<Self> {
         let feed = Self {
             port: Arc::default(),
+            still,
+            shape: Arc::new(Mutex::new(shape)),
             stop: Arc::default(),
             phase: Arc::new(Mutex::new(Phase::Starting)),
             token: Arc::new(Mutex::new(token)),
@@ -94,8 +133,7 @@ impl Feed {
             phase: feed.phase.clone(),
             token: feed.token.clone(),
             voice: feed.voice.clone(),
-            fps,
-            size,
+            shape: feed.shape.clone(),
         };
         std::thread::Builder::new()
             .name("midulive-source".into())
@@ -103,12 +141,30 @@ impl Feed {
         Ok(feed)
     }
 
-    pub fn video(source: &Source, time: &Timebase, size: (u32, u32), fps: u32) -> Result<Self> {
+    pub fn video(source: &Source, time: &Timebase, shape: Shape) -> Result<Self> {
         let kind = source.kind.clone();
-        let retry = !matches!(kind, Kind::Screen | Kind::Image { .. });
-        Self::spawn(time, size, fps, source.token.clone(), false, retry, move |job| {
-            job.video(&kind)
-        })
+        let still = matches!(kind, Kind::Image { .. });
+        let retry = !still && kind != Kind::Screen;
+        Self::spawn(
+            time,
+            shape,
+            still,
+            source.token.clone(),
+            false,
+            retry,
+            move |job| job.video(&kind),
+        )
+    }
+
+    /// Follow a canvas with another size or rate. False if only opening the
+    /// source again can do it.
+    pub fn reshape(&self, next: Shape) -> bool {
+        let mut shape = self.shape.lock();
+        if self.still && shape.long != next.long {
+            return false;
+        }
+        *shape = next;
+        true
     }
 
     /// `monitor` records what a playback device plays.
@@ -118,7 +174,12 @@ impl Feed {
             (None, true) => Some("@DEFAULT_MONITOR@".to_owned()),
             (name, false) => name.clone(),
         };
-        Self::spawn(time, (0, 0), 0, None, input.voice, true, move |job| {
+        let shape = Shape {
+            long: 0,
+            short: 0,
+            fps: 0,
+        };
+        Self::spawn(time, shape, false, None, input.voice, true, move |job| {
             job.sound(device.as_deref())
         })
     }
@@ -148,12 +209,15 @@ impl Job {
             *self.phase.lock() = Phase::Starting;
             let started = Instant::now();
             let result = attempt(&self);
-            if matches!(result, Ok(End::Delivered)) {
-                return;
+            match result {
+                Ok(End::Delivered) => return,
+                // The last picture stays until the next one arrives.
+                Ok(End::Reshaped) => continue,
+                _ => {}
             }
             self.port.hide();
             let message = match result {
-                Ok(End::Stopped | End::Delivered) => return,
+                Ok(End::Stopped | End::Delivered | End::Reshaped) => return,
                 Ok(End::Revoked) => {
                     *self.phase.lock() = Phase::Ended(tr("Se dejó de compartir", "Sharing ended").to_owned());
                     return;
@@ -184,17 +248,12 @@ impl Job {
         }
     }
 
-    /// Keep the shape and never enlarge. The mixer places the result.
-    fn fit(&self) -> String {
-        let long = self.size.0.max(self.size.1);
-        format!(
-            "video/x-raw,format=NV12,width=[2,{long}],height=[2,{long}],pixel-aspect-ratio=1/1 ! appsink name=out sync=false async=false enable-last-sample=false max-buffers=1 drop=true wait-on-eos=false"
-        )
-    }
-
     fn video(&self, kind: &Kind) -> Result<End> {
-        let (fit, fps) = (self.fit(), self.fps);
+        let fit = "capsfilter name=fit ! appsink name=out sync=false async=false enable-last-sample=false max-buffers=1 drop=true wait-on-eos=false";
+        let shape = *self.shape.lock();
+        let fps = shape.fps;
         let mut grant = None;
+        let mut rate = None;
         let mut cache = None;
         let mut silence = None;
         let pipeline = match kind {
@@ -205,7 +264,12 @@ impl Job {
                 let pipeline = parse(&format!(
                     "pipewiresrc name=screen keepalive-time=500 ! {LATEST} ! videoconvertscale n-threads=2 ! {fit}"
                 ))?;
-                granted.configure(&pipeline.by_name("screen").context("Missing screen source")?, fps)?;
+                let paced = Arc::new(AtomicU32::new(fps));
+                granted.configure(
+                    &pipeline.by_name("screen").context("Missing screen source")?,
+                    paced.clone(),
+                )?;
+                rate = Some(paced);
                 grant = Some(granted);
                 pipeline
             }
@@ -218,7 +282,7 @@ impl Job {
             }
             Kind::Camera { device } => {
                 silence = Some(SILENCE);
-                self.camera(device, &fit)?
+                self.camera(device, fit, shape)?
             }
             Kind::Image { path } => {
                 let pipeline = parse(&format!(
@@ -240,19 +304,23 @@ impl Job {
             ))?,
             Kind::Text { .. } => bail!("Text has no pipeline"),
         };
+        let filter = pipeline.by_name("fit").context("Missing size filter")?;
+        filter.set_property("caps", shape.caps());
+        // Opening a screen again could ask for permission again, so it is the
+        // only source that changes while it runs.
+        let follow = rate.map(|rate| {
+            move |next: Shape| {
+                rate.store(next.fps, Ordering::Relaxed);
+                filter.set_property("caps", next.caps());
+            }
+        });
         let seen = Arc::new(AtomicU64::new(0));
-        let (port, time, count, phase) = (
-            self.port.clone(),
-            self.time.clone(),
-            seen.clone(),
-            self.phase.clone(),
-        );
+        let (port, count, phase) = (self.port.clone(), seen.clone(), self.phase.clone());
         end(&pipeline)?.set_callbacks(
             AppSinkCallbacks::builder()
                 .new_sample(move |sink| {
                     let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                    port.picture(sample, &time)
-                        .map_err(|_| gst::FlowError::NotNegotiated)?;
+                    port.picture(sample).map_err(|_| gst::FlowError::NotNegotiated)?;
                     if count.fetch_add(1, Ordering::Relaxed) == 0 {
                         *phase.lock() = Phase::Running;
                     }
@@ -266,6 +334,8 @@ impl Job {
             grant.as_ref(),
             silence.map(|limit| (limit, &*seen)),
             still,
+            shape,
+            follow.as_ref().map(|f| f as &dyn Fn(Shape)),
         );
         // The cached X11 image must go before its display is closed, and the
         // portal session after PipeWire has let go of it.
@@ -275,15 +345,15 @@ impl Job {
         result
     }
 
-    fn camera(&self, device: &str, fit: &str) -> Result<gst::Pipeline> {
+    fn camera(&self, device: &str, fit: &str, shape: Shape) -> Result<gst::Pipeline> {
         ensure!(crate::scene::is_video_device(device), "Invalid camera");
         ensure!(
             std::path::Path::new(device).exists(),
             "{}",
             tr("Cámara desconectada", "Camera disconnected")
         );
-        let mode =
-            devices::camera_caps(device).and_then(|caps| devices::best_mode(&caps, self.size, self.fps));
+        let mode = devices::camera_caps(device)
+            .and_then(|caps| devices::best_mode(&caps, (shape.long, shape.short), shape.fps));
         let decode = if mode.is_some_and(|m| m.jpeg) {
             "jpegdec !"
         } else {
@@ -315,6 +385,7 @@ impl Job {
         }
         source.set_property("client-name", "Midulive");
         let (port, voice, phase) = (self.port.clone(), self.voice.clone(), self.phase.clone());
+        let time = self.time.clone();
         let mut chain: Option<VoiceChain> = None;
         end(&pipeline)?.set_callbacks(
             AppSinkCallbacks::builder()
@@ -331,12 +402,8 @@ impl Job {
                         }
                         port.meter(frames);
                     }
-                    port.sound(
-                        &gst::Sample::builder()
-                            .caps(&sample.caps_owned().ok_or(gst::FlowError::Error)?)
-                            .buffer(&buffer)
-                            .build(),
-                    );
+                    let caps = sample.caps_owned().ok_or(gst::FlowError::Error)?;
+                    port.sound(buffer, &caps, &time);
                     let mut phase = phase.lock();
                     if *phase != Phase::Running {
                         *phase = Phase::Running;
@@ -347,7 +414,7 @@ impl Job {
         );
         // A playback device that is asleep sends nothing at all. That is not
         // a failure, so there is no time limit here.
-        let result = self.play(&pipeline, None, None, false);
+        let result = self.play(&pipeline, None, None, false, *self.shape.lock(), None);
         let _ = pipeline.set_state(gst::State::Null);
         result
     }
@@ -358,6 +425,8 @@ impl Job {
         grant: Option<&Grant>,
         silence: Option<(Duration, &AtomicU64)>,
         still: bool,
+        mut shape: Shape,
+        follow: Option<&dyn Fn(Shape)>,
     ) -> Result<End> {
         self.time.apply(pipeline);
         let bus = pipeline.bus().context("Missing GStreamer bus")?;
@@ -367,6 +436,14 @@ impl Job {
         loop {
             if self.stopped() {
                 return Ok(End::Stopped);
+            }
+            let next = *self.shape.lock();
+            if next != shape {
+                let Some(follow) = follow else {
+                    return Ok(End::Reshaped);
+                };
+                follow(next);
+                shape = next;
             }
             let wait = gst::ClockTime::from_mseconds(POLL.as_millis() as u64);
             if let Some(message) =
@@ -403,4 +480,71 @@ fn end(pipeline: &gst::Pipeline) -> Result<AppSink> {
         .by_name("out")
         .and_then(|el| el.downcast().ok())
         .context("Missing source output")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shape(long: u32, fps: u32) -> Shape {
+        Shape {
+            long,
+            short: long / 16 * 9,
+            fps,
+        }
+    }
+
+    fn wait(what: &str, ready: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !ready() {
+            assert!(start.elapsed() < Duration::from_secs(8), "Timed out: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_source_follows_the_size_of_the_canvas() -> Result<()> {
+        gst::init()?;
+        let source = Source {
+            id: 1,
+            name: String::new(),
+            kind: Kind::Test,
+            token: None,
+        };
+        let feed = Feed::video(&source, &Timebase::start(), shape(640, 30))?;
+        wait("the small picture", || feed.port.size() == Some((640, 360)));
+        assert!(feed.reshape(shape(960, 60)));
+        // The old picture stays until the new one is ready.
+        wait("the larger picture", || {
+            let size = feed.port.size();
+            assert!(size.is_some());
+            size == Some((960, 540))
+        });
+        wait("the source", || feed.phase() == Phase::Running);
+        Ok(())
+    }
+
+    /// What a shared screen does, because it must not ask for permission again.
+    #[test]
+    fn a_running_capture_changes_its_size() -> Result<()> {
+        gst::init()?;
+        let pipeline = parse(
+            "videotestsrc is-live=true ! video/x-raw,format=BGRx,width=1600,height=1000,framerate=30/1 ! videoconvertscale ! capsfilter name=fit ! appsink name=out sync=false max-buffers=1 drop=true",
+        )?;
+        let filter = pipeline.by_name("fit").unwrap();
+        filter.set_property("caps", shape(800, 30).caps());
+        let sink = end(&pipeline)?;
+        pipeline.set_state(gst::State::Playing)?;
+        for (long, size) in [(800, (800, 500)), (1280, (1280, 800)), (640, (640, 400))] {
+            filter.set_property("caps", shape(long, 30).caps());
+            let found = (0..60).any(|_| {
+                sink.try_pull_sample(gst::ClockTime::from_seconds(1))
+                    .and_then(|s| gst_video::VideoInfo::from_caps(s.caps()?).ok())
+                    .is_some_and(|info| (info.width(), info.height()) == size)
+            });
+            assert!(found, "{size:?}");
+        }
+        pipeline.set_state(gst::State::Null)?;
+        Ok(())
+    }
 }

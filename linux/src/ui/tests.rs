@@ -97,6 +97,19 @@ fn gtk_preview_stop_and_close_recording() -> Result<()> {
         app.status.text().contains(Encoder::Cpu.plugin())
     });
     assert!(!app.update.button.is_sensitive());
+    // The size cannot change now. It does as soon as the recording ends.
+    let canvas = app.studio(Studio::canvas).flatten();
+    app.restructure(|c| c.video.fps = 60);
+    app.studio(Studio::stop_record);
+    advance(&app, "the recording to end", &|| !app.active());
+    advance(&app, "the new canvas", &|| {
+        let now = app.studio(Studio::canvas).flatten();
+        now.is_some() && now != canvas
+    });
+    app.studio(|s| s.record(dir.path().to_str().unwrap().to_owned()));
+    advance(&app, "the second recording", &|| {
+        app.status.text().contains(Encoder::Cpu.plugin())
+    });
     // Edit in the middle of a recording, then close the window.
     app.restructure(|c| {
         c.add_scene("Second");
@@ -104,11 +117,14 @@ fn gtk_preview_stop_and_close_recording() -> Result<()> {
     app.window.close();
     advance(&app, "the window to close", &|| !app.window.is_visible());
     assert!(app.studio.borrow().is_none());
-    let file = std::fs::read_dir(dir.path())?
+    let files: Vec<_> = std::fs::read_dir(dir.path())?
         .filter_map(|e| Some(e.ok()?.path()))
-        .find(|p| p.extension().is_some_and(|e| e == "mp4"))
-        .context("No recording")?;
-    assert!(std::fs::read(file)?.windows(4).any(|s| s == b"moov"));
+        .filter(|p| p.extension().is_some_and(|e| e == "mp4"))
+        .collect();
+    assert_eq!(files.len(), 2);
+    for file in files {
+        assert!(std::fs::read(file)?.windows(4).any(|s| s == b"moov"));
+    }
     let saved = std::fs::read_to_string(&path)?;
     assert!(saved.contains("Midulive") && saved.contains("Second"));
     assert!(!saved.contains("private-key") && !saved.contains("example.com"));

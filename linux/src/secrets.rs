@@ -54,6 +54,7 @@ pub fn save(id: u64, platform: &str, server: &str, key: &str) -> Result<()> {
 pub fn forget(id: u64) -> Result<()> {
     glib::MainContext::new().block_on(async {
         let keyring = oo7::Keyring::new().await?;
+        keyring.unlock().await?;
         keyring.delete(&attributes(&id.to_string())).await?;
         Ok(())
     })

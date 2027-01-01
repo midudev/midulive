@@ -1,13 +1,22 @@
 //! Scenes and the sources of the current one.
 use super::{App, button, clear, heading, icon_button, menu, muted};
-use crate::{devices, feed::Phase, i18n::tr, scene::Kind};
+use crate::{
+    devices::{self, Device},
+    feed::Phase,
+    i18n::tr,
+    scene::Kind,
+};
 use gtk::{
     Align,
     Orientation::{Horizontal, Vertical},
     glib,
     prelude::*,
 };
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Duration,
+};
 
 struct Row {
     source: u64,
@@ -25,6 +34,8 @@ pub struct Panel {
     add_scene: gtk::Button,
     add_source: gtk::Button,
     rows: RefCell<Vec<Row>>,
+    /// Looking for cameras before showing the menu.
+    listing: Cell<bool>,
 }
 
 fn section(title: &str, add: &gtk::Button) -> (gtk::Box, gtk::Box) {
@@ -61,6 +72,7 @@ impl Panel {
             add_scene,
             add_source,
             rows: RefCell::default(),
+            listing: Cell::new(false),
         }
     }
 }
@@ -81,7 +93,7 @@ pub fn remove(app: &Rc<App>, source: u64) {
     app.restructure(|c| c.remove_layer(source));
 }
 
-/// What a double click on the canvas does.
+/// Change what a source shows.
 pub fn edit(app: &Rc<App>, source: u64) {
     let kind = app.collection.borrow().source(source).map(|s| s.kind.clone());
     match kind {
@@ -216,7 +228,7 @@ fn text_dialog(app: &Rc<App>, source: Option<u64>, text: &str, color: u32, backd
     window.present();
 }
 
-fn add_menu(app: &Rc<App>) -> gtk::Popover {
+fn add_menu(app: &Rc<App>, cameras: Vec<Device>) -> gtk::Popover {
     let action = |run: Box<dyn Fn(&Rc<App>)>| -> Box<dyn Fn()> {
         let weak = Rc::downgrade(app);
         Box::new(move || {
@@ -240,7 +252,7 @@ fn add_menu(app: &Rc<App>) -> gtk::Popover {
             action(Box::new(|app| add(app, tr("Escritorio", "Desktop"), Kind::X11))),
         ));
     }
-    for camera in devices::cameras() {
+    for camera in cameras {
         let label = format!("{} · {}", tr("Cámara", "Camera"), camera.name);
         items.push((
             label,
@@ -277,6 +289,28 @@ fn add_menu(app: &Rc<App>) -> gtk::Popover {
         ));
     }
     menu(items)
+}
+
+/// Listing cameras opens each of them, and one that is asleep takes a while.
+fn choose(app: &Rc<App>) {
+    if app.sources.listing.replace(true) {
+        return;
+    }
+    let (sender, receiver) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let _ = sender.send_blocking(devices::cameras());
+    });
+    let weak = Rc::downgrade(app);
+    glib::spawn_future_local(async move {
+        let found = glib::future_with_timeout(Duration::from_secs(4), receiver.recv()).await;
+        let Some(app) = weak.upgrade() else { return };
+        app.sources.listing.set(false);
+        // The window may have closed in the meantime.
+        if app.studio.borrow().is_some() {
+            let cameras = found.ok().and_then(Result::ok).unwrap_or_default();
+            popup(&add_menu(&app, cameras), &app.sources.add_source);
+        }
+    });
 }
 
 fn popup(popover: &gtk::Popover, parent: &impl IsA<gtk::Widget>) {
@@ -324,9 +358,7 @@ pub fn connect(app: &Rc<App>) {
             c.add_scene(&name);
         });
     }));
-    app.sources
-        .add_source
-        .connect_clicked(app.on(|app| popup(&add_menu(app), &app.sources.add_source)));
+    app.sources.add_source.connect_clicked(app.on(choose));
 }
 
 pub fn rebuild(app: &Rc<App>) {
@@ -427,7 +459,11 @@ pub fn rebuild(app: &Rc<App>) {
         let warning = icon_button("dialog-warning-symbolic", "");
         warning.add_css_class("warning");
         warning.connect_clicked(app.on(move |app| {
-            app.studio(|s| s.restart(id));
+            app.studio(|s| {
+                // A portal grant works once. Use the latest one.
+                s.update(&app.collection.borrow());
+                s.restart(id);
+            });
         }));
         root.append(&warning);
         let actions = gtk::Box::new(Horizontal, 0);

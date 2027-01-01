@@ -8,6 +8,7 @@ use crate::{
 };
 use gtk::{
     Orientation::{Horizontal, Vertical},
+    glib,
     prelude::*,
 };
 use std::{
@@ -20,6 +21,8 @@ struct Strip {
     enabled: gtk::CheckButton,
     device: gtk::DropDown,
     devices: RefCell<Vec<Device>>,
+    /// Waiting for the audio server.
+    listing: Cell<bool>,
     mute: gtk::Button,
     volume: gtk::Scale,
     level: gtk::LevelBar,
@@ -80,6 +83,7 @@ impl Strip {
             enabled,
             device,
             devices: RefCell::default(),
+            listing: Cell::new(false),
             mute,
             volume,
             level,
@@ -93,12 +97,7 @@ impl Strip {
         if self.mic { &mut c.mic } else { &mut c.system }
     }
 
-    fn list(&self, selected: Option<&str>) {
-        let mut devices = if self.mic {
-            devices::microphones()
-        } else {
-            devices::speakers()
-        };
+    fn fill(&self, mut devices: Vec<Device>, selected: Option<&str>) {
         // Keep a device that is unplugged now, so it is used when it returns.
         if let Some(id) = selected
             && !devices.iter().any(|d| d.id == id)
@@ -145,6 +144,34 @@ impl Mixer {
             filling: Cell::new(false),
         }
     }
+}
+
+/// The audio server may be busy, or may have to start first.
+fn list(app: &Rc<App>, index: usize) {
+    let strip = &app.mixer.strips[index];
+    if strip.listing.replace(true) {
+        return;
+    }
+    let mic = strip.mic;
+    let (sender, receiver) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let _ = sender.send_blocking(if mic {
+            devices::microphones()
+        } else {
+            devices::speakers()
+        });
+    });
+    let weak = Rc::downgrade(app);
+    glib::spawn_future_local(async move {
+        let devices = receiver.recv().await.unwrap_or_default();
+        let Some(app) = weak.upgrade() else { return };
+        let strip = &app.mixer.strips[index];
+        strip.listing.set(false);
+        let selected = strip.input(&mut app.collection.borrow_mut()).device.clone();
+        app.mixer.filling.set(true);
+        strip.fill(devices, selected.as_deref());
+        app.mixer.filling.set(false);
+    });
 }
 
 pub fn connect(app: &Rc<App>) {
@@ -196,10 +223,11 @@ pub fn rebuild(app: &Rc<App>) {
     let mixer = &app.mixer;
     mixer.filling.set(true);
     let collection = app.collection.borrow();
-    for (strip, input) in mixer.strips.iter().zip([&collection.mic, &collection.system]) {
+    let inputs = [&collection.mic, &collection.system];
+    for (index, (strip, input)) in mixer.strips.iter().zip(inputs).enumerate() {
         // Asking for devices wakes the audio server. Only when they are needed.
         if input.enabled && !strip.body.is_visible() || input.enabled && strip.devices.borrow().is_empty() {
-            strip.list(input.device.as_deref());
+            list(app, index);
         }
         strip.enabled.set_active(input.enabled);
         strip.body.set_visible(input.enabled);

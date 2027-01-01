@@ -8,7 +8,10 @@ use futures_lite::Stream;
 use gst::{glib, prelude::*};
 use std::{
     os::fd::{AsRawFd, OwnedFd},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    },
     task::{Context as TaskContext, Waker},
     time::Duration,
 };
@@ -57,7 +60,8 @@ impl Grant {
         })
     }
 
-    pub fn configure(&self, source: &gst::Element, fps: u32) -> Result<()> {
+    /// `fps` may change while the screen is being captured.
+    pub fn configure(&self, source: &gst::Element, fps: Arc<AtomicU32>) -> Result<()> {
         source.set_property("fd", self.fd.as_raw_fd());
         if let Some(serial) = self.serial {
             source.set_property("target-object", serial.to_string());
@@ -79,6 +83,18 @@ impl Grant {
         // Bound conversion *before* touching any pixels. videorate in
         // GStreamer 1.22 can abort on a single 0/1 frame without duration.
         let next = AtomicU64::new(0);
+        let on_time = move |now: u64| {
+            let fps = u128::from(fps.load(Ordering::Relaxed).max(1));
+            if now < next.load(Ordering::Relaxed) {
+                return false;
+            }
+            let slot = u128::from(now) * fps / 1_000_000_000;
+            next.store(
+                ((slot + 1) * 1_000_000_000).div_ceil(fps) as u64,
+                Ordering::Relaxed,
+            );
+            true
+        };
         source
             .static_pad("src")
             .context("Missing PipeWire pad")?
@@ -86,12 +102,11 @@ impl Grant {
                 let Some(time) = pad.parent_element().and_then(|el| el.current_running_time()) else {
                     return gst::PadProbeReturn::Drop;
                 };
-                let slot = (u128::from(time.nseconds()) * u128::from(fps) / 1_000_000_000) as u64;
-                if slot < next.load(Ordering::Relaxed) {
-                    return gst::PadProbeReturn::Drop;
+                if on_time(time.nseconds()) {
+                    gst::PadProbeReturn::Ok
+                } else {
+                    gst::PadProbeReturn::Drop
                 }
-                next.store(slot + 1, Ordering::Relaxed);
-                gst::PadProbeReturn::Ok
             })
             .context("Failed to configure PipeWire timing")?;
         Ok(())

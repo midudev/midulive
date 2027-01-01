@@ -8,7 +8,10 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use gst::prelude::*;
 use gst_app::AppSink;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU32, Ordering},
+};
 
 pub const LATEST: &str = "queue max-size-buffers=2 max-size-time=0 max-size-bytes=0 leaky=downstream";
 pub const NEXT: &str = "queue max-size-buffers=1 max-size-time=0 max-size-bytes=0";
@@ -306,7 +309,10 @@ impl Graph {
             let (grant, _) = Grant::request(stop, None)?;
             pipeline.use_clock(Some(&gst::SystemClock::obtain()));
             let fps = if encoder.is_some() { s.fps } else { 15 };
-            grant.configure(&pipeline.by_name("screen").context("Missing screen source")?, fps)?;
+            grant.configure(
+                &pipeline.by_name("screen").context("Missing screen source")?,
+                Arc::new(AtomicU32::new(fps)),
+            )?;
             Some(grant)
         } else {
             None

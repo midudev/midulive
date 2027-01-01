@@ -2,7 +2,7 @@
 //! The interface only describes what it wants and reads what there is.
 use crate::{
     config::Destination,
-    feed::{Feed, Phase},
+    feed::{Feed, Phase, Shape},
     graph::Preview,
     overlay::{self, Overlays},
     program::{Command, Program, Snapshot},
@@ -57,13 +57,15 @@ pub struct Studio {
 impl Studio {
     pub fn start() -> Result<Self> {
         let stage: Arc<Mutex<Option<Arc<Stage>>>> = Arc::default();
-        let program = Arc::new(Program::start(stage.clone())?);
+        let changing: Arc<Mutex<()>> = Arc::default();
+        let program = Arc::new(Program::start(stage.clone(), changing.clone())?);
         let (wake, woken) = crossbeam_channel::bounded(1);
         let manager = Manager {
             stage: stage.clone(),
+            changing,
             sources: Arc::default(),
             wanted: Arc::default(),
-            program: Arc::downgrade(&program),
+            outputs: program.shared.clone(),
             time: Timebase::start(),
             overlays: Overlays::default(),
         };
@@ -120,18 +122,26 @@ impl Studio {
         if snapshot.error.is_none() {
             snapshot.error = self.sources.lock().error.clone();
         }
+        if snapshot.error.is_none() {
+            let stage = self.stage.lock().clone();
+            snapshot.error = stage.and_then(|stage| stage.error());
+        }
         snapshot
     }
 
     /// The preview and a number that changes when it has to be read again.
     pub fn preview(&self) -> Option<(u64, Preview)> {
-        let stage = self.stage.lock().clone()?;
-        Some((self.sources.lock().canvas, stage.preview().ok()?))
+        // Both change together while the sources are locked.
+        let (number, stage) = {
+            let sources = self.sources.lock();
+            (sources.canvas, self.stage.lock().clone()?)
+        };
+        Some((number, stage.preview().ok()?))
     }
 
     pub fn canvas(&self) -> Option<u64> {
-        let on = self.stage.lock().is_some();
-        on.then(|| self.sources.lock().canvas)
+        let sources = self.sources.lock();
+        self.stage.lock().is_some().then_some(sources.canvas)
     }
 
     pub fn size(&self, id: u64) -> Option<(u32, u32)> {
@@ -196,9 +206,12 @@ impl Drop for Studio {
 
 struct Manager {
     stage: Arc<Mutex<Option<Arc<Stage>>>>,
+    /// Held while the canvas is replaced.
+    changing: Arc<Mutex<()>>,
     sources: Arc<Mutex<Sources>>,
     wanted: Arc<Mutex<Wanted>>,
-    program: std::sync::Weak<Program>,
+    /// Only to read. Ending the program belongs to the studio.
+    outputs: Arc<Mutex<Snapshot>>,
     time: Timebase,
     overlays: Overlays,
 }
@@ -234,7 +247,7 @@ impl Manager {
     }
 
     fn active(&self) -> bool {
-        self.program.upgrade().is_some_and(|p| p.snapshot().active())
+        self.outputs.lock().active()
     }
 
     fn forget(&self, id: u64) {
@@ -247,23 +260,26 @@ impl Manager {
 
     fn stage(&self, c: &Collection) -> Result<Option<Arc<Stage>>> {
         let video = c.effective_video();
+        let _changing = self.changing.lock();
         let current = self.stage.lock().clone();
         let active = self.active();
         let needed = active || !c.sources.is_empty() || c.mic.enabled || c.system.enabled;
         if !needed {
-            self.stage.lock().take();
+            let unused = self.stage.lock().take();
+            drop((current, unused));
             return Ok(None);
         }
-        if let Some(stage) = current {
-            if active || same_canvas(&stage.video(), &video) {
-                if !active {
-                    stage.configure(&video);
-                }
-                return Ok(Some(stage));
+        if let Some(stage) = current
+            && (active || (same_canvas(&stage.video(), &video) && stage.error().is_none()))
+        {
+            if !active {
+                stage.configure(&video);
             }
+            return Ok(Some(stage));
         }
         // Devices keep running and hand their last frame to the new canvas.
-        let stage = Arc::new(Stage::new(&video, self.time.clone())?);
+        let stage = Arc::new(Stage::new(&video)?);
+        stage.play()?;
         let mut sources = self.sources.lock();
         for (id, visual) in &sources.visuals {
             if let Body::Feed(feed) = &visual.body {
@@ -274,9 +290,21 @@ impl Manager {
             let input = if *name == MIC { &c.mic } else { &c.system };
             stage.add_sound(name, &feed.port, input.gain())?;
         }
-        stage.play()?;
         sources.canvas += 1;
-        *self.stage.lock() = Some(stage.clone());
+        let old = self.stage.lock().replace(stage.clone());
+        let shape = Shape::of(&video);
+        let small: Vec<u64> = sources
+            .visuals
+            .iter()
+            .filter(|(_, v)| matches!(&v.body, Body::Feed(feed) if !feed.reshape(shape)))
+            .map(|(id, _)| *id)
+            .collect();
+        drop(sources);
+        drop(old);
+        // Opened again right after this, for the new size.
+        for id in small {
+            self.forget(id);
+        }
         Ok(Some(stage))
     }
 
@@ -292,7 +320,7 @@ impl Manager {
         };
         let body = match overlay {
             Some(size) => size.map(Body::Overlay),
-            None => Feed::video(source, &self.time, video.size(), video.fps).map(Body::Feed),
+            None => Feed::video(source, &self.time, Shape::of(video)).map(Body::Feed),
         };
         body.unwrap_or_else(|error| Body::Broken(format!("{error:#}")))
     }
@@ -319,7 +347,7 @@ impl Manager {
             if self.sources.lock().visuals.contains_key(&source.id) {
                 continue;
             }
-            let body = self.visual(source, &c.video);
+            let body = self.visual(source, &stage.video());
             if let Body::Feed(feed) = &body {
                 stage.add_picture(source.id, &feed.port)?;
             }
@@ -375,11 +403,10 @@ impl Manager {
                 }
             }
         }
-        let overlay = self.overlays.compose(&drawn);
-        let error = overlay.as_ref().err().map(|e| format!("{e:#}"));
-        look.overlay = overlay.unwrap_or_default();
+        let (overlay, error) = self.overlays.compose(&drawn);
+        look.overlay = overlay;
         stage.show(look);
-        self.sources.lock().error = error.or_else(|| stage.error());
+        self.sources.lock().error = error.map(|e| format!("{e:#}"));
         Ok(())
     }
 }

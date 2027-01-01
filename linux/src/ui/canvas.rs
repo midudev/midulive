@@ -204,7 +204,7 @@ fn corner(app: &App, source: u64, x: f64, y: f64) -> Option<Corner> {
 fn place(app: &App, source: u64, rect: Rect) {
     app.change(|c| {
         if let Some(layer) = c.layer_mut(source) {
-            layer.rect = rect;
+            layer.rect = rect.bounded();
         }
     });
 }
@@ -311,7 +311,15 @@ pub fn connect(app: &Rc<App>) {
             });
             popover.popup();
         } else if count == 2 {
-            super::sources::edit(&app, source);
+            // Choosing another screen stops the current one. Only from the menu.
+            let screen = app
+                .collection
+                .borrow()
+                .source(source)
+                .is_some_and(|s| s.kind == Kind::Screen);
+            if !screen {
+                super::sources::edit(&app, source);
+            }
         }
     });
     area.add_controller(click);
