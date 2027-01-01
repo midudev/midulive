@@ -106,7 +106,7 @@ impl Encoder {
     }
 }
 
-fn audio(s: &Settings) -> String {
+fn audio(s: &Settings, preroll: bool) -> String {
     let pulse = |monitor: bool| {
         let device = if monitor { "device=@DEFAULT_MONITOR@" } else { "" };
         format!(
@@ -143,7 +143,7 @@ fn audio(s: &Settings) -> String {
         }
     };
     format!(
-        "{source} ! audio/x-raw,rate=48000,channels=2,format=S16LE ! voaacenc name=aac bitrate=160000 ! aacparse ! audio/mpeg,mpegversion=4,stream-format=raw ! appsink name=audio sync=false async=false enable-last-sample=false max-buffers=32 wait-on-eos=false"
+        "{source} ! audio/x-raw,rate=48000,channels=2,format=S16LE ! voaacenc name=aac bitrate=160000 ! aacparse ! audio/mpeg,mpegversion=4,stream-format=raw ! appsink name=audio sync=false async={preroll} enable-last-sample=false max-buffers=32 wait-on-eos=false"
     )
 }
 
@@ -235,9 +235,13 @@ fn description(s: &Settings, encoder: Option<Encoder>, preview: bool) -> String 
         String::new()
     };
     let codec = encoder.description(s);
+    // Let both offline sinks preroll asynchronously. A fast non-live source
+    // can fill its queue before set_state(Playing) returns. Live producers
+    // wait for PLAYING and need the original clock from the very first frame.
+    let preroll = !s.realtime();
     format!(
-        "{source} ! {preview_path} {codec} ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=video sync=false async=false enable-last-sample=false max-buffers=8 wait-on-eos=false {}",
-        audio(s)
+        "{source} ! {preview_path} {codec} ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=video sync=false async={preroll} enable-last-sample=false max-buffers=8 wait-on-eos=false {}",
+        audio(s, preroll)
     )
 }
 
@@ -330,6 +334,39 @@ impl Drop for Graph {
 mod tests {
     use super::*;
     use gst::ClockTime;
+
+    #[test]
+    fn both_tracks_preroll_before_bounded_queues_can_fill() -> Result<()> {
+        gst::init()?;
+        let mut settings = Settings {
+            source: Source::Test,
+            encoder: Encoder::Cpu,
+            directory: Some("/unused".into()),
+            height: 720,
+            seconds: Some(1),
+            ..Default::default()
+        };
+        let live = Graph::new(&settings, false, &AtomicBool::new(false))?;
+        for track in ["audio", "video"] {
+            assert!(!live.sink(track)?.property::<bool>("async"));
+        }
+        drop(live);
+        settings.offline = true;
+        let graph = Graph::new(&settings, false, &AtomicBool::new(false))?;
+        let tracks = [graph.sink("audio")?, graph.sink("video")?];
+        for sink in &tracks {
+            assert!(sink.property::<bool>("async"));
+            sink.set_max_buffers(1);
+        }
+        graph.pipeline.set_state(gst::State::Paused)?;
+        let (ready, state, _) = graph.pipeline.state(ClockTime::from_seconds(5));
+        ready?;
+        assert_eq!(state, gst::State::Paused);
+        for sink in tracks {
+            assert!(sink.try_pull_preroll(ClockTime::ZERO).is_some());
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_encoder_preset_with_a_real_access_unit() -> Result<()> {
