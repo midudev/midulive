@@ -18,6 +18,7 @@ mod obs_import;
 mod selftest;
 mod twitch;
 mod update;
+mod version;
 mod youtube;
 mod ui;
 

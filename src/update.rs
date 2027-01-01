@@ -11,6 +11,7 @@
 
 use crate::i18n::tr;
 use crate::http;
+pub use crate::version::Version;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -24,59 +25,6 @@ const TEAM_ID: &str = "P4DNBM9D8V";
 const APP_NAME: &str = "Midulive.app";
 /// La app comprimida ocupa unos 10 MB: el límite sólo evita llenar la memoria.
 const MAX_DOWNLOAD: usize = 256 * 1024 * 1024;
-
-/// Versión `X.Y.Z`, con un sufijo opcional (`-beta.1`) que va antes de la final.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Version {
-    numbers: [u64; 3],
-    pre: Option<String>,
-}
-
-impl Version {
-    pub fn parse(text: &str) -> Option<Self> {
-        let text = text.trim().trim_start_matches('v');
-        let (core, pre) = match text.split_once('-') {
-            Some((core, pre)) => (core, Some(pre.to_string())),
-            None => (text, None),
-        };
-        let mut parts = core.split('.').map(|n| n.parse::<u64>().ok());
-        let numbers = [parts.next()??, parts.next()??, parts.next()??];
-        parts.next().is_none().then_some(Self { numbers, pre })
-    }
-
-    pub fn current() -> Self {
-        Self::parse(env!("CARGO_PKG_VERSION")).expect("versión de Cargo.toml")
-    }
-}
-
-impl Ord for Version {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Con los mismos números, la versión final va después de sus betas.
-        self.numbers.cmp(&other.numbers).then_with(|| match (&self.pre, &other.pre) {
-            (None, None) => std::cmp::Ordering::Equal,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (Some(a), Some(b)) => a.cmp(b),
-        })
-    }
-}
-
-impl PartialOrd for Version {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl std::fmt::Display for Version {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let [major, minor, patch] = self.numbers;
-        write!(f, "{major}.{minor}.{patch}")?;
-        if let Some(pre) = &self.pre {
-            write!(f, "-{pre}")?;
-        }
-        Ok(())
-    }
-}
 
 /// Una versión publicada.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,15 +74,36 @@ struct GitHubAsset {
     browser_download_url: String,
 }
 
-/// La última versión publicada, si es más nueva que `current`.
-pub fn check(current: &Version) -> Result<Option<Release>> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let resp = http::request("GET", &url, &[("X-GitHub-Api-Version", "2022-11-28")], http::Body::None)
-        .context(tr("No se pudo consultar la última versión", "Could not look up the latest version"))?;
+fn ask_github<T: serde::de::DeserializeOwned>(releases: &str) -> Result<T> {
+    let url = format!("https://api.github.com/repos/{REPO}/releases{releases}");
+    let resp = http::request("GET", &url, &[("X-GitHub-Api-Version", "2022-11-28")], http::Body::None)?;
     if !resp.ok() {
         bail!("{}", trf!("GitHub respondió {}: {}", "GitHub answered {}: {}", resp.status, resp.error_message()));
     }
-    newer_release(resp.json()?, current)
+    resp.json()
+}
+
+/// La última versión publicada, si es más nueva que `current`.
+pub fn check(current: &Version) -> Result<Option<Release>> {
+    let failed = || tr("No se pudo consultar la última versión", "Could not look up the latest version");
+    let latest: GitHubRelease = ask_github("/latest").with_context(failed)?;
+    if Version::parse(&latest.tag_name).is_some() {
+        return newer_release(latest, current);
+    }
+    // La última del repositorio puede ser la de Windows (`windows-v…`) o la de Linux.
+    match latest_for_mac(ask_github("?per_page=100").with_context(failed)?) {
+        Some(release) => newer_release(release, current),
+        None => Ok(None),
+    }
+}
+
+fn latest_for_mac(releases: Vec<GitHubRelease>) -> Option<GitHubRelease> {
+    releases
+        .into_iter()
+        .filter(|release| !release.draft && !release.prerelease)
+        .filter_map(|release| Some((Version::parse(&release.tag_name)?, release)))
+        .max_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, release)| release)
 }
 
 /// La compilación de esta versión que le toca a este Mac. Quien abra la de Intel
@@ -227,13 +196,9 @@ pub struct Changes {
 /// Las versiones publicadas después de `from` y hasta `to` (incluida), de la
 /// más nueva a la más antigua.
 pub fn changes_between(from: &Version, to: &Version) -> Result<Vec<Changes>> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=100");
-    let resp = http::request("GET", &url, &[("X-GitHub-Api-Version", "2022-11-28")], http::Body::None)
+    let releases = ask_github("?per_page=100")
         .context(tr("No se pudieron leer las novedades", "Could not read what's new"))?;
-    if !resp.ok() {
-        bail!("{}", trf!("GitHub respondió {}: {}", "GitHub answered {}: {}", resp.status, resp.error_message()));
-    }
-    Ok(select_changes(resp.json()?, from, to))
+    Ok(select_changes(releases, from, to))
 }
 
 fn select_changes(releases: Vec<GitHubRelease>, from: &Version, to: &Version) -> Vec<Changes> {
@@ -787,20 +752,6 @@ mod tests {
         Version::parse(text).unwrap()
     }
 
-    #[test]
-    fn compares_versions() {
-        assert!(v("0.3.0") > v("0.2.9"));
-        assert!(v("v0.10.0") > v("0.9.1"));
-        assert!(v("1.0.0") > v("1.0.0-beta.2"));
-        assert!(v("1.0.0-beta.2") > v("1.0.0-beta.1"));
-        assert_eq!(v("v1.2.3"), v("1.2.3"));
-        assert_eq!(v("1.2.3-rc.1").to_string(), "1.2.3-rc.1");
-        for bad in ["", "1.2", "1.2.3.4", "a.b.c", "first-live-stream"] {
-            assert!(Version::parse(bad).is_none(), "{bad}");
-        }
-        assert_eq!(Version::current().to_string(), env!("CARGO_PKG_VERSION"));
-    }
-
     fn github(tag: &str, assets: &[&str]) -> GitHubRelease {
         GitHubRelease {
             tag_name: tag.into(),
@@ -853,6 +804,15 @@ mod tests {
             safe_github_page(&format!("https://github.com/{REPO}/%2e%2e/evil")),
             format!("https://github.com/{REPO}/releases")
         );
+    }
+
+    #[test]
+    fn ignores_the_releases_of_other_systems() {
+        let mut beta = github("v0.9.0", &[]);
+        beta.prerelease = true;
+        let all = vec![github("windows-v1.0.0", &[]), github("v0.7.0", &[]), beta, github("v0.8.0", &[]), github("linux-v2.0.0", &[])];
+        assert_eq!(latest_for_mac(all).unwrap().tag_name, "v0.8.0");
+        assert!(latest_for_mac(vec![github("windows-v1.0.0", &[])]).is_none());
     }
 
     #[test]
