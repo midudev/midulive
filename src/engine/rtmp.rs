@@ -157,6 +157,17 @@ fn write_all_vectored_until(
     Ok(())
 }
 
+/// Ajusta el plazo de la siguiente lectura o escritura. Tras un corte del
+/// servidor macOS lo rechaza (`EINVAL`), aunque queden bytes por leer con el
+/// motivo: no es un error en sí, el de verdad lo da la propia operación.
+fn limit_read(socket: &TcpStream, left: Duration) {
+    let _ = socket.set_read_timeout(Some(left.min(IO_TIMEOUT)));
+}
+
+fn limit_write(socket: &TcpStream, left: Duration) {
+    let _ = socket.set_write_timeout(Some(left.min(IO_TIMEOUT)));
+}
+
 fn write_all_until(io: &mut Transport, mut buf: &[u8], deadline: std::time::Instant) -> io::Result<()> {
     while !buf.is_empty() {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -166,7 +177,7 @@ fn write_all_until(io: &mut Transport, mut buf: &[u8], deadline: std::time::Inst
                 tr("tiempo de espera agotado al enviar", "timed out while sending"),
             ));
         }
-        io.socket().set_write_timeout(Some(left.min(IO_TIMEOUT)))?;
+        limit_write(io.socket(), left);
         match io.write(buf) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -186,7 +197,7 @@ fn write_all_until(io: &mut Transport, mut buf: &[u8], deadline: std::time::Inst
             tr("tiempo de espera agotado al enviar", "timed out while sending"),
         ));
     }
-    io.socket().set_write_timeout(Some(left.min(IO_TIMEOUT)))?;
+    limit_write(io.socket(), left);
     io.flush()
 }
 
@@ -199,7 +210,7 @@ fn read_exact_until(io: &mut Transport, mut buf: &mut [u8], deadline: std::time:
                 tr("El servidor no respondió a tiempo", "The server did not respond in time"),
             ));
         }
-        io.socket().set_read_timeout(Some(left.min(IO_TIMEOUT)))?;
+        limit_read(io.socket(), left);
         match io.read(buf) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -735,7 +746,7 @@ impl RtmpClient {
         if left.is_zero() {
             bail!("{}", tr("El servidor no respondió a tiempo", "The server did not respond in time"));
         }
-        self.io.socket().set_read_timeout(Some(left.min(IO_TIMEOUT)))?;
+        limit_read(self.io.socket(), left);
         let mut buf = [0u8; 4096];
         let n = match self.io.read(&mut buf) {
             Ok(0) => bail!("{}", tr("El servidor cerró la conexión", "The server closed the connection")),
@@ -1067,6 +1078,24 @@ mod tests {
         assert!(reader.feed(&chunk(4, 2 * 1024 * 1024)).unwrap().is_empty());
         assert!(reader.feed(&chunk(5, 2 * 1024 * 1024)).unwrap().is_empty());
         assert_eq!(reader.feed(&chunk(6, 1024)).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// El servidor explica el rechazo y corta de golpe, sin leer lo que queda.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_last_words_of_a_server_that_resets_are_still_read() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        client.write_all(b"unread").unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        server.write_all(b"reason").unwrap();
+        drop(server);
+        std::thread::sleep(Duration::from_millis(50));
+        let mut buf = [0; 6];
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        read_exact_until(&mut Transport::Plain(client), &mut buf, deadline).unwrap();
+        assert_eq!(&buf, b"reason");
     }
 
     #[test]

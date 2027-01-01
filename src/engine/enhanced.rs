@@ -41,6 +41,9 @@ pub struct TrackPlan {
     pub divisor: u32,
 }
 
+/// Más que las dos escaleras completas (horizontal y vertical) que describe Twitch.
+const MAX_QUALITIES: usize = 16;
+
 /// Lo que hay que codificar y adónde enviarlo.
 #[derive(Clone, PartialEq)]
 pub struct Plan {
@@ -310,7 +313,8 @@ fn plan(config: Config, user_key: &str, canvases: &[CanvasInfo]) -> Result<Plan>
     if config.encoder_configurations.is_empty() {
         bail!("{}", tr("Twitch no ha devuelto calidades que codificar", "Twitch returned no qualities to encode"));
     }
-    if config.encoder_configurations.len() > 8 {
+    // Con dos lienzos Twitch puede pedir una escalera de calidades para cada uno.
+    if config.encoder_configurations.len() > MAX_QUALITIES {
         bail!("{}", tr("Demasiadas calidades", "Too many qualities"));
     }
     // Una respuesta sin una ingesta segura vuelve al destino normal de Twitch.
