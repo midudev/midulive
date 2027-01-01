@@ -591,6 +591,15 @@ impl PublicationClock {
     }
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+impl Drop for Worker {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.key.zeroize();
+        self.server.zeroize();
+    }
+}
+
 impl Worker {
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)

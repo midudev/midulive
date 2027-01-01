@@ -6,6 +6,7 @@ on:
     branches: ['**']
     paths:
       - 'windows/**'
+      - 'crates/portable/**'
       - '.github/workflows/windows.yml'
       - 'src/engine/flv.rs'
       - 'src/engine/rtmp.rs'
@@ -21,6 +22,7 @@ on:
   pull_request:
     paths:
       - 'windows/**'
+      - 'crates/portable/**'
       - '.github/workflows/windows.yml'
       - 'src/engine/flv.rs'
       - 'src/engine/rtmp.rs'
@@ -80,4 +82,18 @@ jobs:
         with:
           name: windows-beta-package
           path: windows/target/package/*
+          if-no-files-found: error
+      - name: Compare release and candidate on the same machine
+        if: github.event_name == 'push' && github.ref == 'refs/heads/perf-native' && github.repository == 'midudev/midulive'
+        run: |
+          $url = 'https://github.com/midudev/midulive/releases/download/windows-v0.7.0-beta.1/Midulive-0.7.0-beta.1-windows-x64.zip'
+          Invoke-WebRequest $url -OutFile target/base.zip
+          if ((Get-FileHash target/base.zip).Hash -ne 'aca8f930071086291436be0663d9ee3c5c1f267687d87a86bdec78aa3ad07a33') { throw 'Unexpected reference package' }
+          Expand-Archive target/base.zip target/base
+          ./benchmark.ps1 -Baseline (Resolve-Path target/base/Midulive.exe)
+      - uses: actions/upload-artifact@v6
+        if: github.event_name == 'push' && github.ref == 'refs/heads/perf-native' && github.repository == 'midudev/midulive'
+        with:
+          name: windows-paired
+          path: windows/target/paired.json
           if-no-files-found: error

@@ -6,6 +6,7 @@ use windows::{
     Win32::{Foundation::ERROR_NOT_FOUND, Security::Credentials::*},
     core::{HSTRING, PWSTR},
 };
+use zeroize::Zeroizing;
 
 fn name(slot: usize) -> String {
     format!("Midulive/WindowsBeta/Destination/{}", slot + 1)
@@ -27,8 +28,10 @@ pub fn read(slot: usize) -> Result<Option<(String, String)>> {
             std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize).to_vec()
         };
         CredFree(ptr.cast());
-        let data = String::from_utf8(blob)?;
+        let blob = Zeroizing::new(blob);
+        let data = std::str::from_utf8(&blob)?;
         let (host, key) = data.split_once('\0').context("Invalid saved destination")?;
+        crate::endpoint::validate(host, key)?;
         Ok(Some((host.to_owned(), key.to_owned())))
     }
 }
@@ -44,7 +47,8 @@ pub fn save(slot: usize, server: &str, key: &str) -> Result<()> {
             return Ok(());
         }
         let mut target: Vec<_> = name.encode_utf16().chain([0]).collect();
-        let mut data = format!("{server}\0{key}").into_bytes();
+        crate::endpoint::validate(server, key)?;
+        let mut data = Zeroizing::new(format!("{server}\0{key}").into_bytes());
         ensure!(
             data.len() <= CRED_MAX_CREDENTIAL_BLOB_SIZE as usize,
             "{}",

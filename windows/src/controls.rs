@@ -52,10 +52,17 @@ pub fn msg(hwnd: HWND, id: u32, w: usize, l: isize) -> isize {
 }
 pub fn text(hwnd: HWND) -> String {
     unsafe {
-        let mut buf = vec![0; GetWindowTextLengthW(hwnd) as usize + 1];
+        let mut buf = zeroize::Zeroizing::new(vec![0; GetWindowTextLengthW(hwnd) as usize + 1]);
         let n = GetWindowTextW(hwnd, &mut buf);
         String::from_utf16_lossy(&buf[..n as usize])
     }
+}
+pub fn set_key(hwnd: HWND, value: &str) {
+    let data = zeroize::Zeroizing::new(value.encode_utf16().chain([0]).collect::<Vec<_>>());
+    unsafe {
+        let _ = SetWindowTextW(hwnd, PCWSTR(data.as_ptr()));
+    }
+    msg(hwnd, windows::Win32::UI::Controls::EM_EMPTYUNDOBUFFER, 0, 0);
 }
 pub fn set(hwnd: HWND, value: &str) {
     if text(hwnd) != value {
@@ -434,6 +441,13 @@ impl Window {
     pub fn input(&self, id: i32, hint: &str, secret: bool) -> Result<()> {
         let bits = ES_AUTOHSCROLL | if secret { ES_PASSWORD } else { 0 };
         let h = self.create(id, w!("EDIT"), "", WINDOW_STYLE(bits as _) | WS_TABSTOP, 0)?;
+        let limit = if secret {
+            crate::endpoint::MAX_KEY
+        } else {
+            crate::endpoint::MAX_SERVER
+        };
+        // Leave one extra character so oversize pasted values fail validation.
+        msg(h, windows::Win32::UI::Controls::EM_SETLIMITTEXT, limit + 1, 0);
         msg(h, EM_SETMARGINS, 3, (self.px(6) * 0x10001) as isize);
         msg(h, EM_SETCUEBANNER, 1, HSTRING::from(hint).as_ptr() as isize);
         Ok(())

@@ -217,6 +217,7 @@ fn decode_props(data: &mut &[u8], depth: u32) -> Option<Vec<(String, Amf)>> {
 
 // ---------- Cuerpos de tag ----------
 
+#[cfg_attr(any(windows, target_os = "linux"), derive(Clone, Copy))]
 pub struct StreamInfo {
     pub width: u32,
     pub height: u32,

@@ -94,6 +94,13 @@ fn system_prefers_english() -> bool {
     prefers_english([locale.as_str()])
 }
 
+#[cfg(target_os = "linux")]
+fn system_prefers_english() -> bool {
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter()
+        .filter_map(|key| std::env::var(key).ok()).find(|s| !s.is_empty()).unwrap_or_default();
+    prefers_english([locale.split(['.', '@']).next().unwrap_or_default()])
+}
+
 fn prefers_english<'a>(codes: impl IntoIterator<Item = &'a str>) -> bool {
     for code in codes {
         let base = code.split(['-', '_']).next().unwrap_or_default().to_ascii_lowercase();

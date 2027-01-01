@@ -180,7 +180,8 @@ impl Canvas {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(not(any(windows, target_os = "linux")), derive(Debug))]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Destination {
     pub id: u64,
     pub platform: Platform,

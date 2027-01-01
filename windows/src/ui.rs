@@ -3,7 +3,6 @@ use crate::{
     config::{Destination, Platform},
     controls::*,
     credentials,
-    engine::rtmp,
     i18n::tr,
     mf::Format,
     studio::{Command, Event, Scene, Status, Studio},
@@ -57,6 +56,7 @@ struct App {
     closing: bool,
     pending: bool,
     saved: [String; 3],
+    stored_keys: [bool; 3],
 }
 impl App {
     fn new() -> Result<Self> {
@@ -122,6 +122,7 @@ impl App {
         win.toggle(CPU, tr("Forzar CPU", "Force CPU"), false)?;
         win.label(210, "H.264   ·   AAC 160 kbps   ·   MP4", 0)?;
         let mut saved = std::array::from_fn(|_| String::new());
+        let mut stored_keys = [false; 3];
         for i in 0..3 {
             let id = i as i32;
             let name = SLOTS[i].label();
@@ -149,7 +150,9 @@ impl App {
                 .flatten()
                 .unwrap_or_else(|| (SLOTS[i].default_server().into(), String::new()));
             set(win.get(SERVER + id), &server);
-            set(win.get(KEY + id), &key);
+            let key = zeroize::Zeroizing::new(key);
+            stored_keys[i] = !key.is_empty();
+            set_key(win.get(KEY + id), &key);
             saved[i] = server;
         }
         let folder = dirs::video_dir()
@@ -166,6 +169,7 @@ impl App {
             closing: false,
             pending: false,
             saved,
+            stored_keys,
         };
         app.refresh();
         app.layout();
@@ -364,15 +368,21 @@ impl App {
     }
     fn destination(&self, i: usize) -> Result<Destination> {
         let id = i as i32;
-        let server = text(self.win.get(SERVER + id)).trim().to_owned();
-        let key = text(self.win.get(KEY + id)).trim().to_owned();
+        let server = text(self.win.get(SERVER + id));
+        ensure!(
+            self.saved[i] == server,
+            "{}",
+            tr("Revisa el servidor y la clave", "Check server and key")
+        );
+        let server = server.trim().to_owned();
+        let key = zeroize::Zeroizing::new(text(self.win.get(KEY + id)));
         let mut dest = Destination::new(if server == SLOTS[i].default_server() {
             SLOTS[i]
         } else {
             Platform::Custom
         });
         dest.id = i as u64 + 1;
-        dest.key = key;
+        dest.key = key.trim().to_owned();
         dest.server = server;
         dest.name = SLOTS[i].label().into();
         ensure!(
@@ -381,7 +391,7 @@ impl App {
             dest.name,
             tr("Falta el servidor o la clave", "Missing server or key")
         );
-        rtmp::parse_url(&dest.server)?;
+        crate::endpoint::validate(&dest.server, &dest.key)?;
         Ok(dest)
     }
     fn action(&mut self, id: i32, notification: u32) -> Result<()> {
@@ -389,7 +399,7 @@ impl App {
         if (SERVER..SERVER + 3).contains(&id) && notification == EN_CHANGE {
             let slot = (id - SERVER) as usize;
             if self.saved[slot] != text(w.get(id)) {
-                set(w.get(KEY + slot as i32), "");
+                set_key(w.get(KEY + slot as i32), "");
                 self.saved[slot] = text(w.get(id));
             }
             return Ok(());
@@ -419,22 +429,36 @@ impl App {
             REFRESH if notification == 0 && self.studio.is_none() => self.refresh(),
             FILES if notification == 0 => {
                 std::fs::create_dir_all(&self.folder)?;
-                std::process::Command::new("explorer.exe")
-                    .arg(&self.folder)
-                    .spawn()?;
+                let folder = HSTRING::from(self.folder.as_os_str());
+                let opened = unsafe {
+                    windows::Win32::UI::Shell::ShellExecuteW(
+                        Some(w.hwnd),
+                        w!("open"),
+                        &folder,
+                        None,
+                        None,
+                        SW_SHOWNORMAL,
+                    )
+                };
+                ensure!(
+                    opened.0 as usize > 32,
+                    "{}",
+                    tr("No se pudo abrir la carpeta", "Could not open folder")
+                );
             }
             SAVE if notification == 0 => {
                 for i in 0..3 {
-                    if !text(w.get(KEY + i)).trim().is_empty() {
+                    if !zeroize::Zeroizing::new(text(w.get(KEY + i))).trim().is_empty() {
                         self.destination(i as usize)?;
                     }
                 }
                 for i in 0..3 {
-                    credentials::save(
-                        i as usize,
-                        text(w.get(SERVER + i)).trim(),
-                        text(w.get(KEY + i)).trim(),
-                    )?;
+                    let key = zeroize::Zeroizing::new(text(w.get(KEY + i)));
+                    if key.trim().is_empty() && !self.stored_keys[i as usize] {
+                        continue;
+                    }
+                    credentials::save(i as usize, text(w.get(SERVER + i)).trim(), key.trim())?;
+                    self.stored_keys[i as usize] = !key.trim().is_empty();
                 }
                 set(
                     w.get(STATUS),
@@ -459,6 +483,7 @@ impl App {
                         tr("Elige una pantalla o cámara", "Choose a screen or camera")
                     );
                     set(w.get(STATUS), tr("Iniciando captura…", "Starting capture…"));
+                    ensure!(unsafe { SetTimer(Some(w.hwnd), 1, 100, None) } != 0, "UI timer");
                     self.studio = Some(Studio::start(
                         w.surface,
                         self.format(),
@@ -491,7 +516,7 @@ impl App {
                     let names = destinations
                         .iter()
                         .map(|d| {
-                            let url = rtmp::parse_url(&d.server)?;
+                            let url = crate::endpoint::validate(&d.server, &d.key)?;
                             let protocol = if url.tls {
                                 "RTMPS"
                             } else {
@@ -598,6 +623,9 @@ impl App {
                 }
                 Ok(Event::End) | Err(crossbeam_channel::TryRecvError::Disconnected) => {
                     self.studio = None;
+                    unsafe {
+                        let _ = KillTimer(Some(w.hwnd), 1);
+                    }
                     self.status = Status::default();
                     self.pending = false;
                     if text(w.get(STATUS)) == tr("Iniciando captura…", "Starting capture…") {
@@ -623,7 +651,6 @@ pub fn run() -> Result<()> {
     let hwnd = app.win.hwnd;
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
-        ensure!(SetTimer(Some(hwnd), 1, 100, None) != 0, "UI timer");
         let mut message = MSG::default();
         loop {
             let result = GetMessageW(&mut message, None, 0, 0).0;

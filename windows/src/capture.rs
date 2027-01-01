@@ -135,7 +135,9 @@ impl Screen {
         for _ in 0..3 {
             match self.pool.TryGetNextFrame() {
                 Ok(frame) => {
-                    latest = Some(frame);
+                    if let Some(old) = latest.replace(frame) {
+                        old.Close()?;
+                    }
                 }
                 Err(e) if e.code() == E_POINTER || e.code() == windows::core::Error::empty().code() => break,
                 Err(e) => return Err(e.into()),
@@ -144,6 +146,7 @@ impl Screen {
         let Some(frame) = latest else { return Ok(false) };
         let size = frame.ContentSize()?;
         if size.Width <= 0 || size.Height <= 0 {
+            frame.Close()?;
             return Ok(false);
         }
         if size != self.size {
@@ -206,10 +209,16 @@ struct Layout {
     stride: i32,
 }
 
+#[cfg(test)]
 fn unpack(sample: &IMFSample, layout: Layout) -> Result<Vec<u8>> {
+    unpack_into(sample, layout, Vec::new())
+}
+
+fn unpack_into(sample: &IMFSample, layout: Layout, mut pixels: Vec<u8>) -> Result<Vec<u8>> {
     let (w, h) = layout.size;
     let row = w as usize * 4;
-    let mut pixels = Vec::with_capacity(row * h as usize);
+    pixels.clear();
+    pixels.try_reserve_exact(row * h as usize)?;
     unsafe {
         let buffer = sample.ConvertToContiguousBuffer()?;
         if let Ok(two) = buffer.cast::<IMF2DBuffer2>() {
@@ -221,6 +230,10 @@ fn unpack(sample: &IMFSample, layout: Layout) -> Result<Vec<u8>> {
                 &mut base,
                 &mut len,
             )?;
+            if scan.is_null() || base.is_null() || (pitch.unsigned_abs() as usize) < row {
+                two.Unlock2D()?;
+                bail!("Invalid RGB32 plane");
+            }
             for y in 0..h {
                 let p = scan.wrapping_offset(y as isize * pitch as isize);
                 if (p as usize) < (base as usize)
@@ -233,17 +246,23 @@ fn unpack(sample: &IMFSample, layout: Layout) -> Result<Vec<u8>> {
             }
             two.Unlock2D()?;
         } else {
-            let data = mf::bytes(sample)?;
-            let pitch = layout.stride.unsigned_abs() as usize;
-            ensure!(
-                pitch >= row && data.len() >= pitch * h as usize,
-                "Invalid RGB32 stride"
-            );
-            for y in 0..h {
-                let index = if layout.stride < 0 { h - 1 - y } else { y };
-                let start = index as usize * pitch;
-                pixels.extend_from_slice(&data[start..start + row]);
-            }
+            mf::with_bytes(sample, |data| {
+                let pitch = layout.stride.unsigned_abs() as usize;
+                ensure!(
+                    pitch >= row && data.len() >= pitch * (h as usize - 1) + row,
+                    "Invalid RGB32 stride"
+                );
+                if layout.stride == row as i32 {
+                    pixels.extend_from_slice(&data[..row * h as usize]);
+                } else {
+                    for y in 0..h {
+                        let index = if layout.stride < 0 { h - 1 - y } else { y };
+                        let start = index as usize * pitch;
+                        pixels.extend_from_slice(&data[start..start + row]);
+                    }
+                }
+                Ok(())
+            })?;
         }
     }
     Ok(pixels)
@@ -257,6 +276,7 @@ type Frame = Result<Option<Pixels>>;
 #[implement(IMFSourceReaderCallback)]
 struct Callback {
     frame: crossbeam_channel::Sender<Frame>,
+    spare: crossbeam_channel::Receiver<Vec<u8>>,
     layout: Arc<std::sync::OnceLock<Layout>>,
 }
 impl IMFSourceReaderCallback_Impl for Callback_Impl {
@@ -287,7 +307,7 @@ impl IMFSourceReaderCallback_Impl for Callback_Impl {
                     {
                         return Ok(Pixels::D3d(reference));
                     }
-                    unpack(s, *layout).map(Pixels::Cpu)
+                    unpack_into(s, *layout, self.spare.try_recv().unwrap_or_default()).map(Pixels::Cpu)
                 })
                 .transpose()
         };
@@ -305,6 +325,8 @@ pub struct Camera {
     source: IMFMediaSource,
     reader: IMFSourceReader,
     rx: crossbeam_channel::Receiver<Frame>,
+    recycle: crossbeam_channel::Sender<Vec<u8>>,
+    spare: crossbeam_channel::Receiver<Vec<u8>>,
     layout: Layout,
 }
 impl Camera {
@@ -323,9 +345,11 @@ impl Camera {
             attrs.SetString(&LINK, &HSTRING::from(link))?;
             let source = MFCreateDeviceSource(&attrs)?;
             let (tx, rx) = crossbeam_channel::bounded(1);
+            let (recycle, spare) = crossbeam_channel::bounded(2);
             let layout = Arc::new(std::sync::OnceLock::new());
             let callback: IMFSourceReaderCallback = Callback {
                 frame: tx,
+                spare: spare.clone(),
                 layout: layout.clone(),
             }
             .into();
@@ -369,6 +393,8 @@ impl Camera {
                 source,
                 reader,
                 rx,
+                recycle,
+                spare,
                 layout: Layout { size, stride },
             };
             camera.request()?;
@@ -387,11 +413,17 @@ impl Camera {
             self.request()?;
             if let Some(data) = data {
                 match data {
-                    Pixels::Cpu(data) => gpu.upload(slot, self.layout.size, &data)?,
+                    Pixels::Cpu(data) => {
+                        gpu.upload(slot, self.layout.size, &data)?;
+                        let _ = self.recycle.try_send(data);
+                    }
                     Pixels::D3d(surface) => {
                         let sample = surface.resolve()?;
                         if !gpu.camera_surface(slot, &sample, self.layout.size)? {
-                            gpu.upload(slot, self.layout.size, &unpack(&sample, self.layout)?)?;
+                            let data =
+                                unpack_into(&sample, self.layout, self.spare.try_recv().unwrap_or_default())?;
+                            gpu.upload(slot, self.layout.size, &data)?;
+                            let _ = self.recycle.try_send(data);
                         }
                     }
                 }
@@ -436,7 +468,7 @@ mod tests {
             )?,
             [9, 10, 11, 12, 13, 14, 15, 16, 1, 2, 3, 4, 5, 6, 7, 8]
         );
-        assert!(unpack(&mf::sample(&[0; 20])?, layout).is_err());
+        assert!(unpack(&mf::sample(&[0; 19])?, layout).is_err());
         for bottom_up in [false, true] {
             unsafe {
                 let buffer = MFCreate2DMediaBuffer(2, 2, MFVideoFormat_RGB32.data1, bottom_up)?;

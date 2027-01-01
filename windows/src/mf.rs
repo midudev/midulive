@@ -66,20 +66,34 @@ pub fn enumerate(
     Ok(entries)
 }
 
-pub fn bytes(sample: &IMFSample) -> Result<Vec<u8>> {
+/// Borrow the contiguous sample only while locked. The callback may keep the
+/// final packet but cannot keep a reference to the encoder's memory.
+pub fn with_bytes<T>(sample: &IMFSample, read: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
+    struct Unlock(IMFMediaBuffer);
+    impl Drop for Unlock {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = self.0.Unlock();
+            }
+        }
+    }
     unsafe {
         let buf = sample.ConvertToContiguousBuffer()?;
         let mut data = ptr::null_mut();
         let mut len = 0;
         buf.Lock(&mut data, None, Some(&mut len))?;
-        let result = if len == 0 {
-            Vec::new()
-        } else {
-            std::slice::from_raw_parts(data, len as usize).to_vec()
-        };
-        buf.Unlock()?;
-        Ok(result)
+        let _lock = Unlock(buf);
+        if len == 0 {
+            return read(&[]);
+        }
+        ensure!(!data.is_null(), "Missing sample data");
+        read(std::slice::from_raw_parts(data, len as usize))
     }
+}
+
+#[cfg(test)]
+pub fn bytes(sample: &IMFSample) -> Result<Vec<u8>> {
+    with_bytes(sample, |data| Ok(data.to_vec()))
 }
 
 pub fn sample(data: &[u8]) -> Result<IMFSample> {

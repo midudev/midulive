@@ -4,7 +4,7 @@ Generated from windows/Cargo.lock by windows/licenses.sh.
 
 ## Rust crates
 
-- [MIT License](#MIT) (50)
+- [MIT License](#MIT) (49)
 - [ISC License](#ISC) (23)
 - [Apache License 2.0](#Apache-2.0) (2)
 - [BSD 3-Clause "New" or "Revised" License](#BSD-3-Clause) (1)
@@ -1450,7 +1450,6 @@ DEALINGS IN THE SOFTWARE.
 Usada por:
 
 - [log 0.4.35](https://github.com/rust-lang/log)
-- [num-traits 0.2.19](https://github.com/rust-num/num-traits)
 
 ```
 Copyright (c) 2014 The Rust Project Developers
@@ -1905,7 +1904,6 @@ DEALINGS IN THE SOFTWARE.
 
 Usada por:
 
-- [chrono 0.4.45](https://github.com/chronotope/chrono)
 - [windows-collections 0.3.2](https://github.com/microsoft/windows-rs)
 - [windows-core 0.62.2](https://github.com/microsoft/windows-rs)
 - [windows-future 0.3.2](https://github.com/microsoft/windows-rs)
@@ -1987,6 +1985,37 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+```
+
+### <a id="MIT"></a>MIT License
+
+Usada por:
+
+- [memchr 2.8.4](https://github.com/BurntSushi/memchr)
+
+```
+The MIT License (MIT)
+
+Copyright (c) 2015 Andrew Gallant
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
 
 ```
 

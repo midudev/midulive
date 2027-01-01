@@ -2,24 +2,7 @@
 use crate::engine::flv::{self, MediaPacket};
 use anyhow::{Context, Result, ensure};
 
-fn units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let mut rest = data;
-    std::iter::from_fn(move || {
-        loop {
-            let start = rest.windows(3).position(|p| p == [0, 0, 1])?;
-            rest = &rest[start + 3..];
-            let end = rest.windows(3).position(|p| p == [0, 0, 1]).unwrap_or(rest.len());
-            let (mut unit, tail) = rest.split_at(end);
-            rest = tail;
-            while let Some(trimmed) = unit.strip_suffix(&[0]) {
-                unit = trimmed;
-            }
-            if !unit.is_empty() {
-                return Some(unit);
-            }
-        }
-    })
-}
+const MAX_PACKET: usize = 0xff_ffff - 10;
 
 #[derive(Default)]
 pub struct Avc {
@@ -27,6 +10,8 @@ pub struct Avc {
     pps: Vec<u8>,
     dirty: bool,
     started: bool,
+    // Ranges into the current encoder buffer. Never retain the buffer itself.
+    parts: Vec<std::ops::Range<usize>>,
 }
 impl Avc {
     pub fn packetize(
@@ -35,11 +20,23 @@ impl Avc {
         timestamp: u32,
         mut send: impl FnMut(MediaPacket),
     ) -> Result<()> {
-        let mut frame = Vec::with_capacity(data.len());
+        ensure!(data.len() <= MAX_PACKET, "H.264 sample too large");
+        self.parts.clear();
+        let mut length = 0usize;
         let mut idr = false;
         let mut picture = false;
         let mut found = false;
-        for nalu in units(data) {
+        let mut markers = memchr::memmem::find_iter(data, &[0, 0, 1]).peekable();
+        while let Some(marker) = markers.next() {
+            let start = marker + 3;
+            let mut end = markers.peek().copied().unwrap_or(data.len());
+            while end > start && data[end - 1] == 0 {
+                end -= 1;
+            }
+            if start == end {
+                continue;
+            }
+            let nalu = &data[start..end];
             found = true;
             let kind = nalu[0] & 31;
             match kind {
@@ -58,8 +55,12 @@ impl Avc {
                 1..=6 => {
                     idr |= kind == 5;
                     picture |= kind <= 5;
-                    frame.extend_from_slice(&u32::try_from(nalu.len())?.to_be_bytes());
-                    frame.extend_from_slice(nalu);
+                    length += nalu.len() + 4;
+                    ensure!(
+                        length <= MAX_PACKET && self.parts.len() < 4096,
+                        "Invalid H.264 sample"
+                    );
+                    self.parts.push(start..end);
                 }
                 _ => {}
             }
@@ -85,8 +86,11 @@ impl Avc {
             self.dirty = false;
         }
         self.started = true;
-        let packet = flv::video_frame_track(frame.len(), idr, timestamp, 0, false, 0, |out| {
-            out.extend_from_slice(&frame);
+        let packet = flv::video_frame_track(length, idr, timestamp, 0, false, 0, |out| {
+            for range in &self.parts {
+                out.extend_from_slice(&(range.len() as u32).to_be_bytes());
+                out.extend_from_slice(&data[range.clone()]);
+            }
             true
         })
         .context("H.264 frame exceeds the RTMP packet limit")?;

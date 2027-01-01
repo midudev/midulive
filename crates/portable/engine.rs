@@ -1,5 +1,5 @@
 //! Reuse the production packet, network and MP4 implementations directly.
-//! The Windows graph never builds the Metal engine or the macOS UI.
+//! Neither native workspace builds the Metal engine or the macOS UI.
 #[cfg(test)]
 #[allow(dead_code)]
 #[rustfmt::skip]
@@ -39,9 +39,13 @@ pub mod audio {
 #[path = "../../src/engine/voice.rs"]
 pub mod voice;
 
-#[path = "engine_session.rs"]
+#[path = "outputs.rs"]
+pub mod outputs;
+
+#[cfg(windows)]
+#[path = "../../windows/src/engine_session.rs"]
 pub mod session;
 
-#[cfg(test)]
-#[path = "tests.rs"]
+#[cfg(all(test, windows))]
+#[path = "../../windows/src/tests.rs"]
 mod tests;

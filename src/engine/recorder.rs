@@ -113,8 +113,12 @@ impl Recorder {
         std::fs::create_dir_all(dir).with_context(|| trf!("No se pudo crear la carpeta {dir}", "Could not create the folder {dir}"))?;
         let dir_path = Path::new(dir);
         check_free_space(dir_path)?;
+        #[cfg(target_os = "macos")]
         let path = unique_path(dir_path, "mp4");
+        #[cfg(target_os = "macos")]
         let file = File::create(&path).with_context(|| trf!("No se pudo crear {}", "Could not create {}", path.display()))?;
+        #[cfg(any(windows, target_os = "linux"))]
+        let (file, path) = crate::files::create_mp4(dir_path)?;
         Self::start_file(file, path, info, headers, request_keyframe, workers, RECORD_QUEUE_CAPACITY)
     }
 
@@ -366,6 +370,7 @@ fn check_free_space(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn unique_path(dir: &Path, ext: &str) -> PathBuf {
     let stamp = local_timestamp();
     let mut path = dir.join(format!("Midulive {stamp}.{ext}"));
@@ -377,6 +382,7 @@ fn unique_path(dir: &Path, ext: &str) -> PathBuf {
     path
 }
 
+#[cfg(target_os = "macos")]
 fn local_timestamp() -> String {
     chrono::Local::now().format("%Y-%m-%d %H-%M-%S").to_string()
 }
@@ -491,7 +497,7 @@ const CHECKPOINT_SMALL: u64 = 256 * 1024;
 
 // ---------- MP4 ----------
 
-#[cfg_attr(windows, path = "recorder/index.rs")]
+#[cfg_attr(any(windows, target_os = "linux"), path = "recorder/index.rs")]
 mod index;
 use index::{Boxes, Runs, Table};
 
