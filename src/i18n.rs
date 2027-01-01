@@ -77,12 +77,21 @@ macro_rules! trf {
 
 /// Primer idioma preferido del sistema entre español e inglés. Si no hay
 /// ninguno de los dos, inglés.
+#[cfg(target_os = "macos")]
 fn system_prefers_english() -> bool {
     objc2::rc::autoreleasepool(|_| {
         let languages = objc2_foundation::NSLocale::preferredLanguages();
         let codes: Vec<String> = languages.iter().map(|l| l.to_string()).collect();
         prefers_english(codes.iter().map(String::as_str))
     })
+}
+
+#[cfg(windows)]
+fn system_prefers_english() -> bool {
+    let mut name = [0; 85];
+    let len = unsafe { windows::Win32::Globalization::GetUserDefaultLocaleName(&mut name) };
+    let locale = String::from_utf16_lossy(&name[..len.saturating_sub(1).max(0) as usize]);
+    prefers_english([locale.as_str()])
 }
 
 fn prefers_english<'a>(codes: impl IntoIterator<Item = &'a str>) -> bool {

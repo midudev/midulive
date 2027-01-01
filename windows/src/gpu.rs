@@ -1,0 +1,677 @@
+//! One immediate context. Screen, composed canvas and preview stay on the GPU.
+//! Only the software encoder uses staging textures.
+use crate::mf::{self, Format, Transform};
+use anyhow::{Context, Result, ensure};
+use std::ptr;
+use windows::{
+    Win32::{
+        Foundation::HWND,
+        Graphics::{
+            Direct3D::{Fxc::D3DCompile, *},
+            Direct3D11::*,
+            Dxgi::{Common::*, *},
+        },
+        Media::MediaFoundation::*,
+    },
+    core::{Interface, PCSTR, s},
+};
+
+fn shader(entry: PCSTR, profile: PCSTR) -> Result<Vec<u8>> {
+    const SOURCE: &[u8] = include_bytes!("scene.hlsl");
+    unsafe {
+        let (mut code, mut diagnostics) = (None, None);
+        let result = D3DCompile(
+            SOURCE.as_ptr().cast(),
+            SOURCE.len(),
+            None,
+            None,
+            None,
+            entry,
+            profile,
+            0,
+            0,
+            &mut code,
+            Some(&mut diagnostics),
+        );
+        let read = |b: ID3DBlob| {
+            std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()).to_vec()
+        };
+        result.with_context(|| {
+            diagnostics
+                .map(|b| String::from_utf8_lossy(&read(b)).into_owned())
+                .unwrap_or_default()
+        })?;
+        Ok(read(code.context("No compiled shader")?))
+    }
+}
+const BGRA: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
+const ONE: DXGI_SAMPLE_DESC = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+
+pub struct Layer {
+    texture: ID3D11Texture2D,
+    view: ID3D11ShaderResourceView,
+    size: (u32, u32),
+    format: DXGI_FORMAT,
+}
+pub struct Gpu {
+    pub device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    vs: ID3D11VertexShader,
+    copy: ID3D11PixelShader,
+    y: ID3D11PixelShader,
+    uv: ID3D11PixelShader,
+    sampler: ID3D11SamplerState,
+    pub format: Format,
+    canvas: Layer,
+    target: ID3D11RenderTargetView,
+    preview: Option<IDXGISwapChain1>,
+    pub warp: bool,
+    pub adapter: String,
+}
+
+fn texture(
+    device: &ID3D11Device,
+    size: (u32, u32),
+    format: DXGI_FORMAT,
+    bind: u32,
+) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: size.0,
+        Height: size.1,
+        Format: format,
+        ArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: ONE,
+        BindFlags: bind,
+        Usage: if bind == 0 {
+            D3D11_USAGE_STAGING
+        } else {
+            D3D11_USAGE_DEFAULT
+        },
+        CPUAccessFlags: if bind == 0 {
+            D3D11_CPU_ACCESS_READ.0 as _
+        } else {
+            0
+        },
+        ..Default::default()
+    };
+    let mut tex = None;
+    unsafe {
+        device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+    }
+    tex.context("CreateTexture2D")
+}
+fn target(
+    device: &ID3D11Device,
+    tex: &ID3D11Texture2D,
+    format: DXGI_FORMAT,
+) -> Result<ID3D11RenderTargetView> {
+    let desc = D3D11_RENDER_TARGET_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+        ..Default::default()
+    };
+    let mut view = None;
+    unsafe {
+        device.CreateRenderTargetView(tex, Some(&desc), Some(&mut view))?;
+    }
+    view.context("CreateRenderTargetView")
+}
+impl Layer {
+    fn new(device: &ID3D11Device, size: (u32, u32)) -> Result<Self> {
+        Self::with_format(device, size, BGRA)
+    }
+    fn with_format(device: &ID3D11Device, size: (u32, u32), format: DXGI_FORMAT) -> Result<Self> {
+        let texture = texture(
+            device,
+            size,
+            format,
+            (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as _,
+        )?;
+        let mut view = None;
+        unsafe {
+            device.CreateShaderResourceView(&texture, None, Some(&mut view))?;
+        }
+        Ok(Self {
+            texture,
+            view: view.context("CreateShaderResourceView")?,
+            size,
+            format,
+        })
+    }
+}
+fn viewport(x: f32, y: f32, width: f32, height: f32) -> D3D11_VIEWPORT {
+    D3D11_VIEWPORT {
+        TopLeftX: x,
+        TopLeftY: y,
+        Width: width,
+        Height: height,
+        MinDepth: 0.,
+        MaxDepth: 1.,
+    }
+}
+fn fit((w, h): (u32, u32), width: f32, height: f32) -> D3D11_VIEWPORT {
+    let scale = (width / w as f32).min(height / h as f32);
+    let (a, b) = (w as f32 * scale, h as f32 * scale);
+    viewport((width - a) * 0.5, (height - b) * 0.5, a, b)
+}
+
+impl Gpu {
+    pub fn new(format: Format, hwnd: Option<HWND>, software: bool) -> Result<Self> {
+        unsafe {
+            let (mut dev, mut ctx) = (None, None);
+            let mut create = |driver| {
+                D3D11CreateDevice(
+                    None,
+                    driver,
+                    Default::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&[D3D_FEATURE_LEVEL_11_0]),
+                    D3D11_SDK_VERSION,
+                    Some(&mut dev),
+                    None,
+                    Some(&mut ctx),
+                )
+            };
+            let warp = software || create(D3D_DRIVER_TYPE_HARDWARE).is_err();
+            if warp {
+                create(D3D_DRIVER_TYPE_WARP)?;
+            }
+            let device = dev.context("D3D11 device")?;
+            let context = ctx.context("D3D11 context")?;
+            // A VM can report a successful HARDWARE device backed by Basic Render.
+            let desc = device
+                .cast::<IDXGIDevice>()?
+                .GetAdapter()?
+                .cast::<IDXGIAdapter1>()?
+                .GetDesc1()?;
+            let warp = warp
+                || desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+                || (desc.VendorId, desc.DeviceId) == (0x1414, 0x008c);
+            let name = desc.Description.split(|ch| *ch == 0).next().unwrap_or_default();
+            let adapter = format!(
+                "{} ({:04x}:{:04x})",
+                String::from_utf16_lossy(name),
+                desc.VendorId,
+                desc.DeviceId
+            );
+            let _ = context.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
+            let (mut vs, mut sampler) = (None, None);
+            device.CreateVertexShader(&shader(s!("vertexMain"), s!("vs_5_0"))?, None, Some(&mut vs))?;
+            let pixel = |name| -> Result<_> {
+                let mut ps = None;
+                device.CreatePixelShader(&shader(name, s!("ps_5_0"))?, None, Some(&mut ps))?;
+                ps.context("pixel shader")
+            };
+            let (copy, y, uv) = (pixel(s!("copyColor"))?, pixel(s!("luma"))?, pixel(s!("chroma"))?);
+            let desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                ComparisonFunc: D3D11_COMPARISON_NEVER,
+                MaxAnisotropy: 1,
+                MaxLOD: f32::MAX,
+                ..Default::default()
+            };
+            device.CreateSamplerState(&desc, Some(&mut sampler))?;
+            let canvas = Layer::new(&device, (format.width, format.height))?;
+            let target = target(&device, &canvas.texture, BGRA)?;
+            let preview = if let Some(window) = hwnd {
+                let factory: IDXGIFactory2 = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
+                let desc = DXGI_SWAP_CHAIN_DESC1 {
+                    Width: format.width,
+                    Height: format.height,
+                    Format: BGRA,
+                    SampleDesc: ONE,
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    BufferCount: 2,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                    Scaling: DXGI_SCALING_STRETCH,
+                    ..Default::default()
+                };
+                Some(factory.CreateSwapChainForHwnd(&device, window, &desc, None, None)?)
+            } else {
+                None
+            };
+            Ok(Self {
+                device,
+                context,
+                vs: vs.context("vertex shader")?,
+                copy,
+                y,
+                uv,
+                sampler: sampler.context("sampler")?,
+                format,
+                canvas,
+                target,
+                preview,
+                warp,
+                adapter,
+            })
+        }
+    }
+
+    fn draw(
+        &self,
+        source: &Layer,
+        dest: &ID3D11RenderTargetView,
+        rect: D3D11_VIEWPORT,
+        ps: &ID3D11PixelShader,
+    ) {
+        unsafe {
+            let c = &self.context;
+            c.OMSetRenderTargets(Some(&[Some(dest.clone())]), None);
+            c.RSSetViewports(Some(&[rect]));
+            c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            c.VSSetShader(&self.vs, None);
+            c.PSSetShader(ps, None);
+            c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            c.PSSetShaderResources(0, Some(&[Some(source.view.clone())]));
+            c.Draw(3, 0);
+            c.PSSetShaderResources(0, Some(&[None]));
+            c.OMSetRenderTargets(None, None);
+        }
+    }
+    fn layer<'a>(&self, slot: &'a mut Option<Layer>, size: (u32, u32)) -> Result<&'a Layer> {
+        if slot.as_ref().is_none_or(|l| l.size != size || l.format != BGRA) {
+            *slot = Some(Layer::new(&self.device, size)?);
+        }
+        Ok(slot.as_ref().unwrap())
+    }
+    pub fn screen(&self, slot: &mut Option<Layer>, source: &ID3D11Texture2D) -> Result<()> {
+        unsafe {
+            let mut desc = Default::default();
+            source.GetDesc(&mut desc);
+            let dest = self.layer(slot, (desc.Width, desc.Height))?;
+            self.context.CopyResource(&dest.texture, source);
+        }
+        Ok(())
+    }
+    pub fn manager(&self) -> Result<IMFDXGIDeviceManager> {
+        unsafe {
+            let mut manager = None;
+            let mut token = 0;
+            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+            let manager = manager.context("DXGI manager")?;
+            manager.ResetDevice(&self.device, token)?;
+            Ok(manager)
+        }
+    }
+    pub fn camera_surface(
+        &self,
+        slot: &mut Option<Layer>,
+        sample: &IMFSample,
+        size: (u32, u32),
+    ) -> Result<bool> {
+        unsafe {
+            let Ok(surface) = sample.GetBufferByIndex(0)?.cast::<IMFDXGIBuffer>() else {
+                return Ok(false);
+            };
+            let mut ptr = ptr::null_mut();
+            surface.GetResource(&ID3D11Texture2D::IID, &mut ptr)?;
+            let source = ID3D11Texture2D::from_raw(ptr);
+            let mut desc = Default::default();
+            source.GetDesc(&mut desc);
+            if source.GetDevice()? != self.device
+                || !matches!(desc.Format, BGRA | DXGI_FORMAT_B8G8R8X8_UNORM)
+                || desc.Width < size.0
+                || desc.Height < size.1
+            {
+                return Ok(false);
+            }
+            if slot
+                .as_ref()
+                .is_none_or(|l| l.size != size || l.format != desc.Format)
+            {
+                *slot = Some(Layer::with_format(&self.device, size, desc.Format)?);
+            }
+            let region = D3D11_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: size.0,
+                bottom: size.1,
+                back: 1,
+            };
+            self.context.CopySubresourceRegion(
+                &slot.as_ref().unwrap().texture,
+                0,
+                0,
+                0,
+                0,
+                &source,
+                surface.GetSubresourceIndex()?,
+                Some(&region),
+            );
+            Ok(true)
+        }
+    }
+    pub fn upload(&self, slot: &mut Option<Layer>, size: (u32, u32), pixels: &[u8]) -> Result<()> {
+        ensure!(
+            pixels.len() == size.0 as usize * size.1 as usize * 4,
+            "Invalid camera buffer"
+        );
+        let layer = self.layer(slot, size)?;
+        unsafe {
+            self.context
+                .UpdateSubresource(&layer.texture, 0, None, pixels.as_ptr().cast(), size.0 * 4, 0);
+        }
+        Ok(())
+    }
+    pub fn compose(&self, screen: Option<&Layer>, camera: Option<&Layer>, corner: usize) -> Result<()> {
+        let (w, h) = (self.format.width as f32, self.format.height as f32);
+        // A display matching the canvas needs neither a clear nor a resize pass.
+        // Single-camera mode can take the same path for a matching BGRA source.
+        let primary = screen.or(camera);
+        if let Some(layer) = primary.filter(|l| l.size == self.canvas.size && l.format == BGRA) {
+            unsafe { self.context.CopyResource(&self.canvas.texture, &layer.texture) };
+        } else {
+            unsafe {
+                self.context
+                    .ClearRenderTargetView(&self.target, &[0.018, 0.022, 0.035, 1.]);
+            }
+            if let Some(layer) = primary {
+                self.draw(layer, &self.target, fit(layer.size, w, h), &self.copy);
+            }
+        }
+        if let (Some(_), Some(layer)) = (screen, camera) {
+            let mut rect = fit(layer.size, w, h);
+            rect.Width *= 0.26;
+            rect.Height *= 0.26;
+            let gap = h * 0.035;
+            rect.TopLeftX = if corner.is_multiple_of(2) {
+                w - rect.Width - gap
+            } else {
+                gap
+            };
+            rect.TopLeftY = if corner < 2 { h - rect.Height - gap } else { gap };
+            self.draw(layer, &self.target, rect, &self.copy);
+        }
+        if let Some(swap) = &self.preview {
+            unsafe {
+                let back: ID3D11Texture2D = swap.GetBuffer(0)?;
+                self.context.CopyResource(&back, &self.canvas.texture);
+                let result = swap.Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+                if result != DXGI_ERROR_WAS_STILL_DRAWING {
+                    result.ok()?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn convert(&self, y: &ID3D11RenderTargetView, uv: &ID3D11RenderTargetView) {
+        let (w, h) = (self.format.width as f32, self.format.height as f32);
+        self.draw(&self.canvas, y, viewport(0., 0., w, h), &self.y);
+        self.draw(&self.canvas, uv, viewport(0., 0., w / 2., h / 2.), &self.uv);
+    }
+}
+
+struct Plane {
+    gpu: ID3D11Texture2D,
+    cpu: ID3D11Texture2D,
+    view: ID3D11RenderTargetView,
+    rows: u32,
+}
+impl Plane {
+    fn new(device: &ID3D11Device, size: (u32, u32), format: DXGI_FORMAT) -> Result<Self> {
+        let gpu = texture(device, size, format, D3D11_BIND_RENDER_TARGET.0 as _)?;
+        let cpu = texture(device, size, format, 0)?;
+        let view = target(device, &gpu, format)?;
+        Ok(Self {
+            gpu,
+            cpu,
+            view,
+            rows: size.1,
+        })
+    }
+    fn read(
+        &self,
+        context: &ID3D11DeviceContext,
+        width: usize,
+        data: &mut [std::mem::MaybeUninit<u8>],
+    ) -> Result<()> {
+        ensure!(data.len() == width * self.rows as usize, "Invalid NV12 plane");
+        unsafe {
+            let mut map = Default::default();
+            context.Map(&self.cpu, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+            let pitch = map.RowPitch as usize;
+            let start = map.pData.cast::<u8>();
+            if pitch == width {
+                data.write_copy_of_slice(std::slice::from_raw_parts(start, data.len()));
+            } else {
+                for (i, row) in data.chunks_exact_mut(width).enumerate() {
+                    row.write_copy_of_slice(std::slice::from_raw_parts(start.add(i * pitch), width));
+                }
+            }
+            context.Unmap(&self.cpu, 0);
+        }
+        Ok(())
+    }
+}
+
+pub struct Video {
+    pub codec: Transform,
+    pub fallback_reason: Option<String>,
+    path: Input,
+}
+enum Input {
+    Hardware(IMFVideoSampleAllocatorEx, IMFDXGIDeviceManager),
+    Software(Plane, Plane),
+}
+
+impl Video {
+    pub fn new(gpu: &Gpu, software: bool) -> Result<Self> {
+        let reason = if software {
+            "CPU encoder explicitly requested".to_owned()
+        } else if gpu.warp {
+            "Software D3D11 adapter".to_owned()
+        } else {
+            match Self::hardware(gpu) {
+                Ok(hw) => return Ok(hw),
+                Err(e) => format!("{e:#}"),
+            }
+        };
+        let (w, h) = (gpu.format.width, gpu.format.height);
+        let y = Plane::new(&gpu.device, (w, h), DXGI_FORMAT_R8_UNORM)?;
+        let uv = Plane::new(&gpu.device, (w / 2, h / 2), DXGI_FORMAT_R8G8_UNORM)?;
+        Ok(Self {
+            codec: Transform::h264(gpu.format, None)?,
+            fallback_reason: Some(reason),
+            path: Input::Software(y, uv),
+        })
+    }
+    pub fn accelerated(&self) -> bool {
+        matches!(self.path, Input::Hardware(..))
+    }
+
+    fn hardware(gpu: &Gpu) -> Result<Self> {
+        unsafe {
+            let manager = gpu.manager()?;
+            let adapter = gpu
+                .device
+                .cast::<IDXGIDevice>()?
+                .GetAdapter()?
+                .GetDesc()?
+                .AdapterLuid;
+            let attrs = mf::attributes()?;
+            attrs.SetBlob(
+                &MFT_ENUM_ADAPTER_LUID,
+                &mf::pack(adapter.HighPart as u32, adapter.LowPart).to_le_bytes(),
+            )?;
+            let ty = |subtype| MFT_REGISTER_TYPE_INFO {
+                guidMajorType: MFMediaType_Video,
+                guidSubtype: subtype,
+            };
+            let encoders = mf::enumerate(|out, n| {
+                MFTEnum2(
+                    MFT_CATEGORY_VIDEO_ENCODER,
+                    MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                    Some(&ty(MFVideoFormat_NV12)),
+                    Some(&ty(MFVideoFormat_H264)),
+                    &attrs,
+                    out,
+                    n,
+                )
+            })?;
+            ensure!(!encoders.is_empty(), "No matching D3D11 encoder");
+            let mut ptr = ptr::null_mut();
+            MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut ptr)?;
+            let pool = IMFVideoSampleAllocatorEx::from_raw(ptr);
+            pool.SetDirectXManager(&manager)?;
+            let options = mf::attributes()?;
+            options.SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET.0 as u32)?;
+            options.SetUINT32(&MF_SA_D3D11_USAGE, D3D11_USAGE_DEFAULT.0 as u32)?;
+            pool.InitializeSampleAllocatorEx(4, 16, &options, &gpu.format.video_type(MFVideoFormat_NV12)?)?;
+            let path = Input::Hardware(pool, manager.clone());
+            // Fail over before publishing if either NV12 plane cannot be rendered.
+            drop(path.hardware_sample(gpu)?);
+            let mut last_error = None;
+            for encoder in encoders {
+                match Transform::h264(gpu.format, Some((&encoder, &manager))) {
+                    Ok(codec) => {
+                        return Ok(Self {
+                            codec,
+                            path,
+                            fallback_reason: None,
+                        });
+                    }
+                    Err(error) => {
+                        last_error = Some(error);
+                        let _ = encoder.ShutdownObject();
+                    }
+                }
+            }
+            Err(last_error.context("No hardware encoder")?).context("D3D11 encoder negotiation failed")
+        }
+    }
+    pub fn frame(&mut self, gpu: &Gpu, time: i64, duration: i64) -> Result<()> {
+        let sample = match &mut self.path {
+            Input::Hardware(..) => self.path.hardware_sample(gpu)?,
+            Input::Software(y, uv) => {
+                gpu.convert(&y.view, &uv.view);
+                unsafe {
+                    gpu.context.CopyResource(&y.cpu, &y.gpu);
+                    gpu.context.CopyResource(&uv.cpu, &uv.gpu);
+                }
+                let width = gpu.format.width as usize;
+                let pixels = width * gpu.format.height as usize;
+                mf::sample_with(pixels * 3 / 2, |data| {
+                    let (luma, chroma) = data.split_at_mut(pixels);
+                    y.read(&gpu.context, width, luma)?;
+                    uv.read(&gpu.context, width, chroma)
+                })?
+            }
+        };
+        self.codec.input(&sample, time, duration)
+    }
+}
+impl Input {
+    fn hardware_sample(&self, gpu: &Gpu) -> Result<IMFSample> {
+        let Self::Hardware(pool, _manager) = self else {
+            unreachable!()
+        };
+        unsafe {
+            // The allocator recycles only after the asynchronous MFT releases the sample.
+            let sample = pool.AllocateSample()?;
+            let buffer = sample.GetBufferByIndex(0)?;
+            let surface: IMFDXGIBuffer = buffer.cast()?;
+            let mut ptr = ptr::null_mut();
+            surface.GetResource(&ID3D11Texture2D::IID, &mut ptr)?;
+            let texture = ID3D11Texture2D::from_raw(ptr);
+            ensure!(surface.GetSubresourceIndex()? == 0, "Unexpected NV12 subresource");
+            let y = target(&gpu.device, &texture, DXGI_FORMAT_R8_UNORM)?;
+            let uv = target(&gpu.device, &texture, DXGI_FORMAT_R8G8_UNORM)?;
+            gpu.convert(&y, &uv);
+            buffer.SetCurrentLength(gpu.format.width * gpu.format.height * 3 / 2)?;
+            Ok(sample)
+        }
+    }
+}
+
+#[test]
+fn camera_dxgi_sample_is_copied_and_cropped_on_device() -> Result<()> {
+    let _com = mf::Apartment::new()?;
+    let _media = mf::Media::start()?;
+    let gpu = Gpu::new(
+        Format {
+            width: 1280,
+            height: 720,
+            fps: 30,
+            kbps: 3000,
+        },
+        None,
+        true,
+    )?;
+    let mut source = None;
+    let mut layer = None;
+    let pixels = (0..64).collect::<Vec<u8>>();
+    gpu.upload(&mut source, (4, 4), &pixels)?;
+    unsafe {
+        let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &source.unwrap().texture, 0, false)?;
+        let sample = MFCreateSample()?;
+        sample.AddBuffer(&buffer)?;
+        assert!(gpu.camera_surface(&mut layer, &sample, (2, 2))?);
+        assert!(!gpu.camera_surface(&mut layer, &sample, (6, 2))?);
+        let stage = texture(&gpu.device, (2, 2), BGRA, 0)?;
+        gpu.context.CopyResource(&stage, &layer.unwrap().texture);
+        let mut map = Default::default();
+        gpu.context.Map(&stage, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+        let data = map.pData.cast::<u8>();
+        for row in 0..2 {
+            let actual = std::slice::from_raw_parts(data.add(row * map.RowPitch as usize), 8);
+            assert_eq!(actual, &pixels[row * 16..row * 16 + 8]);
+        }
+        gpu.context.Unmap(&stage, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn nv12_planes_match_bt709_studio_range() -> Result<()> {
+    let _com = mf::Apartment::new()?;
+    let _media = mf::Media::start()?;
+    let gpu = Gpu::new(
+        Format {
+            width: 4,
+            height: 4,
+            fps: 30,
+            kbps: 700,
+        },
+        None,
+        true,
+    )?;
+    let y = Plane::new(&gpu.device, (4, 4), DXGI_FORMAT_R8_UNORM)?;
+    let uv = Plane::new(&gpu.device, (2, 2), DXGI_FORMAT_R8G8_UNORM)?;
+    let mut layer = None;
+    for (bgra, expected) in [
+        ([0, 0, 0, 255], [16, 128, 128]),
+        ([255, 255, 255, 255], [235, 128, 128]),
+        ([0, 0, 255, 255], [63, 102, 240]),
+        ([0, 255, 0, 255], [173, 42, 26]),
+        ([255, 0, 0, 255], [32, 240, 118]),
+    ] {
+        for size in [1, 4] {
+            gpu.upload(&mut layer, (size, size), &bgra.repeat((size * size) as usize))?;
+            gpu.compose(layer.as_ref(), None, 0)?;
+            gpu.convert(&y.view, &uv.view);
+            unsafe {
+                gpu.context.CopyResource(&y.cpu, &y.gpu);
+                gpu.context.CopyResource(&uv.cpu, &uv.gpu);
+            }
+            let sample = mf::sample_with(24, |out| {
+                y.read(&gpu.context, 4, &mut out[..16])?;
+                uv.read(&gpu.context, 4, &mut out[16..])
+            })?;
+            let data = mf::bytes(&sample)?;
+            for (i, value) in data.into_iter().enumerate() {
+                let channel = if i < 16 { 0 } else { 1 + i % 2 };
+                assert!(
+                    value.abs_diff(expected[channel]) <= 1,
+                    "{bgra:?} channel {channel} produced {value}"
+                );
+            }
+        }
+    }
+    Ok(())
+}

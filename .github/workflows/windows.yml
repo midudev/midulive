@@ -1,0 +1,83 @@
+name: Windows beta
+on:
+  workflow_dispatch:
+  push:
+    # Keep macOS release tags out of the Windows build pipeline.
+    branches: ['**']
+    paths:
+      - 'windows/**'
+      - '.github/workflows/windows.yml'
+      - 'src/engine/flv.rs'
+      - 'src/engine/rtmp.rs'
+      - 'src/engine/output.rs'
+      - 'src/engine/recorder.rs'
+      - 'src/engine/recorder/index.rs'
+      - 'src/engine/voice.rs'
+      - 'src/engine/core/outputs/test_server.rs'
+      - 'docs/icon.png'
+      - 'src/config/output.rs'
+      - 'src/i18n.rs'
+      - 'src/tls.rs'
+  pull_request:
+    paths:
+      - 'windows/**'
+      - '.github/workflows/windows.yml'
+      - 'src/engine/flv.rs'
+      - 'src/engine/rtmp.rs'
+      - 'src/engine/output.rs'
+      - 'src/engine/recorder.rs'
+      - 'src/engine/recorder/index.rs'
+      - 'src/engine/voice.rs'
+      - 'src/engine/core/outputs/test_server.rs'
+      - 'docs/icon.png'
+      - 'src/config/output.rs'
+      - 'src/i18n.rs'
+      - 'src/tls.rs'
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup show active-toolchain
+      - run: cargo fmt --check
+      - run: cargo test --locked --release -- --test-threads=1
+        env:
+          MIDULIVE_TEST_MP4: test-output.mp4
+      - run: cargo test --locked --release -- --ignored day_long_recording_writes_full_index_in_blocks
+      - run: cargo test --locked --release -- --ignored repeated_recordings_release_windows_handles --nocapture
+      - run: cargo build --locked --release
+      - run: ./smoke.ps1
+      - run: cargo test --locked --release -- --ignored hosted_display_frame
+      - run: cargo test --locked --release -- --ignored studio_layout
+      - uses: actions/upload-artifact@v6
+        with:
+          name: studio-preview
+          path: windows/target/studio.bmp
+          retention-days: 2
+      - uses: actions/upload-artifact@v6
+        with:
+          name: windows-x64
+          path: windows/target/release/Midulive.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        with:
+          name: synthetic-mp4
+          path: |
+            windows/test-output.mp4
+            windows/diagnostic.*
+          if-no-files-found: error
+          retention-days: 2
+      - name: Capture, resize and record a test window
+        run: cargo test --locked --release -- --ignored capture_window_resize_preview_and_record --nocapture
+      - run: ./package.ps1
+      - uses: actions/upload-artifact@v6
+        with:
+          name: windows-beta-package
+          path: windows/target/package/*
+          if-no-files-found: error

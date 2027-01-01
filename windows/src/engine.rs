@@ -1,0 +1,47 @@
+//! Reuse the production packet, network and MP4 implementations directly.
+//! The Windows graph never builds the Metal engine or the macOS UI.
+#[cfg(test)]
+#[allow(dead_code)]
+#[rustfmt::skip]
+#[path = "../../src/engine/core/outputs/test_server.rs"]
+pub mod core;
+#[allow(dead_code)]
+#[rustfmt::skip]
+#[path = "../../src/engine/flv.rs"]
+pub mod flv;
+#[allow(dead_code)]
+#[rustfmt::skip]
+#[path = "../../src/engine/output.rs"]
+pub mod output;
+#[allow(dead_code)]
+#[rustfmt::skip]
+#[path = "../../src/engine/recorder.rs"]
+pub mod recorder;
+#[rustfmt::skip]
+#[path = "../../src/engine/rtmp.rs"]
+pub mod rtmp;
+
+pub mod video_encoder {
+    use std::sync::Arc;
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub enum KeyframeNeed {
+        Now,
+        Recovery,
+    }
+    pub type KeyframeRequester = Arc<dyn Fn(Option<u8>, KeyframeNeed) + Send + Sync>;
+}
+pub mod audio {
+    pub const SAMPLE_RATE: u32 = 48_000;
+    pub type AudioSinkFn = Box<dyn Fn(super::flv::MediaPacket) + Send + Sync>;
+}
+#[allow(dead_code)]
+#[rustfmt::skip]
+#[path = "../../src/engine/voice.rs"]
+pub mod voice;
+
+#[path = "engine_session.rs"]
+pub mod session;
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;

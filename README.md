@@ -12,6 +12,8 @@
 <p align="center">
   <a href="https://github.com/midudev/midulive/releases/latest"><b>Download for macOS</b></a>
   &nbsp;·&nbsp;
+  <a href="https://github.com/midudev/midulive/releases/tag/windows-v0.7.0-beta.1"><b>Windows 11 x64 BETA</b></a>
+  &nbsp;·&nbsp;
   <a href="docs/GUIDE.md">Guide</a>
   &nbsp;·&nbsp;
   <a href="docs/DEVELOPMENT.md">Build from source</a>
@@ -20,6 +22,9 @@
 <p align="center">
   <img src="docs/screenshot.png" alt="Midulive with a horizontal and a vertical canvas, streaming to YouTube, Twitch, Kick and TikTok">
 </p>
+
+> [!WARNING]
+> **Windows 11 x64 is an early beta.** It has a smaller feature set and its own [setup, limitations and diagnostic guide](windows/README.md). Record a test before going live. The features and benchmarks below describe the macOS app.
 
 ## Features
 
@@ -48,7 +53,7 @@ Midulive vs OBS Studio, streaming the same scene (4K screen, 4K camera, micropho
 
 Video never touches the CPU: capture, compositing (Metal), preview and hardware encoding (VideoToolbox) share the same GPU buffers. When nothing on screen changes, nothing is redrawn. No Electron, no Chromium, no ffmpeg.
 
-## Install
+## Install on macOS
 
 With [Homebrew](https://brew.sh):
 
@@ -67,7 +72,7 @@ Requires macOS 15 or later. On macOS 14, use [Midulive 0.4.0](https://github.com
 > [!WARNING]
 > The Intel version is a **beta**. So far it has only been tested with Rosetta on Apple Silicon, not on a real Intel Mac. Record a test before going live and [report any problem](https://github.com/midudev/midulive/issues). Without a hardware encoder it falls back to the CPU, and background removal is heavier because there is no Neural Engine.
 
-## Build from source
+## Build from source on macOS
 
 ```sh
 git clone https://github.com/midudev/midulive && cd midulive
