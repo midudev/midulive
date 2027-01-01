@@ -498,6 +498,20 @@ trait Durable: Write {
     fn set_len(&mut self, len: u64) -> std::io::Result<()>;
 }
 
+/// Discos de red, externos o en memoria que no admiten fsync: se graba igual.
+fn cannot_sync(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::Unsupported
+        || e.raw_os_error().is_some_and(|code| {
+            if cfg!(windows) {
+                code == 1 // ERROR_INVALID_FUNCTION
+            } else if cfg!(target_os = "macos") {
+                matches!(code, 22 | 45 | 102) // EINVAL, ENOTSUP, EOPNOTSUPP
+            } else {
+                matches!(code, 22 | 38 | 95) // EINVAL, ENOSYS, EOPNOTSUPP
+            }
+        })
+}
+
 impl Durable for BufWriter<File> {
     fn may_flush(&self, bytes: usize) -> bool {
         bytes >= self.capacity() - self.buffer().len()
@@ -506,10 +520,8 @@ impl Durable for BufWriter<File> {
     fn sync(&mut self) -> std::io::Result<()> {
         self.flush()?;
         match self.get_ref().sync_data() {
-            Ok(()) => Ok(()),
-            // Sistemas de archivos de red o externos que no admiten fsync (EINVAL=22, ENOTSUP=45, EOPNOTSUPP=102).
-            Err(e) if matches!(e.raw_os_error(), Some(22 | 45 | 102)) => Ok(()),
-            Err(e) => Err(e),
+            Err(e) if !cannot_sync(&e) => Err(e),
+            _ => Ok(()),
         }
     }
 
@@ -1197,6 +1209,21 @@ fn sample_to_chunk(b: &mut Boxes<'_>, switches: &[u32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disks_without_fsync_record_but_real_failures_stop() {
+        let from = std::io::Error::from_raw_os_error;
+        let (missing, full) = if cfg!(windows) {
+            (1, 112)
+        } else if cfg!(target_os = "macos") {
+            (45, 28)
+        } else {
+            (95, 28)
+        };
+        assert!(cannot_sync(&from(missing)));
+        assert!(!cannot_sync(&from(full)));
+        assert!(!cannot_sync(&from(5)));
+    }
     use crate::engine::flv;
 
     #[test]
