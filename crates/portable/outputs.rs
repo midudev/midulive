@@ -90,6 +90,7 @@ impl Outputs {
         ));
         Ok(())
     }
+    #[cfg(windows)]
     pub fn detach_file(&mut self, now_ms: u32) -> Option<Recording> {
         let (recorder, file) = self.file.take()?;
         if let Some(tail) = recorder.finish_audio(now_ms, self.info.fps) {

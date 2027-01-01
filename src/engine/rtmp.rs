@@ -21,7 +21,8 @@ const FC_PUBLISH_TXN: f64 = 3.0;
 const CREATE_STREAM_TXN: f64 = 4.0;
 const PUBLISH_TXN: f64 = 5.0;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(windows, target_os = "linux")), derive(Debug))]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RtmpUrl {
     pub tls: bool,
     pub host: String,
@@ -256,6 +257,26 @@ impl ChunkReader {
         };
         let remaining = length.saturating_sub(buffered);
         let take = remaining.min(self.chunk_size);
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            // Un publicador recibe controles breves. Acota también el total
+            // reservado por mensajes fragmentados de canales diferentes.
+            if !matches!(type_id, 8 | 9 | 22) && length > 256 * 1024 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "RTMP control too large"));
+            }
+            if buffered > 0 && prev.is_some_and(|s| length != s.length) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "RTMP message length changed"));
+            }
+            if buffered == 0 && take < length {
+                let pending = self.states.iter()
+                    .filter(|(id, state)| **id != csid && !state.buf.is_empty())
+                    .map(|(_, state)| state.length)
+                    .sum::<usize>();
+                if pending + length > 4 * 1024 * 1024 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "RTMP reassembly limit"));
+                }
+            }
+        }
         if data.len() < pos + take {
             return Ok(None);
         }
@@ -264,6 +285,10 @@ impl ChunkReader {
 
         let state = self.states.entry(csid).or_default();
         if fmt == 0 {
+            #[cfg(any(windows, target_os = "linux"))]
+            if !state.buf.is_empty() {
+                state.buf = Vec::new();
+            }
             state.buf.clear();
         }
         state.ts_field = ts_field;
@@ -412,6 +437,13 @@ pub struct RtmpClient {
     pub bytes_sent: u64,
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+impl Drop for RtmpClient {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.key);
+    }
+}
+
 impl RtmpClient {
     /// Conecta, hace el handshake y deja el stream en estado "publicando".
     pub fn connect(server: &str, key: &str, hevc: bool) -> Result<Self> {
@@ -555,10 +587,22 @@ impl RtmpClient {
     }
 
     fn send_command(&mut self, stream_id: u32, values: &[Amf]) -> io::Result<()> {
+        #[cfg(not(any(windows, target_os = "linux")))]
         let mut body = Vec::with_capacity(256);
+        #[cfg(any(windows, target_os = "linux"))]
+        let mut body = zeroize::Zeroizing::new(Vec::with_capacity(crate::endpoint::MAX_KEY + 1024));
         for v in values {
             v.encode(&mut body);
         }
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            // Comparte los bytes hasta el último envío y bórralos al liberar
+            // el paquete, incluso si se interrumpe la escritura.
+            let payload = Bytes::from_owner(body);
+            self.outgoing.push_message(3, 20, stream_id, 0, &payload, OUT_CHUNK_SIZE);
+            self.flush_pending().map(|_| ())
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         self.send_raw(3, 20, stream_id, 0, &body).map(|_| ())
     }
 
@@ -824,6 +868,26 @@ fn check_fatal_status(cmd: &[Amf]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn portable_reader_bounds_controls_and_concurrent_reassembly() {
+        let mut reader = ChunkReader::default();
+        let mut control = Vec::new();
+        message_header(&mut control, 3, 20, 0, 0, 256 * 1024 + 1);
+        assert_eq!(reader.feed(&control).unwrap_err().kind(), io::ErrorKind::InvalidData);
+
+        let chunk = |channel, size| {
+            let mut data = Vec::new();
+            message_header(&mut data, channel, 9, 1, 0, size);
+            data.extend_from_slice(&[0; 128]);
+            data
+        };
+        let mut reader = ChunkReader::default();
+        assert!(reader.feed(&chunk(4, 2 * 1024 * 1024)).unwrap().is_empty());
+        assert!(reader.feed(&chunk(5, 2 * 1024 * 1024)).unwrap().is_empty());
+        assert_eq!(reader.feed(&chunk(6, 1024)).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
 
     fn loopback_client() -> (RtmpClient, TcpStream) {
         use std::net::TcpListener;

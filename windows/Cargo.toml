@@ -22,7 +22,7 @@ crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
 log = "0.4.35"
 parking_lot = "0.13.0"
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "tls12", "prefer-post-quantum"] }
 serde = { version = "1.0.229", features = ["derive"] }
 tempfile = "3.27.0"
 webpki-roots = "1.0.12"

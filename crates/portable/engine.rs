@@ -21,6 +21,16 @@ pub mod recorder;
 #[path = "../../src/engine/rtmp.rs"]
 pub mod rtmp;
 
+// Private RTMP commands include application paths and publishing keys.
+// Clear the transient AMF strings as well as the long-lived destinations.
+impl Drop for flv::Amf {
+    fn drop(&mut self) {
+        if let Self::String(value) = self {
+            zeroize::Zeroize::zeroize(value);
+        }
+    }
+}
+
 pub mod video_encoder {
     use std::sync::Arc;
     #[derive(Clone, Copy, PartialEq, Debug)]
