@@ -26,7 +26,7 @@
 </p>
 
 > [!WARNING]
-> **Windows 11 x64 is in beta and Linux is in alpha.** Both have a smaller feature set. See the [Windows guide](windows/README.md) or [Linux guide](linux/README.md) and make a test recording before going live. The features and benchmarks below describe the macOS app.
+> **Windows 11 x64 is in beta and Linux is in alpha.** Both have a smaller feature set. See the [Windows guide](windows/README.md), [Linux guide](linux/README.md) and [native performance tests](docs/NATIVE-PERFORMANCE.md). Make a test recording before going live. The features and benchmarks below describe the macOS app.
 
 ## Features
 
