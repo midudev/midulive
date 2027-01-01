@@ -20,13 +20,18 @@ gpui-kit = "0.10.0"
 log = "0.4.35"
 objc2 = "0.6"
 objc2-app-kit = "0.3"
-objc2-core-foundation = "0.3"
-objc2-core-graphics = "0.3"
-objc2-core-image = "0.3"
-objc2-core-media = "0.3"
-objc2-core-video = { version = "0.3", features = ["objc2-io-surface"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFNumber", "CFRunLoop"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGBitmapContext", "CGColor", "CGContext", "CGDirectDisplay", "CGImage", "CGWindow"] }
+objc2-core-image = { version = "0.3", default-features = false, features = ["std", "CIImage"] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMFormatDescription", "CMSampleBuffer", "CMSync", "CMTime"] }
+objc2-core-video = { version = "0.3", default-features = false, features = ["std", "objc2-io-surface", "CVPixelBuffer", "CVPixelBufferIOSurface"] }
 objc2-foundation = "0.3"
-objc2-metal = { version = "0.3", features = ["objc2-io-surface"] }
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "std", "bitflags", "objc2-core-foundation", "objc2-io-surface",
+    "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLDevice", "MTLLibrary",
+    "MTLPixelFormat", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline",
+    "MTLResource", "MTLSampler", "MTLTexture",
+] }
 parking_lot = "0.13.0"
 platform = { package = "midulive-platform", path = "crates/platform" }
 rustix = { version = "1", features = ["event", "fs"] }
@@ -50,24 +55,23 @@ gpui-pre = { path = "vendor/gpui-pre" }
 
 [profile.dev]
 opt-level = 1
+lto = "off"
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
 
-# Los tests compilan el crate sin optimizar: con opt-level ≥ 1 rustc añade ThinLTO
-# local, que se llevaba más de la mitad de cada recompilación. Las dependencias
-# siguen en opt-level 2 (heredan `profile.dev.package."*"`) y la suite tarda lo mismo.
+# Los tests compilan el crate sin optimizar (`opt-level = 0`); las dependencias
+# siguen en opt-level 2 sin símbolos de depuración (heredan `profile.dev.package."*"`).
 [profile.test]
 opt-level = 0
 
-# Para trabajar: ThinLTO compila la app en menos de la mitad de tiempo que "fat". A cambio,
-# el binario ocupa un 8 % más y la interfaz tarda un 2-3 % más en repintarse; el motor
-# gasta lo mismo (medido el 2026-12-28).
+# Para trabajar: ThinLTO en paralelo (16 unidades de código) compila mucho más
+# rápido que `codegen-units = 1` o LTO "fat", manteniendo el rendimiento.
 [profile.release]
 opt-level = 3
 lto = "thin"
-codegen-units = 1
 strip = true
 
 # Lo que se publica (scripts/package.sh). Tiene su propia carpeta en target/, así que
@@ -75,6 +79,7 @@ strip = true
 [profile.dist]
 inherits = "release"
 lto = "fat"
+codegen-units = 1
 
 [dev-dependencies]
 gpui-pre-apple = { version = "=0.3.12", features = ["test-support"] }

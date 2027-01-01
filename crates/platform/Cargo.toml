@@ -8,6 +8,7 @@ publish = false
 
 [lib]
 name = "platform"
+doctest = false
 
 [dependencies]
 block2 = "0.6.2"
@@ -16,21 +17,68 @@ libc = "0.2.191"
 log = "0.4.35"
 objc2 = "0.6"
 objc2-app-kit = "0.3"
-objc2-audio-toolbox = "0.3"
-objc2-av-foundation = { version = "0.3", features = ["objc2-core-media"] }
-objc2-core-audio = "0.3"
-objc2-core-audio-types = "0.3"
-objc2-core-foundation = "0.3"
-objc2-core-graphics = "0.3"
-objc2-core-image = "0.3"
-objc2-core-media = "0.3"
-objc2-core-text = "0.3"
-objc2-core-video = { version = "0.3", features = ["objc2-io-surface", "objc2-metal"] }
+objc2-audio-toolbox = { version = "0.3", default-features = false, features = ["std", "objc2-core-audio-types", "AudioConverter"] }
+objc2-av-foundation = { version = "0.3", default-features = false, features = [
+    "std", "block2", "dispatch2", "objc2-core-foundation", "objc2-core-media", "objc2-core-video",
+    "AVAsset", "AVAssetReader", "AVAssetReaderOutput", "AVAssetTrack",
+    "AVCaptureAudioDataOutput", "AVCaptureDevice", "AVCaptureInput", "AVCaptureOutputBase",
+    "AVCaptureSession", "AVCaptureSessionPreset", "AVCaptureVideoDataOutput",
+    "AVMediaFormat", "AVVideoComposition",
+] }
+objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "block2", "dispatch2", "objc2", "objc2-core-audio-types", "AudioHardware"] }
+objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std", "bitflags", "CoreAudioBaseTypes"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std", "bitflags", "block2", "dispatch2", "libc",
+    "CFArray", "CFAttributedString", "CFCGTypes", "CFData", "CFDictionary", "CFMachPort", "CFNumber", "CFRunLoop",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std", "bitflags", "block2", "dispatch2", "libc",
+    "CGBitmapContext", "CGColor", "CGColorSpace", "CGContext", "CGDirectDisplay",
+    "CGDisplayConfiguration", "CGDisplayStream", "CGEvent", "CGEventTypes", "CGImage", "CGPath", "CGSession", "CGWindow",
+] }
+objc2-core-image = { version = "0.3", default-features = false, features = [
+    "std", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-video", "objc2-metal",
+    "CIColor", "CIContext", "CIFilter", "CIImage", "CIVector",
+] }
+objc2-core-media = { version = "0.3", default-features = false, features = [
+    "std", "bitflags", "objc2-core-audio-types", "objc2-core-video",
+    "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMSync", "CMTime", "CMTimeRange",
+] }
+objc2-core-text = { version = "0.3", default-features = false, features = [
+    "std", "objc2-core-graphics",
+    "CTFont", "CTFontDescriptor", "CTLine", "CTStringAttributes",
+] }
+objc2-core-video = { version = "0.3", default-features = false, features = [
+    "std", "bitflags", "objc2-core-graphics", "objc2-io-surface", "objc2-metal",
+    "CVBuffer", "CVImageBuffer", "CVMetalTexture", "CVMetalTextureCache",
+    "CVPixelBuffer", "CVPixelBufferIOSurface", "CVPixelBufferPool", "CVReturn",
+] }
 objc2-foundation = "0.3"
-objc2-io-surface = "0.3"
-objc2-metal = { version = "0.3", features = ["objc2-io-surface"] }
-objc2-quartz-core = "0.3"
-objc2-screen-capture-kit = "0.3"
-objc2-video-toolbox = "0.3"
-objc2-vision = { version = "0.3", features = ["objc2-core-video", "objc2-core-foundation"] }
-objc2-web-kit = { version = "0.3", features = ["block2", "objc2-app-kit", "objc2-core-foundation"] }
+objc2-io-surface = { version = "0.3", default-features = false, features = ["std", "bitflags", "libc", "objc2-core-foundation", "IOSurfaceRef", "IOSurfaceTypes"] }
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "std", "bitflags", "objc2-core-foundation", "objc2-io-surface",
+    "MTLCommandEncoder", "MTLDevice", "MTLPixelFormat", "MTLRenderCommandEncoder", "MTLRenderPass",
+    "MTLRenderPipeline", "MTLResource", "MTLSampler", "MTLTexture",
+] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = [
+    "std", "bitflags", "objc2-core-foundation", "objc2-core-graphics",
+    "CAAnimation", "CAGradientLayer", "CALayer", "CAMediaTiming", "CAShapeLayer", "CATransform3D", "CATransformLayer",
+] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = [
+    "std", "block2", "dispatch2", "libc", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media",
+    "SCShareableContent", "SCStream",
+] }
+objc2-video-toolbox = { version = "0.3", default-features = false, features = [
+    "std", "bitflags", "objc2-core-graphics", "objc2-core-media", "objc2-core-video",
+    "VTCompressionProperties", "VTCompressionSession", "VTErrors", "VTSession",
+] }
+objc2-vision = { version = "0.3", default-features = false, features = [
+    "std", "objc2-core-foundation", "objc2-core-media", "objc2-core-video",
+    "VNGeneratePersonSegmentationRequest", "VNObservation", "VNRequest", "VNRequestHandler", "VNStatefulRequest",
+] }
+objc2-web-kit = { version = "0.3", default-features = false, features = [
+    "std", "bitflags", "block2", "objc2-app-kit", "objc2-core-foundation",
+    "WKFrameInfo", "WKNavigation", "WKNavigationAction", "WKNavigationDelegate", "WKPreferences",
+    "WKSnapshotConfiguration", "WKUserContentController", "WKUserScript", "WKWebView",
+    "WKWebViewConfiguration", "WKWebsiteDataStore",
+] }

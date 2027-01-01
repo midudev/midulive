@@ -48,12 +48,13 @@ signal-hook = "0.4"
 inherits = "dev"
 incremental = true
 opt-level = 1
+lto = "off"
 debug = false
 
 [profile.iterate.package."*"]
 opt-level = 3
+debug = false
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
 strip = true

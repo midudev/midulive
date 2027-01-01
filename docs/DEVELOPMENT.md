@@ -13,7 +13,7 @@ cargo test                   # tests, including UI tests in a headless window (r
 ./scripts/release.sh 0.2.0   # publish a release (see below)
 ```
 
-`cargo fast` disables local ThinLTO only for the Midulive binary. It keeps the dev optimization level and leaves dependencies and release builds unchanged. Use the same command between edits to reuse the incremental cache.
+`[profile.dev]` disables local ThinLTO (`lto = "off"`) and omits debug symbols in dependencies while keeping the dev optimization level, so `cargo build`, `cargo run` and `cargo fast` all share the same incremental cache.
 
 `bundle.sh` signs with the **Developer ID Application** certificate in your keychain, or else the first code-signing identity (or `MIDULIVE_SIGN_IDENTITY`), so macOS keeps camera, mic and screen permissions between builds. If Midulive is open, the new build is installed as soon as you quit it.
 
@@ -42,11 +42,11 @@ Environment variables with the same names work too, at build time or at run time
 
 Use Bun 1.5.0 for the website version check. A release updates the visible version and SoftwareApplication JSON-LD in both languages from Cargo.toml. To sync them after a manual version change, run `bun scripts/web-version.ts --write`.
 
-Before packaging, `scripts/check-release.sh` checks shell syntax, validates both website versions and tests their update in a temporary directory. It runs Clippy with correctness errors and unused imports treated as failures, then runs the locked workspace tests serially and exercises 50 native start/stop cycles and the accelerated 26-hour recording index. A failure stops packaging.
+Before packaging, `scripts/check-release.sh` checks shell syntax, validates both website versions and tests their update in a temporary directory. It runs Clippy with correctness errors and unused imports treated as failures, then runs the locked workspace tests and exercises 50 native start/stop cycles and the accelerated 26-hour recording index. A failure stops packaging.
 
 Releases are built and signed on the maintainer's Mac. No signing certificate or notarization key is stored on GitHub, and no CI builds releases.
 
-`release.sh` commits `chore(release): v0.2.0` and runs `scripts/package.sh`, which signs the app with the hardened runtime, notarizes it and staples the ticket. Published apps use the `dist` profile (fat LTO), and both architectures are built at once and notarized in a single submission; `bundle.sh` and `cargo build --release` use ThinLTO, which builds in less than half the time. It then pushes the commit with the tag `v0.2.0` and creates the GitHub release with `Midulive-X.Y.Z-macos-arm64.zip` and `Midulive-X.Y.Z-macos-x86_64.zip` (separate builds, not a universal binary), their SHA-256 and notes grouped from the conventional commits since the previous tag. Last, it points the Homebrew cask in [midudev/homebrew-tap](https://github.com/midudev/homebrew-tap) (`Casks/midulive.rb`, generated from `scripts/midulive.rb`) to the new version. If anything fails before the push, it undoes the release commit.
+`release.sh` commits `chore(release): v0.2.0` and runs `scripts/package.sh`, which signs the app with the hardened runtime, notarizes it and staples the ticket. Published apps use the `dist` profile (fat LTO, `codegen-units = 1`), and both architectures are built at once and notarized in a single submission; `bundle.sh` and `cargo build --release` use parallel ThinLTO, which builds much faster. It then pushes the commit with the tag `v0.2.0` and creates the GitHub release with `Midulive-X.Y.Z-macos-arm64.zip` and `Midulive-X.Y.Z-macos-x86_64.zip` (separate builds, not a universal binary), their SHA-256 and notes grouped from the conventional commits since the previous tag. Last, it points the Homebrew cask in [midudev/homebrew-tap](https://github.com/midudev/homebrew-tap) (`Casks/midulive.rb`, generated from `scripts/midulive.rb`) to the new version. If anything fails before the push, it undoes the release commit.
 
 It needs, on that Mac:
 
