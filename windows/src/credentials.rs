@@ -12,6 +12,20 @@ fn name(slot: usize) -> String {
     format!("Midulive/WindowsBeta/Destination/{}", slot + 1)
 }
 
+struct Credential(*mut CREDENTIALW);
+impl Drop for Credential {
+    fn drop(&mut self) {
+        unsafe { CredFree(self.0.cast()) }
+    }
+}
+
+fn decode(blob: &[u8]) -> Result<(String, String)> {
+    let data = std::str::from_utf8(blob)?;
+    let (host, key) = data.split_once('\0').context("Invalid saved destination")?;
+    crate::endpoint::validate(host, key)?;
+    Ok((host.to_owned(), key.to_owned()))
+}
+
 pub fn read(slot: usize) -> Result<Option<(String, String)>> {
     unsafe {
         let mut ptr = std::ptr::null_mut();
@@ -21,18 +35,18 @@ pub fn read(slot: usize) -> Result<Option<(String, String)>> {
             }
             return Err(e.into());
         }
-        let cred = &*ptr;
-        let blob = if cred.CredentialBlobSize == 0 {
-            Vec::new()
-        } else {
-            std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize).to_vec()
-        };
-        CredFree(ptr.cast());
-        let blob = Zeroizing::new(blob);
-        let data = std::str::from_utf8(&blob)?;
-        let (host, key) = data.split_once('\0').context("Invalid saved destination")?;
-        crate::endpoint::validate(host, key)?;
-        Ok(Some((host.to_owned(), key.to_owned())))
+        ensure!(!ptr.is_null(), "Missing saved destination");
+        let allocation = Credential(ptr);
+        let cred = &*allocation.0;
+        ensure!(
+            !cred.CredentialBlob.is_null()
+                && (1..=CRED_MAX_CREDENTIAL_BLOB_SIZE).contains(&cred.CredentialBlobSize),
+            "Invalid saved destination"
+        );
+        // CredRead owns both pointers in one allocation. Parse in place and
+        // free the complete credential on every return path, including errors.
+        let blob = std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize);
+        decode(blob).map(Some)
     }
 }
 pub fn save(slot: usize, server: &str, key: &str) -> Result<()> {
@@ -48,12 +62,16 @@ pub fn save(slot: usize, server: &str, key: &str) -> Result<()> {
         }
         let mut target: Vec<_> = name.encode_utf16().chain([0]).collect();
         crate::endpoint::validate(server, key)?;
-        let mut data = Zeroizing::new(format!("{server}\0{key}").into_bytes());
+        let len = server.len() + 1 + key.len();
         ensure!(
-            data.len() <= CRED_MAX_CREDENTIAL_BLOB_SIZE as usize,
+            len <= CRED_MAX_CREDENTIAL_BLOB_SIZE as usize,
             "{}",
             tr("Clave demasiado larga", "Stream key too long")
         );
+        let mut data = Zeroizing::new(Vec::with_capacity(len));
+        data.extend_from_slice(server.as_bytes());
+        data.push(0);
+        data.extend_from_slice(key.as_bytes());
         let cred = CREDENTIALW {
             Type: CRED_TYPE_GENERIC,
             TargetName: PWSTR(target.as_mut_ptr()),
@@ -65,4 +83,22 @@ pub fn save(slot: usize, server: &str, key: &str) -> Result<()> {
         CredWriteW(&cred, 0)?;
         Ok(())
     }
+}
+
+#[test]
+fn malformed_saved_destinations_are_rejected_without_using_the_credential_store() -> Result<()> {
+    let server = "rtmps://example.com/app";
+    let (saved, key) = decode(b"rtmps://example.com/app\0fixture")?;
+    assert_eq!(saved, server);
+    assert_eq!(key, "fixture");
+    for data in [
+        b"fixture".as_slice(),
+        b"rtmps://example.com/app\0fixture\0extra",
+        b"rtmps://user@example.com/app\0fixture",
+        b"rtmps://example.com/app\0fixture\xff",
+    ] {
+        let error = decode(data).unwrap_err();
+        assert!(!format!("{error:#}").contains("fixture"));
+    }
+    Ok(())
 }

@@ -55,7 +55,7 @@ struct App {
     folder: PathBuf,
     closing: bool,
     pending: bool,
-    saved: [String; 3],
+    saved: [zeroize::Zeroizing<String>; 3],
     stored_keys: [bool; 3],
 }
 impl App {
@@ -121,7 +121,7 @@ impl App {
         )?;
         win.toggle(CPU, tr("Forzar CPU", "Force CPU"), false)?;
         win.label(210, "H.264   ·   AAC 160 kbps   ·   MP4", 0)?;
-        let mut saved = std::array::from_fn(|_| String::new());
+        let mut saved = std::array::from_fn(|_| zeroize::Zeroizing::new(String::new()));
         let mut stored_keys = [false; 3];
         for i in 0..3 {
             let id = i as i32;
@@ -149,11 +149,11 @@ impl App {
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| (SLOTS[i].default_server().into(), String::new()));
-            set(win.get(SERVER + id), &server);
+            set_key(win.get(SERVER + id), &server);
             let key = zeroize::Zeroizing::new(key);
             stored_keys[i] = !key.is_empty();
             set_key(win.get(KEY + id), &key);
-            saved[i] = server;
+            saved[i] = zeroize::Zeroizing::new(server);
         }
         let folder = dirs::video_dir()
             .or_else(dirs::home_dir)
@@ -368,7 +368,7 @@ impl App {
     }
     fn destination(&self, i: usize) -> Result<Destination> {
         let id = i as i32;
-        let server = text(self.win.get(SERVER + id));
+        let server = zeroize::Zeroizing::new(text(self.win.get(SERVER + id)));
         ensure!(
             self.saved[i] == server,
             "{}",
@@ -398,9 +398,10 @@ impl App {
         let w = &self.win;
         if (SERVER..SERVER + 3).contains(&id) && notification == EN_CHANGE {
             let slot = (id - SERVER) as usize;
-            if self.saved[slot] != text(w.get(id)) {
+            let server = zeroize::Zeroizing::new(text(w.get(id)));
+            if self.saved[slot] != server {
                 set_key(w.get(KEY + slot as i32), "");
-                self.saved[slot] = text(w.get(id));
+                self.saved[slot] = server;
             }
             return Ok(());
         }
@@ -457,7 +458,7 @@ impl App {
                     if key.trim().is_empty() && !self.stored_keys[i as usize] {
                         continue;
                     }
-                    credentials::save(i as usize, text(w.get(SERVER + i)).trim(), key.trim())?;
+                    credentials::save(i as usize, self.saved[i as usize].trim(), key.trim())?;
                     self.stored_keys[i as usize] = !key.trim().is_empty();
                 }
                 set(
