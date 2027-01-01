@@ -66,23 +66,28 @@ pub fn enumerate(
     Ok(entries)
 }
 
+struct Unlock<'a>(&'a IMFMediaBuffer);
+impl Drop for Unlock<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.0.Unlock();
+        }
+    }
+}
+
 /// Borrow the contiguous sample only while locked. The callback may keep the
 /// final packet but cannot keep a reference to the encoder's memory.
 pub fn with_bytes<T>(sample: &IMFSample, read: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
-    struct Unlock(IMFMediaBuffer);
-    impl Drop for Unlock {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = self.0.Unlock();
-            }
-        }
-    }
     unsafe {
         let buf = sample.ConvertToContiguousBuffer()?;
         let mut data = ptr::null_mut();
-        let mut len = 0;
-        buf.Lock(&mut data, None, Some(&mut len))?;
-        let _lock = Unlock(buf);
+        let (mut capacity, mut len) = (0, 0);
+        buf.Lock(&mut data, Some(&mut capacity), Some(&mut len))?;
+        let _lock = Unlock(&buf);
+        ensure!(
+            len <= capacity && len as usize <= isize::MAX as usize,
+            "Invalid sample length"
+        );
         if len == 0 {
             return read(&[]);
         }
@@ -97,11 +102,7 @@ pub fn bytes(sample: &IMFSample) -> Result<Vec<u8>> {
 }
 
 pub fn sample(data: &[u8]) -> Result<IMFSample> {
-    system_buffer(data.len(), |out| {
-        out.write_copy_of_slice(data);
-        Ok(())
-    })?
-    .sample()
+    system_buffer(data.len(), |out| Ok(out.write_copy_of_slice(data)))?.sample()
 }
 
 /// Owned system memory only. Neither a graphics surface nor a driver object
@@ -125,10 +126,11 @@ impl SystemBuffer {
     }
 }
 
-/// Fill the MFT's buffer directly. Never publish a partially written sample.
+/// The callback must return the entire initialized slice. A partial write or
+/// an unrelated slice cannot expose uninitialized sample memory to the MFT.
 pub fn system_buffer(
     size: usize,
-    fill: impl FnOnce(&mut [MaybeUninit<u8>]) -> Result<()>,
+    fill: impl FnOnce(&mut [MaybeUninit<u8>]) -> Result<&mut [u8]>,
 ) -> Result<SystemBuffer> {
     ensure!(
         size > 0 && size <= isize::MAX as usize,
@@ -138,17 +140,29 @@ pub fn system_buffer(
         let len = size.try_into()?;
         let buf = MFCreateMemoryBuffer(len)?;
         let mut dest = ptr::null_mut();
-        buf.Lock(&mut dest, None, None)?;
-        let filled = if dest.is_null() {
-            Err(anyhow::anyhow!("Missing system buffer"))
-        } else {
-            fill(std::slice::from_raw_parts_mut(dest.cast(), size))
-        };
+        let mut capacity = 0;
+        buf.Lock(&mut dest, Some(&mut capacity), None)?;
+        let lock = Unlock(&buf);
+        ensure!(!dest.is_null() && capacity >= len, "Invalid system buffer");
+        let initialized = fill(std::slice::from_raw_parts_mut(dest.cast(), size))?;
+        ensure!(
+            initialized.len() == size && initialized.as_mut_ptr() == dest,
+            "Incomplete sample"
+        );
+        std::mem::forget(lock);
         buf.Unlock()?;
-        filled?;
         buf.SetCurrentLength(len)?;
         Ok(SystemBuffer(buf))
     }
+}
+
+#[test]
+fn incomplete_buffer_is_never_submitted() -> Result<()> {
+    let _com = Apartment::new()?;
+    let _media = Media::start()?;
+    assert!(system_buffer(32, |out| Ok(out[..2].write_copy_of_slice(&[1, 2]))).is_err());
+    assert_eq!(bytes(&sample(&[1, 2, 3])?)?, [1, 2, 3]);
+    Ok(())
 }
 
 pub fn media_type(major: GUID, subtype: GUID) -> Result<IMFMediaType> {

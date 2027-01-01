@@ -55,6 +55,8 @@ jobs:
           MIDULIVE_TEST_MP4: test-output.mp4
       - run: cargo test --locked --release -- --ignored day_long_recording_writes_full_index_in_blocks
       - run: cargo test --locked --release -- --ignored repeated_recordings_release_windows_handles --nocapture
+      - run: cargo test --locked --release -- --ignored benchmark_camera_overlay --nocapture
+        if: github.event_name == 'push' && github.ref == 'refs/heads/perf-native'
       - run: cargo build --locked --release
       - run: ./smoke.ps1
       - run: cargo test --locked --release -- --ignored hosted_display_frame

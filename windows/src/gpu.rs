@@ -418,18 +418,31 @@ impl Gpu {
             }
         }
         if let (Some(_), Some(layer)) = (screen, camera) {
-            let mut rect = fit(layer.size, w, h);
-            rect.Width *= 0.26;
-            rect.Height *= 0.26;
-            let gap = h * 0.035;
-            rect.TopLeftX = if corner.is_multiple_of(2) {
-                w - rect.Width - gap
-            } else {
-                gap
-            };
-            rect.TopLeftY = if corner < 2 { h - rect.Height - gap } else { gap };
-            self.draw(layer, &self.target, rect, &self.copy);
+            return self.refresh_overlay(layer, corner);
         }
+        self.changed()
+    }
+
+    /// The opaque camera replaces exactly its previous rectangle. Sources
+    /// forces a full composition if the base layer, corner or device changes.
+    pub fn refresh_overlay(&self, layer: &Layer, corner: usize) -> Result<()> {
+        debug_assert!(self.direct.borrow().is_none());
+        let (w, h) = (self.format.width as f32, self.format.height as f32);
+        let mut rect = fit(layer.size, w, h);
+        rect.Width *= 0.26;
+        rect.Height *= 0.26;
+        let gap = h * 0.035;
+        rect.TopLeftX = if corner.is_multiple_of(2) {
+            w - rect.Width - gap
+        } else {
+            gap
+        };
+        rect.TopLeftY = if corner < 2 { h - rect.Height - gap } else { gap };
+        self.draw(layer, &self.target, rect, &self.copy);
+        self.changed()
+    }
+
+    fn changed(&self) -> Result<()> {
         self.generation.set(self.generation.get().wrapping_add(1));
         if let Some(preview) = &self.preview {
             preview.pending.set(true);
@@ -573,7 +586,10 @@ impl Readback {
                 mf::system_buffer(pixels * 3 / 2, |data| {
                     let (luma, chroma) = data.split_at_mut(pixels);
                     y.read(&gpu.context, width as usize, luma)?;
-                    uv.read(&gpu.context, width as usize, chroma)
+                    uv.read(&gpu.context, width as usize, chroma)?;
+                    // Both checked plane reads filled every row, with the
+                    // final row ending exactly at the end of the allocation.
+                    Ok(unsafe { data.assume_init_mut() })
                 })
             }
             Self::Warp(staging) => {
@@ -589,7 +605,8 @@ impl Readback {
                 mf::system_buffer(pixels * 3 / 2, |data| {
                     data.fill(std::mem::MaybeUninit::new(0));
                     // The converter requires initialised output slices.
-                    let (y, uv) = unsafe { data.assume_init_mut() }.split_at_mut(pixels);
+                    let initialized = unsafe { data.assume_init_mut() };
+                    let (y, uv) = initialized.split_at_mut(pixels);
                     let mut nv12 = yuv::YuvBiPlanarImageMut {
                         y_plane: yuv::BufferStoreMut::Borrowed(y),
                         y_stride: width,
@@ -606,7 +623,7 @@ impl Readback {
                         yuv::YuvStandardMatrix::Bt709,
                         yuv::YuvConversionMode::Balanced,
                     )?;
-                    Ok(())
+                    Ok(initialized)
                 })
             }
         }
@@ -840,6 +857,96 @@ fn nv12_planes_match_bt709_studio_range() -> Result<()> {
                     );
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Compare both paths on the same idle Windows runner"]
+fn benchmark_camera_overlay() -> Result<()> {
+    let _com = mf::Apartment::new()?;
+    let _media = mf::Media::start()?;
+    let size = (1920, 1080);
+    let gpu = Gpu::new(
+        Format {
+            width: size.0,
+            height: size.1,
+            fps: 60,
+            kbps: 6000,
+        },
+        None,
+        true,
+    )?;
+    let path = Readback::Warp(texture(&gpu.device, size, BGRA, 0)?);
+    let (mut screen, mut camera) = (None, None);
+    gpu.upload(&mut screen, (1280, 720), &[48, 128, 64, 255].repeat(1280 * 720))?;
+    let mut image = [0, 20, 180, 255].repeat(320 * 180);
+    let mut run = |incremental: bool, frames: usize| -> Result<u64> {
+        let start = std::time::Instant::now();
+        let mut checksum = 0;
+        for i in 0..frames {
+            for px in image.chunks_exact_mut(4) {
+                px[1] = i as u8;
+            }
+            gpu.upload(&mut camera, (320, 180), &image)?;
+            if incremental && i > 0 {
+                gpu.refresh_overlay(camera.as_ref().unwrap(), 0)?;
+            } else {
+                gpu.compose(screen.as_ref(), camera.as_ref(), 0)?;
+            }
+            let sample = path.sample(&gpu)?.sample()?;
+            checksum += mf::with_bytes(&sample, |data| Ok(u64::from(data[900 * 1920 + 1600])))?;
+        }
+        eprintln!(
+            "PiP 1080p WARP incremental={incremental} frames={frames} elapsed_ms={}",
+            start.elapsed().as_millis()
+        );
+        Ok(checksum)
+    };
+    run(false, 8)?;
+    run(true, 8)?;
+    for first in [false, true, false, true] {
+        assert_eq!(run(first, 120)?, run(!first, 120)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn updating_only_the_camera_matches_a_full_composition() -> Result<()> {
+    let _com = mf::Apartment::new()?;
+    let _media = mf::Media::start()?;
+    let size = (320, 180);
+    let gpu = Gpu::new(
+        Format {
+            width: size.0,
+            height: size.1,
+            fps: 60,
+            kbps: 700,
+        },
+        None,
+        true,
+    )?;
+    let path = Readback::Warp(texture(&gpu.device, size, BGRA, 0)?);
+    let read = || mf::bytes(&path.sample(&gpu)?.sample()?);
+    let (mut screen, mut camera) = (None, None);
+    for (w, h) in [size, (192, 144)] {
+        gpu.upload(&mut screen, (w, h), &[32, 128, 64, 255].repeat((w * h) as usize))?;
+        for corner in 0..4 {
+            gpu.upload(&mut camera, (64, 36), &[20, 10, 220, 255].repeat(64 * 36))?;
+            gpu.compose(screen.as_ref(), camera.as_ref(), corner)?;
+            let previous = read()?;
+            let generation = gpu.generation.get();
+            gpu.upload(&mut camera, (64, 36), &[180, 220, 20, 255].repeat(64 * 36))?;
+            gpu.refresh_overlay(camera.as_ref().unwrap(), corner)?;
+            assert_eq!(gpu.generation.get(), generation + 1);
+            let incremental = read()?;
+            assert!(incremental != previous);
+            gpu.compose(screen.as_ref(), camera.as_ref(), corner)?;
+            assert!(
+                incremental == read()?,
+                "camera rectangle changed at corner {corner}"
+            );
         }
     }
     Ok(())

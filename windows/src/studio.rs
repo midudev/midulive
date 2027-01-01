@@ -197,8 +197,14 @@ impl Sources {
         if let Some(screen) = &mut self.display {
             dirty |= screen.update(gpu, &mut self.primary)?;
         }
-        if let Some(camera) = &self.webcam {
-            dirty |= camera.update(gpu, &mut self.overlay)?;
+        let reuse_background = !dirty && self.primary.is_some() && self.overlay.is_some();
+        if let Some(camera) = &self.webcam
+            && camera.update(gpu, &mut self.overlay)?
+        {
+            if reuse_background && let Some(layer) = &self.overlay {
+                return gpu.refresh_overlay(layer, self.current.corner);
+            }
+            dirty = true;
         }
         if dirty {
             gpu.compose(self.primary.as_ref(), self.overlay.as_ref(), self.current.corner)?;
