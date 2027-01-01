@@ -36,8 +36,13 @@ Environment variables with the same names work too, at build time or at run time
 
 ```sh
 ./scripts/release.sh 0.2.0       # build, sign, notarize and publish v0.2.0
-./scripts/release.sh --dry-run   # only build and zip the current version in dist/
+./scripts/release.sh --check     # run local checks without signing or publishing
+./scripts/release.sh --dry-run   # check, build and zip the current version in dist/
 ```
+
+Use Bun 1.5.0 for the website version check. A release updates the visible version and SoftwareApplication JSON-LD in both languages from Cargo.toml. To sync them after a manual version change, run `bun scripts/web-version.ts --write`.
+
+Before packaging, `scripts/check-release.sh` checks shell syntax, validates both website versions and tests their update in a temporary directory. It runs Clippy with correctness errors and unused imports treated as failures, then runs the locked workspace tests serially and exercises 50 native start/stop cycles and the accelerated 26-hour recording index. A failure stops packaging.
 
 Releases are built and signed on the maintainer's Mac. No signing certificate or notarization key is stored on GitHub, and no CI builds releases.
 
@@ -137,11 +142,17 @@ cargo test --release ui_frame_costs -- --ignored --nocapture               # CPU
 
 ```
 src/
-  config.rs            persistent settings (scenes, sources, destinations, output)
+  config.rs            public settings types and identifiers
+  config/              models, sources, countdown, output, migrations, persistence and Keychain
+  http.rs, tls.rs      shared HTTP client and TLS configuration for HTTPS and RTMPS
   i18n.rs              English / Spanish UI text
   engine/
-    core.rs            compositing thread (two canvases, transitions), encoding, adaptive bitrate, stats
+    core.rs            engine lifecycle and capture coordination
+    core/render.rs     frame scheduling, preview, transitions and canvas composition
+    core/outputs.rs    destination lifecycle, recording, video encoders and AAC rates
+    core/outputs/      adaptive bitrate, Enhanced Broadcasting and per-stage statistics
     compositor.rs      Metal → NV12 compositing (masks, borders, shadows, person cutout)
+    compositor/        Metal rendering and shaders, cards, caches and tests
     segment.rs         background removal with Vision
     browser.rs         browser source (offscreen WKWebView); browser/live.rs reads the composited page
     devices.rs         ScreenCaptureKit (screen, window, audio) and AVFoundation (camera, mic)
@@ -154,6 +165,8 @@ src/
   twitch/              OAuth (device code), Helix API, IRC chat, chat commands
   youtube/             OAuth (PKCE, local port), Data API, chat polling
   ui/                  GPUI interface
+    main_view.rs       window layout and coordination
+    main_view/         streaming and recording controls, editor, mixer, preview and status bar
 vendor/gpui-pre/       GPUI 0.3.12 with performance patches (see its MIDULIVE.md)
 vendor/gpui-pre-apple/ GPUI Metal renderer with BT.709 support
 crates/platform/       safe wrappers over macOS frameworks: all `unsafe` FFI lives here

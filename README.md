@@ -23,12 +23,12 @@
 
 ## Features
 
-- **Multistream** to YouTube, Twitch, Kick, Instagram, TikTok, X, Facebook, LinkedIn or any RTMP server. Encoded once, sent everywhere; a dropped destination reconnects on its own.
+- **Multistream** to YouTube, Twitch, Kick, Instagram, TikTok, X, Facebook, LinkedIn or any RTMP server. Standard destinations on the same canvas share a video encoder. Each reconnects independently.
 - **Horizontal and vertical at the same time**: a second 9:16 canvas with its own layout for TikTok, Instagram and YouTube Shorts.
 - **Twitch and YouTube built in**: sign in and the stream key sets itself. Both chats in one panel, stream title and category without leaving the app, Twitch Enhanced Broadcasting.
 - **Sources**: screen, window, camera, mic, images, video, text, scrolling text, countdowns, web pages and on-screen chat.
 - **Camera background removal** without a green screen, on the Neural Engine.
-- **Recording** to MP4 straight from the stream, no second encode. The file stays playable even if your Mac loses power.
+- **Recording** to MP4 uses a dedicated encoder by default. Choose **Same as stream** to reuse the encoded video. Periodic checkpoints help recover recordings after a crash.
 - **Built for long streams**: adaptive bitrate when your upload struggles, and cameras, mics and captures that recover by themselves.
 - **Updates itself**: when a new version is out, an **Update** button shows up in the title bar. One click downloads it, checks it's signed and notarized, and restarts Midulive on it, showing what's new since the version you had. Never in the middle of a stream.
 - In **English and Spanish**.

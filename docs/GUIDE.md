@@ -30,17 +30,17 @@ At 50 or 60 fps, **Eco preview** limits the preview to 30 fps while streaming an
 | YouTube | **Connect to YouTube**, or YouTube Studio → Go live | Supports HEVC |
 | Twitch | **Connect to Twitch**, or Creator Dashboard → Settings → Stream | Up to 8500 kbps. Enhanced Broadcasting optional |
 | Kick | Dashboard → Settings → Stream URL & Key | Use the server URL Kick gives you |
-| Instagram | instagram.com → Create → Live video | Vertical. Audio is sent at 44.1 kHz, as Instagram requires |
+| Instagram | instagram.com → Create → Live video | Vertical. Midulive runs a separate 44.1 kHz AAC encoder until you disconnect the last Instagram destination |
 | TikTok | LIVE Studio / LIVE Producer | Needs RTMP access on your account; paste the server URL too |
 | X | Media Studio → Producer → Sources | Requires Premium |
 | Facebook | [Live Producer](https://www.facebook.com/live/producer) → Streaming software | Up to 9000 kbps |
 | LinkedIn | [Events Admin](https://www.linkedin.com/events-admin/?ownerType=member) → your event → Media Studio → Get key | Needs LinkedIn Live access. Paste the ingest URL too: both change with each event. 16:9 only, up to 1080p, 30 fps and 6000 kbps |
 
-You can turn destinations on and off mid-stream. Turning one on connects it right away. Turning one off or removing it from **Settings → Stream** asks for confirmation first. Other destinations keep streaming. Disconnecting the last one ends the stream and leaves any local recording running.
+You can turn destinations on and off mid-stream. Midulive prepares the encoders in the background when you start streaming, start recording or add a destination. You can keep editing the scene while the controls show the progress. Turning one off or removing it from **Settings → Stream** asks for confirmation first. Other destinations keep streaming. Disconnecting the last one ends the stream and leaves any local recording running.
 
 The top and bottom bars show how many destinations are connected when only some are live. If none are connected, they show **Connecting**, **Reconnecting** or **Disconnected**. With automatic reconnection enabled, a dropped destination retries after 1, 2, 4 and 8 seconds, then every 10 seconds.
 
-All the destinations on a canvas share one encode (except Twitch with Enhanced Broadcasting, which has its own), so its bitrate drops to the lowest limit among the ones turned on: with LinkedIn on, the whole horizontal canvas goes out at 6000 kbps at most.
+Destinations on the same canvas share one encoder, except for Twitch Enhanced Broadcasting. When you start streaming, add a destination or remove one, Midulive sets the target bitrate to the lowest of your setting and the active destinations' limits. For example, adding Kick to a 10,000 kbps YouTube stream lowers the target to 8,000 kbps. Removing Kick restores the 10,000 kbps target. Adaptive bitrate can still reduce it while the network is congested.
 
 **LinkedIn** shows a private preview when Midulive's signal arrives; nobody sees you until you click **Go live** in Media Studio. To finish, click **End live** there first, then stop streaming in Midulive.
 
@@ -52,7 +52,7 @@ Turn it on in **Settings → Video** (1080×1920, 720×1280 or 4:5). It has its 
 
 ## Twitch
 
-- **Connect to Twitch** (Settings → Stream → Twitch) opens the browser to authorize Midulive; no password is ever typed in the app. The stream key, chat and stream info (title, category, tags, language) appear in the side panel.
+- **Connect to Twitch** (Settings → Stream → Twitch) opens the browser to authorize Midulive; no password is ever typed in the app. Midulive pairs the account key with Twitch’s official RTMPS server, replacing any previous server on the main Twitch destination. Use a separate custom RTMP destination for a relay.
 - **Enhanced Broadcasting**: Twitch picks the qualities it wants for your Mac; Midulive encodes them all on the Media Engine and sends them over one connection. With **Dual Format** it also sends the vertical canvas.
 - Choose **Test mode** before starting the stream. Twitch receives the stream (Enhanced Broadcasting included) but doesn't publish it or notify followers. Check the result in Twitch Inspector. Stop streaming to change this setting.
 - Chat moderation commands (`/ban`, `/slow`, `/raid`…) autocomplete as you type.
@@ -63,9 +63,10 @@ Turn it on in **Settings → Video** (1080×1920, 720×1280 or 4:5). It has its 
 
 ## Chat
 
-- Click a message to show it on stream, with its author's picture and emojis. Click it again (or its ✕ in the preview) to hide it.
+- Click a message to show it on stream, with its author's picture and emojis. Click it again (or its ✕ in the preview) to hide it. If an emoji download fails temporarily, Midulive retries automatically while the emoji is still in use.
 - The **Chat** source shows the latest Twitch and/or YouTube messages on the canvas, in one of several styles (bubbles, panel, transparent, light) with adjustable text, colors and spacing. Without a live chat, the preview shows sample messages that never go out on stream.
 - Messages removed by moderators disappear from the canvas too.
+- When a moderator mentions your channel by its @handle, the message stays pinned in the panel for up to two minutes after it scrolls out of view. Midulive checks the author ID and moderator role supplied by Twitch or YouTube.
 
 ## Effects and sources
 
@@ -78,9 +79,11 @@ Turn it on in **Settings → Video** (1080×1920, 720×1280 or 4:5). It has its 
 
 ## Recording
 
-`⇧⌘R` starts or stops an MP4 recording. Choose **Same as stream** in **Settings → Recording** to reuse the stream's encoded video. Midulive writes periodic checkpoints so you can recover footage up to the last checkpoint after a crash or power cut.
+`⇧⌘R` starts or stops an MP4 recording. The default **High quality** setting uses a dedicated video encoder so the recording quality is independent of the upload bitrate. Choose **Same as stream** in **Settings → Recording** to reuse the stream's encoded video. The recording follows the main canvas bitrate, even if you start recording before going live. Midulive writes periodic checkpoints so you can recover footage up to the last checkpoint after a crash or power cut.
 
-Wait for **Recording saved** to confirm that the MP4 has finished closing. If a write fails or free disk space drops below 2 GB, REC stops and an alert stays on screen until dismissed. The file may be incomplete.
+When you stop recording, Midulive finishes writing the pending audio and the MP4 index. Wait for **Recording saved** before using the file.
+
+If the disk can't keep up, REC shows the dropped packet count and recording continues. When you stop, a persistent alert warns that the file may contain gaps. Click the alert to find the MP4 in Finder. Midulive stops recording if it detects a write failure or less than 2 GB of free space.
 
 ## Staying live
 
@@ -88,6 +91,7 @@ Wait for **Recording saved** to confirm that the MP4 has finished closing. If a 
 - Cameras, microphones, screen and system audio captures reopen by themselves if macOS stops them or a device is unplugged. A lost encoder session is recreated without cutting the stream.
 - **Pre-flight checks** warn about a muted or silent mic, a black source or a destination without a key.
 - **Controls → Resync audio and video** flushes the send queues and restarts from a keyframe.
+- Hover over the fps indicator during a stream or recording to see skipped composition cycles, failed renders, failed or late encoded frames, network drops per destination and packets lost on the recording disk queue. The network percentage counts only primary video frames reaching active destinations. The recording count belongs to the most recent file.
 - The status bar shows GPU usage and whether compositing and encoding really run on the GPU and hardware. Click it for details and one-click fixes.
 
 ## Importing from OBS
@@ -103,5 +107,8 @@ Imports the active OBS profile and scene collection: canvas, encoder, bitrates, 
 
 ## Files
 
-- Settings: `~/Library/Application Support/Midulive/config.json` (permissions `600`: it holds your stream keys).
+- Midulive saves settings in `~/Library/Application Support/Midulive/config.json` with permissions `600`. Treat the file as private because browser sources can contain signed URLs.
+- Midulive stores stream keys, OAuth tokens and the Google client secret you enter in macOS Keychain. On first launch it reads the credentials back from Keychain before removing them from the JSON. Older backups may still contain credentials. Copying the JSON alone to another Mac or profile folder does not transfer them.
 - Log: `~/Library/Logs/Midulive/midulive.log`.
+
+If you see **Could not load profile**, changes made in that session won’t be saved. If only Keychain access failed, you can still open your scenes. Check the settings file and Keychain access, then reopen Midulive.
