@@ -4,9 +4,7 @@
 
 > **Early beta.** Test your own computer before a live show. GPU drivers, webcams, audio devices and sustained 1080p60 still need testing on physical Windows machines. The executable is unsigned. Windows may show a SmartScreen warning. Use the official GitHub release and compare the SHA-256 against its companion file.
 
-The downloadable beta.1 predates the performance changes on `perf-native`. The [Windows test runs](https://github.com/midudev/midulive/actions/workflows/windows.yml?query=branch%3Aperf-native) include temporary builds and paired results for that branch.
-
-Choose **windows-beta-package** from a successful test run. The ZIP name includes `-test-` and the short commit ID. Its `SOURCE.txt` links to the exact source. The executable keeps the beta.1 product version. Test packages expire after seven days.
+The published beta.1 has no updater and predates the changes described here. To try them before the next beta, choose **windows-beta-package** from a successful [Windows test run](https://github.com/midudev/midulive/actions/workflows/windows.yml). Packages from other branches include `-test-` and the short commit ID in the name, with a link to the exact source in `SOURCE.txt`. They expire after seven days.
 
 ## First recording
 
@@ -18,7 +16,15 @@ Choose **windows-beta-package** from a successful test run. The ZIP name include
 
 **Save keys** stores the URL and key together in Windows Credential Manager for the current user. Clear the key and click **Save keys** to delete it. Editing a server clears that slot's key. Never include a key or a private ingest URL in an issue.
 
-The encoder uses Media Foundation H.264 and 48 kHz stereo AAC. **GPU** or **CPU** appears in the status line while an output is active. If the driver fails, close the preview, select **Force CPU**, lower the resolution and retry. The display and camera selectors lock during output. If an audio endpoint disconnects, the other sources keep running. Check the device and turn its mixer input back on.
+The encoder uses Media Foundation H.264 and 48 kHz stereo AAC. **GPU** or **CPU** appears in the status line while an output is active. If the driver fails during an output, Midulive continues on the CPU and says so. If it happens again, select **Force CPU** and lower the resolution. The display and camera selectors lock during output. If the captured window closes or the camera is unplugged, the output goes on with the rest and only that selector unlocks, so that you can choose another source. The microphone and the system audio follow the Windows default devices. If one disconnects and there is no other, its mixer input turns off and the other sources keep running.
+
+### Updates
+
+From beta.2, Midulive looks for a new version when it opens and every six hours. A button appears at the top when there is one. It downloads the package from the GitHub releases of this project, checks its SHA-256 and asks before restarting. It never installs anything during a recording or a stream. If the app is in a folder that you cannot write to, the button opens the download page instead. Set `MIDULIVE_NO_UPDATE_CHECK=1` to turn the check off.
+
+### Log
+
+Errors and the reason for an unexpected close are saved in `%LOCALAPPDATA%\Midulive\midulive.log`. Attach it when you report a problem. It contains no stream keys.
 
 ### Performance test
 
@@ -32,7 +38,7 @@ This renders two synthetic layers for ten seconds at a target of 1080p60. It wri
 
 ### Scope
 
-This beta has one horizontal canvas, a screen or window, an optional camera, microphone and system mix, three RTMP/RTMPS slots with independent reconnects, and MP4 recording from the same encoder. The interface follows the system language in Spanish or English. It does not yet include a full scene editor, vertical output, chat, OAuth, web sources, background removal, Enhanced Broadcasting, adaptive bitrate or automatic updates. Download new Windows builds manually. macOS releases and updates remain separate.
+This beta has one horizontal canvas, a screen or window, an optional camera, microphone and system mix, three RTMP/RTMPS slots with independent reconnects, and MP4 recording from the same encoder. The interface follows the system language in Spanish or English. It does not yet include a full scene editor, vertical output, chat, OAuth, web sources, background removal, Enhanced Broadcasting or adaptive bitrate. macOS releases and updates remain separate.
 
 ### Development
 
@@ -45,12 +51,14 @@ cargo run --locked --profile iterate
 cargo test --locked --release -- --test-threads=1
 cargo test --locked --release -- --ignored repeated_recordings_release_windows_handles --nocapture
 cargo test --locked --release -- --ignored capture_window_resize_preview_and_record
+cargo test --locked --release -- --ignored closing_the_captured_window_does_not_end_the_recording
 cargo build --locked --release
 ./smoke.ps1
+./check-update.ps1
 ./package.ps1
 ```
 
-The capture test requires a desktop and opens its own temporary window. The separate monitor test only runs on a disposable GitHub runner. The package is in `target/package`. Regenerate this build's notices using `windows/licenses.sh` with cargo-about after dependency changes.
+The capture tests require a desktop and open their own temporary window. `check-update.ps1` updates a copy of the executable to the published version by clicking its button. To see the button in a build of your own, set `MIDULIVE_UPDATE_FROM=0.0.1-beta.1`. The separate monitor test only runs on a disposable GitHub runner. The package is in `target/package`. Regenerate this build's notices using `windows/licenses.sh` with cargo-about after dependency changes.
 
 Win32 owns the native controls and DXGI preview. Windows Graphics Capture feeds D3D11 textures. The camera reader accepts DXGI samples or falls back to RGB32 upload. A moving camera over a static screen updates just its rectangle. HLSL converts the output to BT.709 NV12 for the adapter-matched Media Foundation hardware encoder. CPU encoding overlaps capture with one frame in flight. It reads back both planes on a physical GPU and uses SIMD conversion on WARP. WASAPI microphone and loopback share a 48 kHz clock. The Windows and Linux workspaces share the FLV, RTMP, TLS, output and MP4 code.
 
@@ -67,9 +75,7 @@ The script alternates the order of five pairs of ten-second CPU encoder diagnost
 
 ## Español
 
-La beta.1 descargable es anterior a los cambios de rendimiento de `perf-native`. Para probarlos utiliza una compilación temporal de GitHub Actions o compila la rama. El apartado *Compare two builds* explica cómo comparar ambos ejecutables en el mismo equipo.
-
-Descarga **windows-beta-package** de una ejecución correcta. El nombre del ZIP incluye `-test-` y el identificador del commit. Dentro encontrarás el enlace al código en `SOURCE.txt`. El ejecutable conserva la versión beta.1 y el paquete de prueba caduca a los siete días.
+La beta.1 publicada no se actualiza sola y es anterior a los cambios que se describen aquí. Para probarlos antes de la próxima beta, descarga **windows-beta-package** de una [ejecución correcta](https://github.com/midudev/midulive/actions/workflows/windows.yml). Los paquetes de otras ramas llevan `-test-` y el identificador del commit en el nombre, con el enlace al código en `SOURCE.txt`. Caducan a los siete días. El apartado *Compare two builds* explica cómo comparar dos ejecutables en el mismo equipo.
 
 **Beta inicial para Windows 11 x64.** El ejecutable no está firmado y Windows puede mostrar un aviso de SmartScreen. Descarga el ZIP oficial de GitHub, comprueba el SHA-256 y extrae el contenido. Windows 11 N necesita el paquete de características multimedia. Prueba tu equipo antes del directo.
 
@@ -77,6 +83,11 @@ Descarga **windows-beta-package** de una ejecución correcta. El nombre del ZIP 
 2. Elige la resolución, los fps y el bitrate. El micrófono y el audio del sistema empiezan apagados. Ajusta el volumen de cada uno en el mezclador. Se usan los dispositivos predeterminados de Windows. Comprueba los permisos de cámara y micrófono en **Configuración → Privacidad y seguridad**.
 3. Pulsa **Vista previa** e **Iniciar grabación**. Detén la grabación y espera al aviso de guardado. Abre **Grabaciones** para revisar imagen, sonido y sincronización. El MP4 queda en Vídeos → Midulive.
 4. Para emitir, marca hasta tres destinos y escribe por separado el servidor y la clave. Confirma los servidores al pulsar **Iniciar emisión**. Usa RTMPS siempre que esté disponible. **Guardar claves** almacena el servidor y la clave en el Administrador de credenciales de Windows. Borra la clave y vuelve a guardar para eliminarla. No compartas claves al informar de un error.
-5. Si hay saltos, prueba **720p a 30 fps**. Si falla el codificador de la GPU, cierra la vista previa y activa **Forzar CPU**. Para medir 1080p60, ejecuta el comando de PowerShell de la sección *Performance test*. El vídeo sintético y el informe quedan en Vídeos → Midulive → Diagnostics. El informe indica el adaptador, el codificador, el motivo si se usó la CPU y cuántos de los 600 fotogramas se codificaron. La prueba no incluye captura ni red.
+5. Si hay saltos, prueba **720p a 30 fps**. Si falla el codificador de la GPU durante una emisión o una grabación, Midulive sigue con la CPU y te avisa. Si se repite, activa **Forzar CPU**. Para medir 1080p60, ejecuta el comando de PowerShell de la sección *Performance test*. El vídeo sintético y el informe quedan en Vídeos → Midulive → Diagnostics. El informe indica el adaptador, el codificador, el motivo si se usó la CPU y cuántos de los 600 fotogramas se codificaron. La prueba no incluye captura ni red.
+6. Si se cierra la ventana capturada o se desconecta la cámara, la emisión y la grabación siguen con lo demás. Sólo se desbloquea ese selector, para que elijas otra fuente. El micrófono y el audio del sistema siguen al dispositivo predeterminado de Windows.
 
-La beta tiene un lienzo horizontal. Quedan fuera el editor completo de escenas, el formato vertical, las fuentes web, el chat, el inicio de sesión con plataformas, la eliminación de fondo, Enhanced Broadcasting, el bitrate adaptativo y las actualizaciones automáticas. Descarga las nuevas betas manualmente.
+**Actualizaciones.** Desde la beta.2, Midulive busca versiones nuevas al abrirse y cada seis horas. Cuando hay una, aparece un botón arriba. Descarga el paquete de las releases de GitHub de este proyecto, comprueba su SHA-256 y pregunta antes de reiniciar. Nunca instala nada durante una emisión o una grabación. Si no puedes escribir en la carpeta de la app, el botón abre la página de descarga. Con `MIDULIVE_NO_UPDATE_CHECK=1` no busca nada.
+
+**Registro.** Los errores y el motivo de un cierre inesperado quedan en `%LOCALAPPDATA%\Midulive\midulive.log`. Adjúntalo al informar de un problema. No contiene claves.
+
+La beta tiene un lienzo horizontal. Quedan fuera el editor completo de escenas, el formato vertical, las fuentes web, el chat, el inicio de sesión con plataformas, la eliminación de fondo, Enhanced Broadcasting y el bitrate adaptativo.

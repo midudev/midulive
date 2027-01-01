@@ -29,6 +29,7 @@ pub const BADGE: i32 = 14;
 pub const MIC_METER: i32 = 15;
 pub const SYSTEM_METER: i32 = 16;
 pub const STATUS: i32 = 17;
+pub const UPDATE: i32 = 18;
 const BG: u32 = 0x101117;
 const FIELD: u32 = 0x20232e;
 const INK: u32 = 0xf5f5ff;
@@ -131,7 +132,7 @@ fn draw(item: &DRAWITEMSTRUCT) {
             0x4535a3
         } else if value != 0 && matches!(id, REC | LIVE) {
             ACTIVE
-        } else if id == LIVE || (id == PREVIEW && value == 0) {
+        } else if matches!(id, LIVE | UPDATE) || (id == PREVIEW && value == 0) {
             ACCENT
         } else if id == PREVIEW && value != 0 {
             0x3e356c
@@ -184,10 +185,12 @@ fn draw(item: &DRAWITEMSTRUCT) {
 unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         match message {
-            WM_COMMAND | WM_CLOSE | WM_SIZE => {
+            // Windows runs its own message loop while an edge is dragged, and the
+            // sizes posted meanwhile are lost. Lay out again when it ends.
+            WM_COMMAND | WM_CLOSE | WM_SIZE | WM_EXITSIZEMOVE => {
                 let code = match message {
                     WM_COMMAND => ACTION,
-                    WM_SIZE => RESIZE,
+                    WM_SIZE | WM_EXITSIZEMOVE => RESIZE,
                     _ => EXIT,
                 };
                 let _ = PostMessageW(Some(hwnd), code, w, l);

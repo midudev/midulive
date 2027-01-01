@@ -10,7 +10,7 @@ use crate::{
     session::{BLOCK, Session},
     sound::Mixer,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use std::{
     path::PathBuf,
@@ -53,13 +53,19 @@ pub struct Status {
     pub summary: String,
     pub levels: [f32; 2],
     pub destinations: [String; 3],
+    /// Why a destination is not connected.
+    pub problem: String,
 }
 pub enum Event {
     Status(Status),
     AudioLost(usize, String),
+    /// The display or window (0) or the camera (1) stopped working. The rest
+    /// of the scene and the outputs continue without it.
+    VideoLost(usize, String),
     Notice(String),
     Saved(PathBuf),
-    End,
+    /// The worker has finished, with the reason if something failed.
+    End(Option<String>),
 }
 pub struct Studio {
     tx: Sender<Command>,
@@ -74,10 +80,8 @@ impl Studio {
         let thread = thread::Builder::new()
             .name("midulive-d3d11".into())
             .spawn(move || {
-                if let Err(e) = run(handle, format, scene, software, commands, &events) {
-                    let _ = events.send(Event::Notice(format!("{e:#}")));
-                }
-                let _ = events.send(Event::End);
+                let result = run(handle, format, scene, software, commands, &events);
+                let _ = events.send(Event::End(result.err().map(|e| format!("{e:#}"))));
             })?;
         Ok(Self {
             tx,
@@ -111,7 +115,8 @@ impl Clock {
             Self {
                 capture: AvSetMmThreadCharacteristicsW(windows::core::w!("Capture"), &mut 0).ok(),
                 timer: timeBeginPeriod(1) == TIMERR_NOERROR,
-                execution: SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED),
+                // With the display off or locked, Windows captures nothing.
+                execution: SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED),
             }
         }
     }
@@ -147,11 +152,6 @@ struct Sources {
 }
 impl Sources {
     fn change(&mut self, gpu: &Gpu, scene: Scene, events: &Sender<Event>) -> Result<()> {
-        ensure!(
-            scene.screen.is_some() || scene.camera.is_some(),
-            "{}",
-            tr("Elige una fuente de vídeo", "Select a video source")
-        );
         let screen_changed = self.current.screen != scene.screen || self.current.cursor != scene.cursor;
         let camera_changed = self.current.camera != scene.camera;
         let display = if screen_changed {
@@ -192,18 +192,52 @@ impl Sources {
             && (self.display.is_none() || self.primary.is_some())
             && (self.webcam.is_none() || self.overlay.is_some())
     }
-    fn update(&mut self, gpu: &Gpu, force: bool) -> Result<()> {
-        let mut dirty = force;
-        if let Some(screen) = &mut self.display {
-            dirty |= screen.update(gpu, &mut self.primary)?;
+    fn is_empty(&self) -> bool {
+        self.display.is_none() && self.webcam.is_none()
+    }
+    /// A source that was opened and has not given any frame yet.
+    fn waiting(&self) -> Option<usize> {
+        if self.display.is_some() && self.primary.is_none() {
+            Some(0)
+        } else if self.webcam.is_some() && self.overlay.is_none() {
+            Some(1)
+        } else {
+            None
         }
-        let reuse_background = !dirty && self.primary.is_some() && self.overlay.is_some();
-        if let Some(camera) = &self.webcam
-            && camera.update(gpu, &mut self.overlay)?
-        {
-            if reuse_background && let Some(layer) = &self.overlay {
-                return gpu.refresh_overlay(layer, self.current.corner);
+    }
+    fn remove(&mut self, source: usize) {
+        if source == 0 {
+            (self.display, self.primary, self.current.screen) = (None, None, None);
+        } else {
+            (self.webcam, self.overlay, self.current.camera) = (None, None, None);
+        }
+    }
+    /// Draw the next frame. A source that fails leaves the scene.
+    fn update(&mut self, gpu: &Gpu, force: bool) -> Result<Vec<(usize, anyhow::Error)>> {
+        let mut dirty = force;
+        let mut lost = Vec::new();
+        if let Some(screen) = &mut self.display {
+            match screen.update(gpu, &mut self.primary) {
+                Ok(changed) => dirty |= changed,
+                Err(error) => lost.push((0, error)),
             }
+        }
+        let reuse_background = !dirty && lost.is_empty() && self.primary.is_some() && self.overlay.is_some();
+        if let Some(camera) = &self.webcam {
+            match camera.update(gpu, &mut self.overlay) {
+                Ok(true) => {
+                    if reuse_background && let Some(layer) = &self.overlay {
+                        gpu.refresh_overlay(layer, self.current.corner)?;
+                        return Ok(lost);
+                    }
+                    dirty = true;
+                }
+                Ok(false) => {}
+                Err(error) => lost.push((1, error)),
+            }
+        }
+        for (source, _) in &lost {
+            self.remove(*source);
             dirty = true;
         }
         if dirty {
@@ -211,8 +245,27 @@ impl Sources {
         } else {
             gpu.present()?;
         }
-        Ok(())
+        Ok(lost)
     }
+}
+
+/// Without outputs, a preview that runs out of sources ends with the reason.
+/// A broadcast or a recording goes on with what is left, even if it is only
+/// the sound, until the user picks another source.
+fn report_lost(
+    events: &Sender<Event>,
+    sources: &Sources,
+    active: bool,
+    lost: Vec<(usize, anyhow::Error)>,
+) -> Result<()> {
+    for (source, error) in lost {
+        log::warn!("Video source {source} lost: {error:#}");
+        if !active && sources.is_empty() {
+            return Err(error);
+        }
+        events.send(Event::VideoLost(source, format!("{error:#}")))?;
+    }
+    Ok(())
 }
 
 fn snapshot(s: &Session, status: &mut Status, skipped: u64) {
@@ -236,8 +289,12 @@ fn snapshot(s: &Session, status: &mut Status, skipped: u64) {
     if let Some(live) = &s.outputs.live {
         status.live = true;
         for dest in live.statuses() {
+            let state = dest.state();
+            if let DestState::Failed(error) | DestState::Reconnecting { error, .. } = &state {
+                status.problem = format!("{} · {error}", dest.name);
+            }
             if let Some(slot) = status.destinations.get_mut(dest.id as usize - 1) {
-                *slot = match dest.state() {
+                *slot = match state {
                     DestState::Connecting => tr("Conectando…", "Connecting…").into(),
                     DestState::Live => format!(
                         "LIVE  {} kbps  ·  ↓{}",
@@ -278,6 +335,11 @@ fn run(
     let _com = Apartment::new()?;
     let gpu = Gpu::new(format, Some(HWND(handle as _)), false).context("Direct3D 11")?;
     let mut sources = Sources::default();
+    ensure!(
+        scene.screen.is_some() || scene.camera.is_some(),
+        "{}",
+        tr("Elige una fuente de vídeo", "Select a video source")
+    );
     sources.change(&gpu, scene, events)?;
     let mut session: Option<Session> = None;
     let mut dirty = true;
@@ -290,6 +352,7 @@ fn run(
     let mut last_preview = Instant::now();
     let mut source_change = Instant::now();
     let mut pending: Vec<Recording> = Vec::new();
+    let mut last_loop = Instant::now();
     let result = (|| -> Result<()> {
         loop {
             let mut acknowledged = false;
@@ -303,9 +366,22 @@ fn run(
             match commands.recv_timeout(wait) {
                 Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(Command::Scene(scene)) => {
-                    // If the selected source cannot be opened, end capture. Never keep
-                    // broadcasting a different window from the one shown in the selector.
-                    sources.change(&gpu, scene, events)?;
+                    // Never keep broadcasting a different window from the one shown
+                    // in the selector. During an output only a lost source can be
+                    // chosen again, so a failure leaves that selector empty.
+                    let source = usize::from(sources.current.screen == scene.screen);
+                    ensure!(
+                        session.is_some() || scene.screen.is_some() || scene.camera.is_some(),
+                        "{}",
+                        tr("Elige una fuente de vídeo", "Select a video source")
+                    );
+                    if let Err(error) = sources.change(&gpu, scene, events) {
+                        if session.is_none() {
+                            return Err(error);
+                        }
+                        sources.remove(source);
+                        report_lost(events, &sources, true, vec![(source, error)])?;
+                    }
                     source_change = Instant::now();
                     dirty = true;
                 }
@@ -366,37 +442,85 @@ fn run(
             for (i, error) in sources.sound.poll() {
                 events.send(Event::AudioLost(i, error.to_string()))?;
             }
-            if !sources.ready() && source_change.elapsed() > Duration::from_secs(10) {
-                bail!(
-                    "{}",
-                    tr(
-                        "No llegan imágenes. Comprueba los permisos y la fuente.",
-                        "No frames received. Check permissions and the source."
-                    )
-                );
+            if let Some(source) = sources.waiting()
+                && source_change.elapsed() > Duration::from_secs(10)
+            {
+                let error = anyhow::anyhow!(tr(
+                    "No llegan imágenes. Comprueba los permisos y la fuente.",
+                    "No frames received. Check permissions and the source."
+                ));
+                if session.is_none() {
+                    return Err(error);
+                }
+                sources.remove(source);
+                dirty = true;
+                report_lost(events, &sources, true, vec![(source, error)])?;
             }
+            // Opening a device or a suspended computer stop this loop. That time
+            // does not count against the encoder.
+            if last_loop.elapsed() > Duration::from_secs(1) {
+                progress = Instant::now();
+            }
+            last_loop = Instant::now();
+            let mut lost = Vec::new();
             if let Some(s) = &mut session {
                 let elapsed = s.started.elapsed().as_nanos();
                 let index = (elapsed * u128::from(format.fps) / 1_000_000_000) as u64;
-                if index >= next {
+                let encoding = if index >= next {
                     let index = crate::session::scheduled_tick(index, next, format.fps);
-                    retry = !s.video_ready()?;
-                    if !retry {
-                        sources.update(&gpu, dirty)?;
+                    let ready = s.video_ready();
+                    retry = !matches!(ready, Ok(true));
+                    if retry {
+                        ready.map(|_| ())
+                    } else {
+                        lost = sources.update(&gpu, dirty)?;
                         dirty = false;
-                        s.video(&gpu, index)?;
-                        skipped += index - next;
-                        next = index + 1;
+                        s.video(&gpu, index).map(|sent| {
+                            retry = !sent;
+                            if sent {
+                                skipped += index - next;
+                                next = index + 1;
+                            }
+                        })
                     }
-                }
+                } else {
+                    Ok(())
+                };
                 if s.encoded != last_encoded {
                     last_encoded = s.encoded;
                     progress = Instant::now();
                 }
-                ensure!(
-                    progress.elapsed() < Duration::from_secs(5),
-                    "H.264 timeout. Try CPU mode."
-                );
+                let patience = Duration::from_secs(if s.accelerated() { 3 } else { 5 });
+                let encoding = encoding.and_then(|()| {
+                    ensure!(
+                        progress.elapsed() < patience,
+                        "{}",
+                        tr(
+                            "El codificador H.264 no responde",
+                            "The H.264 encoder does not respond"
+                        )
+                    );
+                    Ok(())
+                });
+                if let Err(error) = encoding {
+                    log::error!("H.264: {error:#}");
+                    if !s.accelerated() {
+                        return Err(error);
+                    }
+                    // Report the original failure if the CPU cannot continue either.
+                    if let Err(second) = s.continue_on_cpu(&gpu) {
+                        log::error!("H.264 on the CPU: {second:#}");
+                        return Err(error);
+                    }
+                    progress = Instant::now();
+                    events.send(Event::Notice(
+                        tr(
+                            "Ha fallado el codificador de la GPU. Se sigue con la CPU.",
+                            "The GPU encoder failed. Continuing on the CPU.",
+                        )
+                        .into(),
+                    ))?;
+                }
                 let audio_due = (elapsed * 48_000 / 1_000_000_000) as u64;
                 // A suspended machine must not enqueue minutes of stale audio on resume.
                 if audio_due.saturating_sub(s.audio_samples) > 48_000 {
@@ -411,10 +535,11 @@ fn run(
                     events.send(Event::Notice(error))?;
                 }
             } else if dirty || last_preview.elapsed() >= Duration::from_millis(32) {
-                sources.update(&gpu, dirty)?;
+                lost = sources.update(&gpu, dirty)?;
                 dirty = false;
                 last_preview = Instant::now();
             }
+            report_lost(events, &sources, session.is_some(), lost)?;
             // A modal dialog can block the UI for an arbitrary period. Keep
             // only one periodic update pending without dropping command replies.
             if acknowledged || (events.is_empty() && last_status.elapsed() >= Duration::from_millis(200)) {

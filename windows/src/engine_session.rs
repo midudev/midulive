@@ -145,6 +145,14 @@ impl Session {
         self.video.accelerated()
     }
 
+    /// A driver can lose its encoder halfway through a broadcast. Continue on
+    /// the CPU, with new headers and a keyframe, instead of ending the outputs.
+    pub fn continue_on_cpu(&mut self, gpu: &Gpu) -> Result<()> {
+        self.video = Video::new(gpu, true).context("Media Foundation H.264")?;
+        self.idr.store(true, Ordering::Release);
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn threaded(&self) -> bool {
         matches!(self.video.codec, crate::encoder::Codec::Threaded(_))
@@ -178,6 +186,9 @@ impl Session {
         if !self.video_ready()? {
             return Ok(false);
         }
+        let Some(sample) = self.video.sample(gpu)? else {
+            return Ok(false);
+        };
         let fps = gpu.format.fps;
         let idr = self.idr.swap(false, Ordering::AcqRel) || index - self.last_idr >= 2 * u64::from(fps);
         if idr {
@@ -189,7 +200,6 @@ impl Session {
             duration: timestamp(index + 1, fps) - time,
             idr,
         };
-        let sample = self.video.sample(gpu)?;
         if !self.accelerated() {
             self.flush_submitted()?;
         }

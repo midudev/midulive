@@ -147,13 +147,13 @@ fn capture_window_resize_preview_and_record() -> Result<()> {
                         studio.send(Command::Record(dir.path().to_str().unwrap().into()));
                         started = Some(Instant::now());
                     }
-                    Event::Notice(reason) => anyhow::bail!("{reason}"),
+                    Event::Notice(reason) | Event::End(Some(reason)) => anyhow::bail!("{reason}"),
                     Event::Saved(path) => {
                         assert!(std::fs::metadata(path)?.len() > 4096);
                         saved = true;
                         studio.send(Command::Stop);
                     }
-                    Event::End => break 'outer,
+                    Event::End(None) => break 'outer,
                     _ => {}
                 }
             }
@@ -344,5 +344,160 @@ fn unchanged_canvas_preserves_all_frames_and_invalidates_on_change() -> Result<(
         assert_eq!(conversions, if reuse { 2 } else { 120 });
         assert_eq!(file.unwrap().dropped_packets(), 0);
     }
+    Ok(())
+}
+
+/// The source leaves the scene, the recording goes on and another source can
+/// be chosen before it ends. Only captures windows created by this test.
+#[test]
+#[ignore = "Requires an interactive Windows desktop with Windows Graphics Capture"]
+fn closing_the_captured_window_does_not_end_the_recording() -> Result<()> {
+    use crate::{
+        capture::Target,
+        studio::{Command, Event, Scene, Studio},
+    };
+    use windows::{Win32::UI::WindowsAndMessaging::*, core::w};
+    let _com = Apartment::new()?;
+    let _media = Media::start()?;
+    unsafe {
+        let create = |title, x| {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                title,
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                x,
+                80,
+                400,
+                300,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        let first = create(w!("Midulive first source"), 60)?;
+        let second = create(w!("Midulive second source"), 490)?;
+        let preview = create(w!("Midulive preview test"), 920)?;
+        let scene = |window: windows::Win32::Foundation::HWND| Scene {
+            screen: Some(Target::Window(window.0 as usize, std::process::id())),
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir()?;
+        let format = Format {
+            width: 1280,
+            height: 720,
+            fps: 30,
+            kbps: 3000,
+        };
+        let studio = Studio::start(preview, format, scene(first), true)?;
+        let (mut recording, mut lost, mut recovered, mut saved) = (false, None, false, false);
+        let until = Instant::now() + Duration::from_secs(25);
+        'outer: loop {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            for event in studio.rx.try_iter() {
+                match event {
+                    Event::Status(status) if status.ready && !recording => {
+                        studio.send(Command::Record(dir.path().to_str().unwrap().into()));
+                        recording = true;
+                    }
+                    Event::Status(status) if status.rec && status.ready && lost.is_none() => {
+                        DestroyWindow(first)?;
+                        lost = Some(None);
+                    }
+                    Event::VideoLost(0, reason) => {
+                        println!("Lost: {reason}");
+                        lost = Some(Some(Instant::now()));
+                    }
+                    Event::Status(status) if status.rec && matches!(lost, Some(Some(_))) => {
+                        let since = lost.flatten().unwrap();
+                        if !recovered && since.elapsed() > Duration::from_secs(1) {
+                            assert!(!status.ready, "the recording goes on without sources");
+                            studio.send(Command::Scene(scene(second)));
+                            recovered = true;
+                        } else if recovered && status.ready {
+                            studio.send(Command::StopRecord);
+                        }
+                    }
+                    Event::Saved(path) => {
+                        assert!(std::fs::metadata(path)?.len() > 4096);
+                        saved = true;
+                        studio.send(Command::Stop);
+                    }
+                    Event::Notice(reason) | Event::End(Some(reason)) => anyhow::bail!("{reason}"),
+                    Event::End(None) => break 'outer,
+                    _ => {}
+                }
+            }
+            assert!(Instant::now() < until, "lost {lost:?}, recovered {recovered}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(studio);
+        DestroyWindow(second)?;
+        DestroyWindow(preview)?;
+        assert!(saved && recovered);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_encoder_that_fails_is_replaced_without_ending_the_outputs() -> Result<()> {
+    let _com = Apartment::new()?;
+    let _media = Media::start()?;
+    let gpu = Gpu::new(
+        Format {
+            width: 320,
+            height: 180,
+            fps: 30,
+            kbps: 700,
+        },
+        None,
+        true,
+    )?;
+    let dir = tempfile::tempdir()?;
+    let (dest, receiver) = crate::engine::core::local_output(Platform::Custom, crate::config::Canvas::Main);
+    let mut session = Session::new(&gpu, true)?;
+    session.outputs.publish(&[dest])?;
+    session.outputs.record(dir.path().to_str().unwrap())?;
+    let statuses = session.outputs.live.as_ref().unwrap().statuses();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while statuses[0].state() != DestState::Live {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut layer = None;
+    for index in 0..60 {
+        if index == 25 {
+            session.flush_submitted()?;
+            session.continue_on_cpu(&gpu)?;
+        }
+        gpu.upload(&mut layer, (1, 1), &[20, 100, (index * 4) as u8, 255])?;
+        gpu.compose(layer.as_ref(), None, 0)?;
+        assert!(session.video(&gpu, index)?);
+        while session.audio_samples < (index + 1) * 1600 {
+            session.audio(&[0; BLOCK * 2])?;
+        }
+    }
+    let file = session.finish()?.unwrap();
+    assert!(file.error().is_none(), "{:?}", file.error());
+    let frames: Vec<_> = receiver
+        .iter()
+        .filter(|m| m.type_id == 9 && m.payload.get(1) == Some(&1))
+        .collect();
+    assert_eq!(frames.len(), 60);
+    assert_eq!(
+        frames[25].payload[0] >> 4,
+        1,
+        "the new encoder starts with an IDR"
+    );
+    assert!(
+        frames
+            .windows(2)
+            .all(|pair| pair[0].timestamp < pair[1].timestamp)
+    );
     Ok(())
 }

@@ -4,12 +4,11 @@ use crate::{
     mf,
 };
 use anyhow::{Context, Result, bail, ensure};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
 };
 use windows::{
-    Foundation::TypedEventHandler,
     Graphics::{
         Capture::*,
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
@@ -17,12 +16,16 @@ use windows::{
     },
     Win32::{
         Foundation::{E_POINTER, HWND, LPARAM, RECT},
-        Graphics::{Dxgi::IDXGIDevice, Gdi::*},
+        Graphics::{
+            Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+            Dxgi::IDXGIDevice,
+            Gdi::*,
+        },
         Media::MediaFoundation::*,
         System::WinRT::{Direct3D11::*, Graphics::Capture::IGraphicsCaptureItemInterop},
         UI::WindowsAndMessaging::*,
     },
-    core::{BOOL, GUID, HRESULT, HSTRING, IInspectable, Interface, Ref, factory, implement},
+    core::{BOOL, GUID, HRESULT, HSTRING, Interface, PCWSTR, Ref, factory, implement},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -30,6 +33,18 @@ pub enum Target {
     Display(usize),
     Window(usize, u32),
 }
+/// Suspended store apps, palettes and the desktop itself also have a title and
+/// count as visible, but there is nothing to capture in them.
+fn capturable(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe {
+        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4);
+        cloaked == 0
+            && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 == 0
+            && hwnd != GetShellWindow()
+    }
+}
+
 pub fn targets() -> Vec<(String, Target)> {
     type List = Vec<(String, Target)>;
     unsafe extern "system" fn display(m: HMONITOR, _: HDC, r: *mut RECT, arg: LPARAM) -> BOOL {
@@ -51,7 +66,10 @@ pub fn targets() -> Vec<(String, Target)> {
         unsafe {
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid != std::process::id() && IsWindowVisible(hwnd).as_bool() && GetWindowTextLengthW(hwnd) > 0
+            if pid != std::process::id()
+                && IsWindowVisible(hwnd).as_bool()
+                && capturable(hwnd)
+                && GetWindowTextLengthW(hwnd) > 0
             {
                 let mut title = [0u16; 256];
                 let n = GetWindowTextW(hwnd, &mut title);
@@ -74,13 +92,52 @@ pub fn targets() -> Vec<(String, Target)> {
 }
 
 const PIXELS: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
+/// What is being captured, to notice when it goes away. `GraphicsCaptureItem`
+/// has an event for that, but it needs a message loop in this thread: without
+/// one, the last picture would stay on air.
+enum Origin {
+    Window(HWND, u32),
+    /// The name of the device. Windows can change the handles of every display
+    /// when one of them is connected.
+    Display([u16; 32]),
+}
+impl Origin {
+    fn display(handle: HMONITOR) -> Result<Self> {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        ensure!(
+            unsafe { GetMonitorInfoW(handle, (&raw mut info).cast()) }.as_bool(),
+            "{}",
+            tr("La pantalla ya no existe", "The display no longer exists")
+        );
+        Ok(Self::Display(info.szDevice))
+    }
+    fn exists(&self) -> bool {
+        unsafe {
+            match self {
+                Self::Window(hwnd, owner) => {
+                    let mut pid = 0;
+                    GetWindowThreadProcessId(*hwnd, Some(&mut pid));
+                    pid != 0 && pid == *owner
+                }
+                Self::Display(name) => {
+                    let mut mode = DEVMODEW {
+                        dmSize: size_of::<DEVMODEW>() as u16,
+                        ..Default::default()
+                    };
+                    EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool()
+                }
+            }
+        }
+    }
+}
+
 pub struct Screen {
     session: GraphicsCaptureSession,
     pool: Direct3D11CaptureFramePool,
     device: IDirect3DDevice,
-    item: GraphicsCaptureItem,
-    token: i64,
-    closed: Arc<AtomicBool>,
+    origin: Origin,
+    checked: Instant,
     size: SizeInt32,
 }
 
@@ -98,16 +155,32 @@ impl Screen {
             "Windows Graphics Capture unavailable"
         );
         let interop: IGraphicsCaptureItemInterop = factory::<GraphicsCaptureItem, _>()?;
-        let item: GraphicsCaptureItem = unsafe {
+        let (item, origin): (GraphicsCaptureItem, _) = unsafe {
             match target {
                 Target::Window(handle, owner) => {
                     let hwnd = HWND(handle as _);
-                    let mut pid = 0;
-                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                    ensure!(pid == owner && pid != 0, "Window closed");
-                    interop.CreateForWindow(hwnd)?
+                    let origin = Origin::Window(hwnd, owner);
+                    ensure!(
+                        origin.exists(),
+                        "{}",
+                        tr("La ventana ya no existe", "The window no longer exists")
+                    );
+                    // Windows draws nothing in them: the preview would wait in vain.
+                    ensure!(
+                        !IsIconic(hwnd).as_bool(),
+                        "{}",
+                        tr(
+                            "La ventana está minimizada. Restáurala para capturarla.",
+                            "The window is minimized. Restore it to capture it."
+                        )
+                    );
+                    (interop.CreateForWindow(hwnd)?, origin)
                 }
-                Target::Display(handle) => interop.CreateForMonitor(HMONITOR(handle as _))?,
+                Target::Display(handle) => {
+                    let handle = HMONITOR(handle as _);
+                    let origin = Origin::display(handle)?;
+                    (interop.CreateForMonitor(handle)?, origin)
+                }
             }
         };
         let size = item.Size()?;
@@ -117,28 +190,29 @@ impl Screen {
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, PIXELS, 3, size)?;
         let session = pool.CreateCaptureSession(&item)?;
         session.SetIsCursorCaptureEnabled(cursor)?;
-        let closed = Arc::new(AtomicBool::new(false));
-        let flag = closed.clone();
-        let token = item.Closed(&TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(
-            move |_, _| {
-                flag.store(true, Ordering::Release);
-                Ok(())
-            },
-        ))?;
         let capture = Self {
             session,
             pool,
             device,
-            item,
-            token,
-            closed,
+            origin,
+            checked: Instant::now(),
             size,
         };
         capture.session.StartCapture()?;
         Ok(capture)
     }
     pub fn update(&mut self, gpu: &Gpu, slot: &mut Option<Layer>) -> Result<bool> {
-        ensure!(!self.closed.load(Ordering::Acquire), "Capture source closed");
+        if self.checked.elapsed() > Duration::from_millis(500) {
+            self.checked = Instant::now();
+            ensure!(
+                self.origin.exists(),
+                "{}",
+                tr(
+                    "Se ha cerrado la ventana o pantalla capturada",
+                    "The captured window or display has closed"
+                )
+            );
+        }
         let mut latest = None;
         for _ in 0..3 {
             match self.pool.TryGetNextFrame() {
@@ -167,7 +241,6 @@ impl Screen {
 }
 impl Drop for Screen {
     fn drop(&mut self) {
-        let _ = self.item.RemoveClosed(self.token);
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
@@ -303,7 +376,11 @@ impl IMFSourceReaderCallback_Impl for Callback_Impl {
                         | MF_SOURCE_READERF_ENDOFSTREAM.0
                         | MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0) as u32
                     == 0,
-                "Camera disconnected or format changed"
+                "{}",
+                tr(
+                    "La cámara se ha desconectado o ha cambiado de formato",
+                    "The camera was disconnected or changed its format"
+                )
             );
             let layout = self.layout.get().context("Camera layout")?;
             sample

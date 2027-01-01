@@ -19,6 +19,8 @@ on:
       - 'src/config/output.rs'
       - 'src/i18n.rs'
       - 'src/tls.rs'
+      - 'src/http.rs'
+      - 'src/version.rs'
   pull_request:
     paths:
       - 'windows/**'
@@ -35,6 +37,8 @@ on:
       - 'src/config/output.rs'
       - 'src/i18n.rs'
       - 'src/tls.rs'
+      - 'src/http.rs'
+      - 'src/version.rs'
 permissions:
   contents: read
 jobs:
@@ -83,6 +87,13 @@ jobs:
           retention-days: 2
       - name: Capture, resize and record a test window
         run: cargo test --locked --release -- --ignored capture_window_resize_preview_and_record --nocapture
+      - name: Close the captured window in the middle of a recording
+        run: cargo test --locked --release -- --ignored closing_the_captured_window_does_not_end_the_recording --nocapture
+      - name: Check the published package and update the app to it
+        run: |
+          cargo test --locked --release -- --ignored downloads_and_prepares_the_published_beta --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./check-update.ps1
       - name: Package the tested Windows binary
         run: ./package.ps1 -TestBuild:($env:GITHUB_EVENT_NAME -ne 'push' -or $env:GITHUB_REF -ne 'refs/heads/main')
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

@@ -813,7 +813,7 @@ impl Video {
                 StaticSurface::default(),
             );
             // Fail over before publishing if either NV12 plane cannot be rendered.
-            drop(path.hardware_sample(gpu)?);
+            path.hardware_sample(gpu)?.context("No NV12 samples")?;
             let mut last_error = None;
             for encoder in encoders {
                 match Transform::h264(gpu.format, Some((&encoder, &manager))) {
@@ -833,29 +833,34 @@ impl Video {
             Err(last_error.context("No hardware encoder")?).context("D3D11 encoder negotiation failed")
         }
     }
-    pub fn sample(&mut self, gpu: &Gpu) -> Result<Sample> {
+    /// `None` while the encoder still holds every sample of the pool.
+    pub fn sample(&mut self, gpu: &Gpu) -> Result<Option<Sample>> {
         match &mut self.path {
-            Input::Hardware(..) => Ok(Sample::Texture(self.path.hardware_sample(gpu)?)),
+            Input::Hardware(..) => Ok(self.path.hardware_sample(gpu)?.map(Sample::Texture)),
             Input::Software(readback, cached) => {
                 let generation = gpu.generation.get();
                 if *cached == Some(generation) {
-                    return Ok(Sample::Pixels(None));
+                    return Ok(Some(Sample::Pixels(None)));
                 }
                 let buffer = readback.sample(gpu)?;
                 *cached = Some(generation);
-                Ok(Sample::Pixels(Some(buffer)))
+                Ok(Some(Sample::Pixels(Some(buffer))))
             }
         }
     }
 }
 impl Input {
-    fn hardware_sample(&mut self, gpu: &Gpu) -> Result<IMFSample> {
+    fn hardware_sample(&mut self, gpu: &Gpu) -> Result<Option<IMFSample>> {
         let Self::Hardware(pool, _manager, views, stable) = self else {
             unreachable!()
         };
         unsafe {
             // The allocator recycles only after the asynchronous MFT releases the sample.
-            let sample = pool.AllocateSample()?;
+            let sample = match pool.AllocateSample() {
+                Ok(sample) => sample,
+                Err(e) if e.code() == MF_E_SAMPLEALLOCATOR_EMPTY => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
             let buffer = sample.GetBufferByIndex(0)?;
             let surface: IMFDXGIBuffer = buffer.cast()?;
             let mut ptr = ptr::null_mut();
@@ -879,7 +884,7 @@ impl Input {
             };
             stable.fill(gpu, &view.texture, || gpu.convert(&view.y, &view.uv));
             buffer.SetCurrentLength(gpu.format.width * gpu.format.height * 3 / 2)?;
-            Ok(sample)
+            Ok(Some(sample))
         }
     }
 }

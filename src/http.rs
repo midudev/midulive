@@ -977,7 +977,9 @@ mod reuse_tests {
         let dir = tempfile::tempdir().unwrap();
         let file = |name: &str| dir.path().join(name);
         std::fs::write(file("conf"), "[req]\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\n[ext]\nsubjectAltName=DNS:localhost\n").unwrap();
-        let made = std::process::Command::new("/usr/bin/openssl")
+        // En Windows no viene con el sistema: se usa el que haya en el PATH.
+        let openssl = if cfg!(windows) { "openssl" } else { "/usr/bin/openssl" };
+        let made = std::process::Command::new(openssl)
             .args(["req", "-x509", "-nodes", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-pkeyopt", "ec_param_enc:named_curve", "-days", "2", "-subj", "/CN=localhost"])
             .arg("-config").arg(file("conf")).arg("-keyout").arg(file("key")).arg("-out").arg(file("cert"))
             .output()

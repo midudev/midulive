@@ -6,6 +6,8 @@ use crate::{
     i18n::tr,
     mf::Format,
     studio::{Command, Event, Scene, Status, Studio},
+    update,
+    updates::Phase,
 };
 use anyhow::{Context, Result, ensure};
 use std::path::PathBuf;
@@ -14,6 +16,9 @@ use windows::{
     core::{HSTRING, PCWSTR, w},
 };
 
+/// Timers of the window.
+const STUDIO_TIMER: usize = 1;
+const UPDATE_TIMER: usize = 2;
 const ABOUT: i32 = 20;
 const REFRESH: i32 = 21;
 const SAVE: i32 = 22;
@@ -57,6 +62,11 @@ struct App {
     pending: bool,
     saved: [zeroize::Zeroizing<String>; 3],
     stored_keys: [bool; 3],
+    /// Screen and camera that failed during an output. Only these can be
+    /// chosen again before it ends.
+    lost: [bool; 2],
+    updater: update::Updater,
+    can_update: bool,
 }
 
 impl Drop for App {
@@ -78,6 +88,7 @@ impl App {
             tr("Haz clic para iniciar la vista previa", "Click to start preview"),
         )?;
         win.label(STATUS, "", 0)?;
+        win.button(UPDATE, "")?;
         win.label(201, tr("FUENTES", "SOURCES"), 1)?;
         win.label(202, tr("MEZCLADOR", "AUDIO MIXER"), 1)?;
         win.label(203, tr("DESTINOS", "DESTINATIONS"), 1)?;
@@ -184,6 +195,9 @@ impl App {
             pending: false,
             saved,
             stored_keys,
+            lost: [false; 2],
+            updater: update::updater(),
+            can_update: update::can_install(),
         };
         app.refresh();
         app.layout();
@@ -202,6 +216,7 @@ impl App {
         let bottom = height - 199;
         w.place(200, 20, 9, 94, 29);
         w.place(BADGE, 116, 10, 130, 27);
+        w.place(UPDATE, 256, 10, (x + side - 231 - 266).min(240), 28);
         w.place(ABOUT, x + side - 100, 10, 100, 28);
         w.place(FILES, x + side - 231, 10, 122, 28);
         let vw = left.min((bottom - 58) * 16 / 9).max(16);
@@ -310,8 +325,8 @@ impl App {
         for id in [REFRESH, FORMAT, BITRATE, CPU] {
             enable(w.get(id), !preview);
         }
-        for id in [SCREEN, CAMERA, CURSOR] {
-            enable(w.get(id), !live && !recording && idle);
+        for (id, source) in [(SCREEN, 0), (CURSOR, 0), (CAMERA, 1)] {
+            enable(w.get(id), idle && (self.lost[source] || (!live && !recording)));
         }
         for i in 0..3 {
             let h = w.get(STATE + i);
@@ -369,6 +384,94 @@ impl App {
             )
         };
         set(w.get(SUMMARY), &info);
+        let label = self.updater.label();
+        visible(w.get(UPDATE), label.is_some());
+        if let Some(label) = label {
+            set(w.get(UPDATE), &label);
+        }
+        enable(w.get(UPDATE), !self.can_update || (idle && !live && !recording));
+    }
+    /// Tell the user about something that nobody asked for. A dialog would be
+    /// seen in the broadcast, so during an output only the window calls for attention.
+    fn alert(&self, text: &str, detail: &str) {
+        set(self.win.get(STATUS), text);
+        unsafe {
+            if (self.status.live || self.status.rec) && !self.closing {
+                let _ = FlashWindow(self.win.hwnd, true);
+            } else {
+                MessageBoxW(
+                    Some(self.win.hwnd),
+                    &HSTRING::from(format!("{text}{detail}")),
+                    w!("Midulive · Windows BETA"),
+                    MB_ICONWARNING | MB_OK,
+                );
+            }
+        }
+    }
+    /// The update button: download, restart into the new version or try again.
+    fn activate_update(&mut self) -> Result<()> {
+        let Some(release) = self.updater.release.clone() else {
+            return Ok(());
+        };
+        if !self.can_update {
+            let page = HSTRING::from(release.page);
+            unsafe {
+                windows::Win32::UI::Shell::ShellExecuteW(
+                    Some(self.win.hwnd),
+                    w!("open"),
+                    &page,
+                    None,
+                    None,
+                    SW_SHOWNORMAL,
+                );
+            }
+            return Ok(());
+        }
+        if self.status.live || self.status.rec || self.pending {
+            return Ok(());
+        }
+        match &self.updater.phase {
+            Phase::Ready(_) => self.install_update(),
+            Phase::Available | Phase::Failed(_) => {
+                let version = release.version;
+                if self.confirm(&trf!(
+                    "¿Actualizar a Midulive {version}?\n\nAl terminar la descarga, la app se cerrará y se abrirá la versión nueva. Guarda antes las claves que quieras conservar.",
+                    "Update to Midulive {version}?\n\nAfter the download, the app closes and the new version opens. Save the keys you want to keep first."
+                )) {
+                    self.updater.download(update::prepare);
+                }
+            }
+            Phase::Idle | Phase::Downloading(_) => {}
+        }
+        Ok(())
+    }
+    fn install_update(&mut self) {
+        let Phase::Ready(staged) = &self.updater.phase else {
+            return;
+        };
+        match update::install(staged) {
+            Ok(()) => unsafe {
+                set(self.win.get(STATUS), tr("Reiniciando…", "Restarting…"));
+                let _ = PostMessageW(Some(self.win.hwnd), EXIT, Default::default(), Default::default());
+            },
+            Err(error) => {
+                self.updater.fail(&error);
+                self.alert(&format!("{error:#}"), "");
+            }
+        }
+    }
+    fn poll_update(&mut self) {
+        if !self.updater.tick() {
+            return;
+        }
+        let busy = self.status.live || self.status.rec || self.pending || self.closing;
+        match &self.updater.phase {
+            // An output started during the download: the button waits for it to end.
+            Phase::Ready(_) if !busy => self.install_update(),
+            Phase::Failed(error) => set(self.win.get(STATUS), error),
+            _ => {}
+        }
+        self.update();
     }
     fn confirm(&self, question: &str) -> bool {
         unsafe {
@@ -441,6 +544,7 @@ impl App {
                     );
                 }
             }
+            UPDATE if notification == 0 => self.activate_update()?,
             REFRESH if notification == 0 && self.studio.is_none() => self.refresh(),
             FILES if notification == 0 => {
                 std::fs::create_dir_all(&self.folder)?;
@@ -496,7 +600,10 @@ impl App {
                         tr("Elige una pantalla o cámara", "Choose a screen or camera")
                     );
                     set(w.get(STATUS), tr("Iniciando captura…", "Starting capture…"));
-                    ensure!(unsafe { SetTimer(Some(w.hwnd), 1, 100, None) } != 0, "UI timer");
+                    ensure!(
+                        unsafe { SetTimer(Some(w.hwnd), STUDIO_TIMER, 100, None) } != 0,
+                        "UI timer"
+                    );
                     self.studio = Some(Studio::start(
                         w.surface,
                         self.format(),
@@ -557,6 +664,9 @@ impl App {
                 if let Some(s) = &self.studio {
                     s.send(Command::Scene(self.scene()));
                 }
+                if matches!(id, SCREEN | CAMERA) && index(w.get(id)) != 0 {
+                    self.lost[(id - SCREEN) as usize] = false;
+                }
             }
             CURSOR if notification == 0 => {
                 if let Some(s) = &self.studio {
@@ -588,20 +698,36 @@ impl App {
                     {
                         set(w.get(STATUS), "");
                     }
+                    if !s.rec && !s.live {
+                        self.lost = [false; 2];
+                    }
+                    // Why a destination is not connected, while it lasts.
+                    if s.problem != self.status.problem {
+                        if !s.problem.is_empty() {
+                            set(w.get(STATUS), &s.problem);
+                        } else if text(w.get(STATUS)) == self.status.problem {
+                            set(w.get(STATUS), "");
+                        }
+                    }
                     self.status = s;
                     changed = true;
                 }
                 Ok(Event::Notice(e)) => {
                     changed = true;
-                    set(w.get(STATUS), &e);
-                    unsafe {
-                        MessageBoxW(
-                            Some(w.hwnd),
-                            &HSTRING::from(e),
-                            w!("Midulive · Windows BETA"),
-                            MB_ICONWARNING | MB_OK,
-                        );
-                    }
+                    log::warn!("{e}");
+                    self.alert(&e, "");
+                }
+                Ok(Event::VideoLost(i, reason)) => {
+                    changed = true;
+                    select(w.get(SCREEN + i as i32), 0);
+                    self.lost[i] = true;
+                    self.alert(
+                        &reason,
+                        tr(
+                            "\n\nEl resto de la escena continúa.",
+                            "\n\nThe rest of the scene continues.",
+                        ),
+                    );
                 }
                 Ok(Event::AudioLost(i, reason)) => {
                     select(w.get(MIC + i as i32), 0);
@@ -614,15 +740,7 @@ impl App {
                         "{source} desactivado. Comprueba el dispositivo y vuelve a activarlo.",
                         "{source} disabled. Check the device and turn it on again."
                     );
-                    set(w.get(STATUS), &notice);
-                    unsafe {
-                        MessageBoxW(
-                            Some(w.hwnd),
-                            &HSTRING::from(format!("{notice}\n\nWASAPI · {reason}")),
-                            w!("Midulive · Windows BETA"),
-                            MB_ICONWARNING | MB_OK,
-                        );
-                    }
+                    self.alert(&notice, &format!("\n\nWASAPI · {reason}"));
                 }
                 Ok(Event::Saved(path)) => {
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -634,17 +752,37 @@ impl App {
                         ),
                     );
                 }
-                Ok(Event::End) | Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                end @ (Ok(Event::End(_)) | Err(crossbeam_channel::TryRecvError::Disconnected)) => {
+                    let failure = match end {
+                        Ok(Event::End(failure)) => failure,
+                        _ => Some(
+                            tr(
+                                "La captura se ha detenido por un error",
+                                "Capture stopped after an error",
+                            )
+                            .into(),
+                        ),
+                    };
                     self.studio = None;
                     unsafe {
-                        let _ = KillTimer(Some(w.hwnd), 1);
+                        let _ = KillTimer(Some(w.hwnd), STUDIO_TIMER);
                     }
                     self.status = Status::default();
+                    self.lost = [false; 2];
                     self.pending = false;
-                    if text(w.get(STATUS)) == tr("Iniciando captura…", "Starting capture…") {
+                    if [
+                        tr("Iniciando captura…", "Starting capture…"),
+                        tr("Procesando…", "Working…"),
+                    ]
+                    .contains(&text(w.get(STATUS)).as_str())
+                    {
                         set(w.get(STATUS), "");
                     }
-                    changed = true;
+                    self.update();
+                    if let Some(failure) = failure {
+                        log::error!("Capture ended: {failure}");
+                        self.alert(&failure, "");
+                    }
                     if self.closing {
                         return true;
                     }
@@ -664,6 +802,7 @@ pub fn run() -> Result<()> {
     let hwnd = app.win.hwnd;
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
+        ensure!(SetTimer(Some(hwnd), UPDATE_TIMER, 500, None) != 0, "UI timer");
         let mut message = MSG::default();
         loop {
             let result = GetMessageW(&mut message, None, 0, 0).0;
@@ -710,6 +849,10 @@ pub fn run() -> Result<()> {
                         app.layout();
                         continue;
                     }
+                    WM_TIMER if message.wParam.0 == UPDATE_TIMER => {
+                        app.poll_update();
+                        continue;
+                    }
                     WM_TIMER => {
                         if app.poll() {
                             break;
@@ -736,7 +879,10 @@ fn studio_layout() -> Result<()> {
     use windows::Win32::{Foundation::RECT, Graphics::Gdi::*};
     let _com = crate::mf::Apartment::new()?;
     let _media = crate::mf::Media::start()?;
-    let app = App::new()?;
+    let mut app = App::new()?;
+    app.updater.release = Some(crate::updates::Release::sample("0.7.0-beta.99"));
+    app.updater.phase = Phase::Available;
+    app.update();
     let window = app.win.hwnd;
     unsafe {
         SetWindowDisplayAffinity(window, WDA_NONE)?;

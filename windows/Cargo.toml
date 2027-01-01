@@ -1,6 +1,6 @@
 [package]
 name = "midulive-windows"
-version = "0.7.0-beta.1"
+version = "0.7.0-beta.2"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
@@ -20,10 +20,13 @@ memchr = "2.8"
 zeroize = "1.9"
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
-log = "0.4.35"
+flate2 = "1.1"
+log = { version = "0.4.35", features = ["std"] }
 parking_lot = "0.13.0"
 rustls = { version = "0.23.49", default-features = false, features = ["std", "tls12", "prefer-post-quantum"] }
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
 tempfile = "3.27.0"
 webpki-roots = "1.0.12"
 
