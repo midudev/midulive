@@ -41,7 +41,7 @@ fn body(cx: &App) -> Div {
                         .child(trf!("Versión {} · por midudev", "Version {} · by midudev", env!("CARGO_PKG_VERSION"))),
                 ),
         )
-        .child(div().text_sm().child("Copyright © 2026 Miguel Ángel Durán (midudev)"))
+        .child(div().text_sm().child("Copyright © 2027 Miguel Ángel Durán (midudev)"))
         .child(div().text_xs().text_color(theme.muted_foreground).child(tr(
             "Software libre: puedes redistribuirlo y modificarlo según la GNU General Public License versión 3, \
              con los términos adicionales de atribución y marca de NOTICE.md. Se ofrece SIN NINGUNA GARANTÍA.",

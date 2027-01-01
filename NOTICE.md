@@ -1,6 +1,6 @@
 # Midulive
 
-Copyright © 2026 Miguel Ángel Durán (midudev) — <https://github.com/midudev/midulive>
+Copyright © 2027 Miguel Ángel Durán (midudev) — <https://github.com/midudev/midulive>
 
 Midulive is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License, version 3, as published by the Free Software Foundation ([LICENSE](LICENSE)), supplemented by the additional terms below, as allowed by section 7 of that license.
 

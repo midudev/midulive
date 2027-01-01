@@ -17,7 +17,7 @@
 	<key>CFBundleShortVersionString</key>
 	<string>0.1.0</string>
 	<key>NSHumanReadableCopyright</key>
-	<string>© 2026 Miguel Ángel Durán (midudev). GPL-3.0.</string>
+	<string>© 2027 Miguel Ángel Durán (midudev). GPL-3.0.</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
 	<!-- El mínimo real lo comprueba la app al arrancar; por qué, en src/requirements.rs. -->
