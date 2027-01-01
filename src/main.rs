@@ -9,7 +9,9 @@
 mod i18n;
 mod config;
 mod engine;
+mod http;
 mod logging;
+mod tls;
 mod oauth;
 mod requirements;
 mod obs_import;

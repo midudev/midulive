@@ -7,7 +7,7 @@
 use super::flv::MediaPacket;
 use crate::config::{Canvas, EncoderKind, H264Profile};
 use crate::i18n::tr;
-use crate::twitch::http::{self, Body};
+use crate::http::{self, Body};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::json;
@@ -275,13 +275,18 @@ fn plan(config: Config, user_key: &str, canvases: &[CanvasInfo]) -> Result<Plan>
     if config.encoder_configurations.is_empty() {
         bail!("{}", tr("Twitch no ha devuelto calidades que codificar", "Twitch returned no qualities to encode"));
     }
-    // RTMPS si lo ofrece (Midulive cifra igual que con la ingesta normal).
-    let endpoint = ["RTMPS", "RTMP"]
-        .iter()
-        .find_map(|p| config.ingest_endpoints.iter().find(|e| e.protocol.eq_ignore_ascii_case(p)))
-        .context(tr("Twitch no ha devuelto servidor de ingesta", "Twitch returned no ingest server"))?;
-    let server = endpoint.url_template.split("/{stream_key}").next().unwrap_or_default().trim_end_matches('/');
-    super::rtmp::parse_url(server)?;
+    // Una respuesta sin una ingesta segura vuelve al destino normal de Twitch.
+    // No basta con que el campo protocol diga RTMPS.
+    let (endpoint, server) = config.ingest_endpoints.iter().find_map(|endpoint| {
+        if !endpoint.protocol.eq_ignore_ascii_case("RTMPS") {
+            return None;
+        }
+        let server = endpoint.url_template.strip_suffix("/{stream_key}")?;
+        let url = super::rtmp::parse_url(server).ok()?;
+        let trusted = matches!(url.host.as_str(), "live.twitch.tv" | "ingest.global-contribute.live-video.net")
+            || url.host.ends_with(".contribute.live-video.net");
+        (trusted && url.tls && url.port == 443 && url.app == "app").then_some((endpoint, server))
+    }).context(tr("Twitch no ha devuelto una ingesta segura", "Twitch returned no trusted ingest server"))?;
     let key = endpoint.authentication.as_deref().filter(|a| !a.is_empty()).unwrap_or(user_key);
     let key = with_config_id(key, user_key, &config.meta.config_id);
 
@@ -522,6 +527,17 @@ mod tests {
         assert_eq!((plan.tracks[1].canvas, plan.tracks[1].divisor), (Canvas::Vertical, 2));
         assert_eq!(plan.total_kbps(), 12_500);
         assert_eq!(plan.summary(), "1080p H.264 · 1080p HEVC");
+    }
+
+    #[test]
+    fn enhanced_requires_a_trusted_tls_endpoint() {
+        for server in ["rtmp://live.twitch.tv/app", "rtmps://live.twitch.tv.evil.test/app",
+                       "rtmps://live.twitch.tv:444/app", "rtmps://live.twitch.tv@evil.test/app",
+                       "rtmps://other.test/app", "rtmps://live.twitch.tv/other"] {
+            let mut config: Config = serde_json::from_str(DUAL).unwrap();
+            config.ingest_endpoints[1].url_template = format!("{server}/{{stream_key}}");
+            assert!(plan(config, "key", &canvases()).is_err());
+        }
     }
 
     #[test]

@@ -593,7 +593,9 @@ impl Drop for BrowserCapture {
 /// o en los parámetros, y el registro no debe guardarla.
 fn host_of(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    rest.split(['/', '?', '#']).next().unwrap_or_default()
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    if host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b)) { host } else { "" }
 }
 
 /// JavaScript que añade `css` a la página como hoja de estilos.
@@ -626,7 +628,7 @@ fn open_page(id: u64, source: &BrowserSource, slot: Arc<FrameSlot>, health: Arc<
     let web = WebPage::open(mtm, (w, h), script.as_deref(), move |image| snapshots.snapshot_ready(image));
     let _ = painter.terminated.set(web.terminated_flag());
     if !web.load(&url) {
-        log::warn!("URL no válida en una fuente de navegador: {url}");
+        log::warn!("URL no válida en una fuente de navegador");
     }
     PAGES.with(|pages| pages.borrow_mut().insert(id, Page { web, painter }));
 }
@@ -1055,6 +1057,7 @@ mod tests {
     #[test]
     fn logs_never_keep_an_overlay_key() {
         assert_eq!(host_of("https://streamlabs.com/alert-box/v3/SECRET?x=1"), "streamlabs.com");
+        assert_eq!(host_of("https://a:secret@overlay.test/a"), "overlay.test");
         assert_eq!(host_of("file:///Users/me/chat.html"), "");
         assert_eq!(host_of("localhost:3000/overlay#k"), "localhost:3000");
     }

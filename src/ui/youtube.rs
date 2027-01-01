@@ -87,7 +87,7 @@ impl YouTube {
     pub fn start(&mut self, account: Option<YouTubeAccount>, window: AnyWindowHandle, cx: &mut Context<Self>) {
         self.window = Some(window);
         let Some(account) = account else { return };
-        let channel = api::Channel { id: account.channel_id, title: account.title };
+        let channel = api::Channel { handle: account.handle, id: account.channel_id, title: account.title };
         let Some(credentials) = self.credentials(cx) else {
             self.channel = Some(channel);
             self.expired = true;
@@ -103,7 +103,7 @@ impl YouTube {
     /// Sesión ficticia para los tests de interfaz (sin red).
     #[cfg(test)]
     pub fn fake_session(&mut self, cx: &mut Context<Self>) {
-        self.channel = Some(api::Channel { id: "UC1".into(), title: "midudev".into() });
+        self.channel = Some(api::Channel { handle: "@midudev".into(), id: "UC1".into(), title: "midudev".into() });
         self.expired = false;
         self.status = Status::Live { title: "Directo de prueba".into() };
         let message = |id: &str, name: &str, text: &str, amount: Option<&str>, moderator: bool| {
@@ -256,6 +256,7 @@ impl YouTube {
     ) {
         let (access_token, refresh_token) = client.tokens();
         let account = YouTubeAccount {
+            handle: channel.handle.clone(),
             channel_id: channel.id.clone(),
             title: channel.title.clone(),
             access_token,
@@ -345,7 +346,7 @@ impl YouTube {
         if api::needs_login(&error) {
             self.expire(cx);
         } else {
-            log::warn!("YouTube: {error:#}");
+            log::warn!("YouTube: {}", crate::logging::remote_error(&error));
         }
         cx.notify();
     }
@@ -405,7 +406,7 @@ impl YouTube {
                     self.status = status;
                 }
                 Event::Viewers(viewers) => self.set_viewers(viewers, cx),
-                Event::Message(message) => lines.push(Line::Message(to_message(message))),
+                Event::Message(message) => lines.push(Line::Message(to_message(message, self.channel.as_ref()))),
                 Event::Notice(text) => lines.push(Line::Notice(format!("YouTube · {text}"))),
                 Event::Banned(channel_id) => {
                     flush(&self.chat, &mut lines, cx);
@@ -452,7 +453,11 @@ impl YouTube {
 }
 
 /// Mensaje de YouTube en el formato del chat combinado.
-fn to_message(m: yt_chat::Message) -> combined::Message {
+fn to_message(m: yt_chat::Message, channel: Option<&api::Channel>) -> combined::Message {
+    let moderator_alert = m.moderator && !m.channel_id.is_empty() && channel.is_some_and(|channel| {
+        let handle = if channel.handle.is_empty() { &channel.title } else { &channel.handle };
+        !channel.id.is_empty() && channel.id != m.channel_id && combined::mentions_channel(&m.text, handle)
+    });
     let mut badges = Vec::new();
     if m.owner {
         badges.push(Badge::Owner);
@@ -467,6 +472,7 @@ fn to_message(m: yt_chat::Message) -> combined::Message {
         badges.push(Badge::Verified);
     }
     combined::Message {
+        moderator_alert,
         platform: Platform::YouTube,
         id: m.id,
         author: m.channel_id,
@@ -639,6 +645,24 @@ mod tests {
     use crate::config::Config;
     // `gpui_kit::*` también exporta un `test`.
     use core::prelude::v1::test;
+
+    #[test]
+    fn moderator_alerts_use_author_id_role_and_channel_handle() {
+        let channel = api::Channel { id: "UC1".into(), title: "Mi canal".into(), handle: "@canal".into() };
+        let alert = |id: &str, role: bool, text: &str| {
+            let item = serde_json::json!({
+                "id": "m", "snippet": {"type": "textMessageEvent", "displayMessage": text},
+                "authorDetails": {"channelId": id, "displayName": "Mod", "isChatModerator": role}
+            });
+            let Some(Event::Message(message)) = yt_chat::parse_item(&item) else { panic!() };
+            to_message(message, Some(&channel)).moderator_alert
+        };
+        assert!(alert("UC2", true, "@canal hola"));
+        assert!(!alert("UC2", false, "@canal hola"));
+        assert!(!alert("", true, "@canal hola"));
+        assert!(!alert("UC1", true, "@canal hola"));
+        assert!(!alert("UC2", true, "@otro hola"));
+    }
 
     /// De la respuesta de la API de YouTube a lo que pinta la fuente «Chat».
     #[gpui_kit::test]

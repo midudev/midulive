@@ -11,7 +11,7 @@ use crate::config::{
     Crop, Destination, EncoderKind, H264Profile, Platform, RateControl, Rect, Scene, Source,
     SourceKind, parse_hex_color,
 };
-use crate::twitch::http;
+use crate::http;
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -1092,7 +1092,11 @@ pub fn cli(args: &[String]) -> i32 {
         return 1;
     }
     let path = Config::path();
-    let base = if path.is_file() { Config::load() } else { Config::default() };
+    let base = Config::load_profile(!dry_run);
+    if base.read_only {
+        eprintln!("No se ha podido abrir el perfil o el llavero. No se ha importado nada.");
+        return 1;
+    }
     let result = match import(&dir, &base, &System) {
         Ok(result) => result,
         Err(e) => {
@@ -1106,12 +1110,13 @@ pub fn cli(args: &[String]) -> i32 {
         return 0;
     }
     if path.is_file() {
-        let backup = path.with_extension(format!("json.pre-obs-{}", crate::config::now_ms() / 1000));
-        if let Err(e) = std::fs::copy(&path, &backup) {
-            eprintln!("No se pudo hacer copia de {}: {e}", path.display());
-            return 1;
+        match base.backup_before_import() {
+            Ok(backup) => println!("\nCopia de la configuración anterior: {}", backup.display()),
+            Err(e) => {
+                eprintln!("No se pudo hacer copia de {}: {e}", path.display());
+                return 1;
+            }
         }
-        println!("\nCopia de la configuración anterior: {}", backup.display());
     }
     match result.config.save() {
         Ok(()) => {

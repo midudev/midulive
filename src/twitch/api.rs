@@ -1,7 +1,7 @@
 //! OAuth (flujo de código de dispositivo para clientes públicos) y la parte de
 //! la API Helix que usa Midulive. Todas las funciones son bloqueantes.
 
-use super::http::{self, Body, Response, form};
+use crate::http::{self, Body, Response, form};
 use anyhow::{Result, anyhow, bail};
 use super::commands::Command;
 use crate::i18n::tr;
@@ -123,7 +123,7 @@ fn refresh_tokens(client_id: &str, refresh_token: &str) -> Result<Tokens> {
 pub fn revoke(client_id: &str, token: &str) {
     let body = form(&[("client_id", client_id), ("token", token)]);
     if let Err(e) = http::request("POST", &format!("{AUTH}/revoke"), &[], Body::Form(body)) {
-        log::warn!("No se pudo revocar el token de Twitch: {e:#}");
+        log::warn!("No se pudo revocar el token de Twitch: {}", crate::logging::remote_error(&e));
     }
 }
 

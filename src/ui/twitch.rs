@@ -5,7 +5,7 @@ use super::accounts::{self, on_click};
 use super::chat::{self as combined, Badge, BadgeKey, Chat, Line};
 use super::main_view::MainView;
 use super::{AppIcon, lucide, palette};
-use crate::config::{Destination, Platform, TwitchAccount, TwitchAlertEvent};
+use crate::config::{Platform, TwitchAccount, TwitchAlertEvent};
 use crate::i18n::tr;
 use crate::twitch::chat::{ChatEvent, ChatMessage, ChatStatus, NoticeKind};
 use crate::twitch::commands::{self, Command};
@@ -62,7 +62,7 @@ pub(super) async fn download_image(url: String) -> anyhow::Result<Vec<u8>> {
         for n in 0..2 {
             let rx = rx.clone();
             let _ = std::thread::Builder::new().name(format!("twitch-badge-{n}")).spawn(move || {
-                let mut downloads = twitch::http::Downloads::new();
+                let mut downloads = crate::http::Downloads::new();
                 loop {
                     let job = match downloads.deadline() {
                         Some(at) => rx.recv_deadline(at),
@@ -192,6 +192,7 @@ impl Twitch {
         self.expired = false;
         self.chat_status = ChatStatus::Connected;
         let message = |login: &str, text: &str, badges: &[&str]| ChatMessage {
+            moderator: None,
             id: format!("{login}-{text}"),
             login: login.into(),
             display_name: login.into(),
@@ -255,7 +256,7 @@ impl Twitch {
                 let Ok(Some(request)) = request else { break };
                 let viewers = match request {
                     Some((client, user)) => blocking(move || client.viewers(&user.id)).await.unwrap_or_else(|e| {
-                        log::warn!("Twitch: no se pudieron leer los espectadores: {e:#}");
+                        log::warn!("Twitch: no se pudieron leer los espectadores: {}", crate::logging::remote_error(&e));
                         None
                     }),
                     None => None,
@@ -312,7 +313,7 @@ impl Twitch {
                 this.missing_scopes = !api::missing_scopes(&scopes).is_empty();
                 cx.notify();
                 if let Some(key) = key {
-                    this.update_main(cx, |m| apply_stream_key(m, key, false));
+                    this.update_main(cx, |m| m.config.set_twitch_key(key, false));
                 }
             }
             Err(e) => this.api_error(e, cx),
@@ -373,7 +374,7 @@ impl Twitch {
         self.update_main(cx, move |m| {
             m.config.twitch = Some(account);
             m.config.ui.twitch_panel = true;
-            apply_stream_key(m, key, true);
+            m.config.set_twitch_key(key, true);
             true
         });
         let name = user.display_name.clone();
@@ -458,7 +459,7 @@ impl Twitch {
                 self.toast(Notification::warning(error.to_string()).title("Twitch"), cx);
             }
         } else {
-            log::warn!("Twitch: {error:#}");
+            log::warn!("Twitch: {}", crate::logging::remote_error(&error));
         }
         cx.notify();
     }
@@ -508,7 +509,7 @@ impl Twitch {
                         self.ensure_badge(badge, cx);
                     }
                     let alert = message.notice.as_ref().and_then(|(kind, _)| alert_event(*kind));
-                    let message = to_message(message);
+                    let message = to_message(message, self.user.as_ref());
                     if let Some(event) = alert {
                         alerts.push((event, message.clone()));
                     }
@@ -596,6 +597,7 @@ impl Twitch {
             badges: vec![("broadcaster".into(), "1".into())],
         });
         let message = ChatMessage {
+            moderator: None,
             id: String::new(),
             login: user.login.clone(),
             display_name: me.display_name,
@@ -608,7 +610,7 @@ impl Twitch {
                 .collect(),
             notice: None,
         };
-        self.push(Line::Message(to_message(message)), cx);
+        self.push(Line::Message(to_message(message, None)), cx);
         cx.notify();
         true
     }
@@ -649,7 +651,7 @@ impl Twitch {
                 })
                 .ok();
             }
-            Err(e) => log::warn!("Emotes de Twitch: {e:#}"),
+            Err(e) => log::warn!("Emotes de Twitch: {}", crate::logging::remote_error(&e)),
         })
         .detach();
         self.in_session(cx, blocking(move || client.badges(&user.id)), |this, result, cx| {
@@ -680,7 +682,7 @@ impl Twitch {
                     let scroller = this.chat.read(cx).scroller.clone();
                     scroller.update(cx, |s, cx| s.remeasure(cx));
                 }
-                Err(e) => log::warn!("Insignias de Twitch: {e:#}"),
+                Err(e) => log::warn!("Insignias de Twitch: {}", crate::logging::remote_error(&e)),
             }
             cx.notify();
         });
@@ -711,7 +713,7 @@ impl Twitch {
                 }
                 Err(e) => {
                     this.badge_failed.insert(key, Instant::now());
-                    log::warn!("Insignia de Twitch: {e:#}");
+                    log::warn!("Insignia de Twitch: {}", crate::logging::remote_error(&e));
                 }
             }
         });
@@ -844,8 +846,12 @@ fn alert_event(kind: NoticeKind) -> Option<TwitchAlertEvent> {
 }
 
 /// Mensaje de Twitch en el formato del chat combinado.
-fn to_message(m: ChatMessage) -> combined::Message {
+fn to_message(m: ChatMessage, channel: Option<&api::User>) -> combined::Message {
+    let moderator_alert = m.moderator.zip(channel).is_some_and(|((_, room), channel)| {
+        channel.id.parse::<u64>() == Ok(room) && combined::mentions_channel(&m.text, &channel.login)
+    });
     combined::Message {
+        moderator_alert,
         platform: Platform::Twitch,
         id: m.id,
         author: m.login,
@@ -877,28 +883,6 @@ fn to_message(m: ChatMessage) -> combined::Message {
             .collect(),
         avatar: None,
     }
-}
-
-/// Pone la clave en el destino Twitch (lo crea si no existe). Tras iniciar sesión, además lo activa.
-fn apply_stream_key(m: &mut MainView, key: String, enable: bool) -> bool {
-    let primary = m.config.primary_destination(Platform::Twitch).map(|d| d.id);
-    let ix = match m.config.destinations.iter().position(|d| Some(d.id) == primary) {
-        Some(ix) => ix,
-        None => {
-            m.config.destinations.push(Destination::new(Platform::Twitch));
-            m.config.destinations.len() - 1
-        }
-    };
-    let dest = &mut m.config.destinations[ix];
-    let changed = dest.key != key || (enable && !dest.enabled);
-    if dest.server.trim().is_empty() {
-        dest.server = Platform::Twitch.default_server().into();
-    }
-    dest.key = key;
-    if enable {
-        dest.enabled = true;
-    }
-    changed
 }
 
 // =====================================================================

@@ -279,7 +279,7 @@ pub fn find_out(mtm: MainThreadMarker) {
         return;
     };
     let web = WebPage::open(mtm, (TEST_SIDE as f64, TEST_SIDE as f64), None, |_| {});
-    web.load(&format!("data:text/html,{}", crate::twitch::http::encode(TEST_PAGE)));
+    web.load(&format!("data:text/html,{}", crate::http::encode(TEST_PAGE)));
     TEST.with(|test| *test.borrow_mut() = Some(web));
     look_at_test(Arc::new(pool), Instant::now());
 }

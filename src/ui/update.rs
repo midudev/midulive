@@ -159,7 +159,7 @@ impl Updater {
                 }
             }
             Err(error) => {
-                log::warn!("No se pudo buscar una versión nueva: {error:#}");
+                log::warn!("No se pudo buscar una versión nueva: {}", crate::logging::remote_error(&error));
                 if manual {
                     self.toast(Notification::warning(format!("{error:#}")).title(tr("Actualizaciones", "Updates")), cx);
                 }
@@ -283,7 +283,7 @@ impl Updater {
             {
                 Ok(changes) => changes,
                 Err(error) => {
-                    log::warn!("No se pudieron leer las novedades desde la {from}: {error:#}");
+                    log::warn!("No se pudieron leer las novedades desde la {from}: {}", crate::logging::remote_error(&error));
                     return;
                 }
             };

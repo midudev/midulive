@@ -10,7 +10,7 @@
 //! conserva los permisos de pantalla, cámara, micro y Accesibilidad.
 
 use crate::i18n::tr;
-use crate::twitch::http;
+use crate::http;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

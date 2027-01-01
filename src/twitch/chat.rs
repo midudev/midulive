@@ -52,6 +52,8 @@ pub enum NoticeKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChatMessage {
+    /// (usuario, canal) acreditados por Twitch, sólo para moderadores del canal local.
+    pub moderator: Option<(u64, u64)>,
     pub id: String,
     pub login: String,
     pub display_name: String,
@@ -161,7 +163,7 @@ pub fn connect(client: Arc<Client>, login: String, events: async_channel::Sender
                             let _ = events.send_blocking(ChatEvent::Expired);
                             break;
                         }
-                        log::warn!("Chat de Twitch: {e:#}");
+                        log::warn!("Chat de Twitch: {}", crate::logging::remote_error(&e));
                         let _ = events.send_blocking(ChatEvent::Status(ChatStatus::Disconnected(format!("{e:#}"))));
                         if started.elapsed() > Duration::from_secs(60) {
                             backoff = Duration::from_secs(1);
@@ -191,7 +193,7 @@ fn session(
     waker: &Waker,
 ) -> Result<()> {
     let (token, generation) = client.access_token();
-    let mut stream = super::http::tls_connect(HOST, PORT, Duration::from_secs(10))?;
+    let mut stream = crate::http::tls_connect(HOST, PORT, Duration::from_secs(10))?;
     let login = format!(
         "CAP REQ :twitch.tv/tags twitch.tv/commands\r\nPASS oauth:{token}\r\nNICK {channel}\r\nJOIN #{channel}\r\n"
     );
@@ -486,6 +488,13 @@ fn notice(msg: &IrcMessage) -> (NoticeKind, String) {
     }
 }
 
+fn moderator(msg: &IrcMessage) -> Option<(u64, u64)> {
+    let user = msg.tag("user-id")?.parse().ok()?;
+    let room = msg.tag("room-id")?.parse().ok()?;
+    let local = msg.tag("source-room-id").is_none_or(|id| id.parse().ok() == Some(room));
+    (local && user != 0 && room != 0 && user != room && msg.tag("mod") == Some("1")).then_some((user, room))
+}
+
 fn to_event(msg: &IrcMessage, channel: &str) -> Option<ChatEvent> {
     let display_name = |msg: &IrcMessage| {
         msg.tag("display-name").map(str::to_string).or_else(|| msg.nick.clone()).unwrap_or_default()
@@ -499,6 +508,7 @@ fn to_event(msg: &IrcMessage, channel: &str) -> Option<ChatEvent> {
                 None => (raw, false),
             };
             Some(ChatEvent::Message(ChatMessage {
+                moderator: moderator(msg),
                 id: msg.tag("id").unwrap_or_default().to_string(),
                 login: msg.nick.clone().unwrap_or_default(),
                 display_name: display_name(msg),
@@ -514,6 +524,7 @@ fn to_event(msg: &IrcMessage, channel: &str) -> Option<ChatEvent> {
         "USERNOTICE" => {
             let text = msg.trailing.clone().unwrap_or_default();
             Some(ChatEvent::Message(ChatMessage {
+                moderator: None,
                 id: msg.tag("id").unwrap_or_default().to_string(),
                 login: msg.tag("login").unwrap_or_default().to_string(),
                 display_name: display_name(msg),
@@ -581,6 +592,19 @@ mod tests {
         assert_eq!(names, [("Kappa", "25"), ("Kappa", "25"), ("LUL", "425618")]);
         // Posiciones imposibles: se ignoran.
         assert!(emotes(Some("25:90-95/1:5-2/2:x-y/3"), text).is_empty());
+    }
+
+    #[test]
+    fn moderator_requires_local_verified_tags() {
+        let role = |tags: &str| {
+            let msg = parse(&format!("@display-name=Mod;{tags} :user!user@host PRIVMSG #canal :@canal hola")).unwrap();
+            let Some(ChatEvent::Message(m)) = to_event(&msg, "canal") else { panic!() };
+            m.moderator
+        };
+        assert_eq!(role("user-id=42;room-id=1;mod=1"), Some((42, 1)));
+        assert_eq!(role("user-id=42;room-id=1;mod=0"), None);
+        assert_eq!(role("room-id=1;mod=1"), None);
+        assert_eq!(role("user-id=42;room-id=1;source-room-id=2;mod=1"), None);
     }
 
     #[test]
@@ -669,7 +693,7 @@ mod network_tests {
     #[test]
     #[ignore]
     fn anonymous_irc() {
-        let mut stream = crate::twitch::http::tls_connect(HOST, PORT, Duration::from_secs(10)).unwrap();
+        let mut stream = crate::http::tls_connect(HOST, PORT, Duration::from_secs(10)).unwrap();
         stream
             .write_all(b"CAP REQ :twitch.tv/tags twitch.tv/commands\r\nPASS SCHMOOPIIE\r\nNICK justinfan48213\r\nJOIN #twitch\r\n")
             .unwrap();

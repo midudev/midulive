@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use bytes::Bytes;
 use std::io::{self, IoSlice, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 const OUT_CHUNK_SIZE: usize = 4096;
@@ -43,6 +42,9 @@ pub fn parse_url(server: &str) -> Result<RtmpUrl> {
     let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
     if authority.is_empty() {
         bail!("{}", tr("Falta el servidor en la URL", "The URL is missing the server"));
+    }
+    if authority.contains(['@', '?', '#']) || authority.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("{}", tr("Servidor RTMP inválido", "Invalid RTMP server"));
     }
     let default_port = if tls { 443 } else { 1935 };
     let (host, port) = match authority.rsplit_once(':') {
@@ -130,19 +132,6 @@ fn write_all_vectored(w: &mut impl Write, mut bufs: &mut [IoSlice<'_>]) -> io::R
         }
     }
     Ok(())
-}
-
-pub(crate) fn tls_config() -> Arc<rustls::ClientConfig> {
-    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            let mut roots = rustls::RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            Arc::new(
-                rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth(),
-            )
-        })
-        .clone()
 }
 
 // ---------- Lectura de chunks ----------
@@ -471,7 +460,7 @@ impl RtmpClient {
         let io = if url.tls {
             let name = rustls::pki_types::ServerName::try_from(url.host.clone())
                 .map_err(|_| anyhow!("{}", tr("Nombre de servidor inválido para TLS", "Invalid server name for TLS")))?;
-            let conn = rustls::ClientConnection::new(tls_config(), name)?;
+            let conn = rustls::ClientConnection::new(crate::tls::config(), name)?;
             Transport::Tls(Box::new(rustls::StreamOwned::new(conn, sock)))
         } else {
             Transport::Plain(sock)
@@ -791,11 +780,19 @@ fn status_code(cmd: &[Amf]) -> Option<&str> {
     status_info(cmd)?.get("code")?.as_str()
 }
 
-fn describe_status(cmd: &[Amf]) -> String {
-    let info = status_info(cmd);
-    let code = info.and_then(|i| i.get("code")).and_then(Amf::as_str).unwrap_or("error");
-    let desc = info.and_then(|i| i.get("description")).and_then(Amf::as_str).unwrap_or("");
-    if desc.is_empty() { code.to_string() } else { format!("{code}: {desc}") }
+fn describe_status(cmd: &[Amf]) -> &'static str {
+    // El servidor puede repetir la clave incluso en el código de estado.
+    match status_code(cmd) {
+        Some("NetStream.Publish.BadName") => "NetStream.Publish.BadName",
+        Some("NetStream.Publish.Denied") => "NetStream.Publish.Denied",
+        Some("NetStream.Publish.Failed") => "NetStream.Publish.Failed",
+        Some("NetStream.Failed") => "NetStream.Failed",
+        Some("NetConnection.Connect.Rejected") => "NetConnection.Connect.Rejected",
+        Some("NetConnection.Connect.InvalidApp") => "NetConnection.Connect.InvalidApp",
+        Some("NetConnection.Connect.Failed") => "NetConnection.Connect.Failed",
+        Some("NetConnection.Connect.Closed") => "NetConnection.Connect.Closed",
+        _ => tr("Error del servidor RTMP", "RTMP server error"),
+    }
 }
 
 /// `_error` en respuesta a releaseStream o FCPublish: son comandos heredados de
@@ -1047,7 +1044,7 @@ mod tests {
             ]),
         ];
         let err = check_fatal_status(&cmd).unwrap_err().to_string();
-        assert!(err.contains("BadName") && err.contains("bad key"));
+        assert_eq!(err, "NetStream.Publish.BadName");
         let ok = vec![
             Amf::str("onStatus"),
             Amf::Number(0.0),

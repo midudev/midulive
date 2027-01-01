@@ -317,7 +317,7 @@ impl Poller {
             self.emit(Event::Expired);
             return false;
         }
-        log::warn!("Chat de YouTube: {error:#}");
+        log::warn!("Chat de YouTube: {}", crate::logging::remote_error(error));
         self.emit(Event::Status(Status::Error(format!("{error:#}"))));
         self.errored = true;
         let (pause, honor_nudge) = match api::api_reason(error) {
@@ -388,7 +388,7 @@ impl Poller {
                     self.quota.spend(1.0, Instant::now());
                     match self.client.concurrent_viewers(&ids) {
                         Ok(viewers) => self.emit(Event::Viewers(viewers)),
-                        Err(e) => log::warn!("YouTube: no se pudieron leer los espectadores: {e:#}"),
+                        Err(e) => log::warn!("YouTube: no se pudieron leer los espectadores: {}", crate::logging::remote_error(&e)),
                     }
                 }
             }
@@ -408,7 +408,7 @@ impl Poller {
                         self.emit(Event::Expired);
                         return false;
                     }
-                    Err(e) => log::warn!("YouTube: no se pudieron buscar más directos: {e:#}"),
+                    Err(e) => log::warn!("YouTube: no se pudieron buscar más directos: {}", crate::logging::remote_error(&e)),
                 }
             }
             let mut ix = 0;

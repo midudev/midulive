@@ -3,7 +3,7 @@
 
 use super::pkce::{Pkce, random_state};
 use crate::i18n::tr;
-use crate::twitch::http::{self, Body, Response, encode, form, query_params};
+use crate::http::{self, Body, Response, encode, form, query_params};
 use crate::oauth::TokenStore;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
@@ -276,7 +276,7 @@ fn handle_redirect(mut stream: TcpStream, state: &str) -> Result<Option<String>>
 
 pub fn revoke(token: &str) {
     if let Err(e) = http::request("POST", REVOKE, &[], Body::Form(form(&[("token", token)]))) {
-        log::warn!("No se pudo revocar el token de YouTube: {e:#}");
+        log::warn!("No se pudo revocar el token de YouTube: {}", crate::logging::remote_error(&e));
     }
 }
 
@@ -340,6 +340,7 @@ mod viewers_tests {
 
 #[derive(Clone, Debug)]
 pub struct Channel {
+    pub handle: String,
     pub id: String,
     pub title: String,
 }
@@ -423,6 +424,7 @@ impl Client {
         let data = self.call("GET", "/channels?part=snippet&mine=true", None)?;
         let item = data["items"].get(0).ok_or_else(|| anyhow!(tr("Esta cuenta de Google no tiene canal de YouTube", "This Google account has no YouTube channel")))?;
         Ok(Channel {
+            handle: item["snippet"]["customUrl"].as_str().unwrap_or_default().to_string(),
             id: item["id"].as_str().unwrap_or_default().to_string(),
             title: item["snippet"]["title"].as_str().unwrap_or_default().to_string(),
         })

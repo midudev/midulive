@@ -1,5 +1,5 @@
 //! Cliente HTTPS mínimo (HTTP/1.1) sobre el mismo rustls que usa RTMPS. Suficiente
-//! para la API de Twitch, sin dependencias nuevas. Abre una conexión por petición,
+//! para las API, actualizaciones y descargas. Abre una conexión por petición,
 //! salvo en las descargas seguidas de imágenes (`Downloads`).
 
 use crate::i18n::tr;
@@ -41,12 +41,32 @@ impl Response {
 
 /// Descarga un recurso pequeño.
 pub fn download(url: &str) -> Result<Vec<u8>> {
-    downloaded(url, request("GET", url, &[], Body::None)?)
+    downloaded(request("GET", url, &[], Body::None)?)
 }
 
-fn downloaded(url: &str, resp: Response) -> Result<Vec<u8>> {
+#[derive(Debug)]
+struct DownloadStatus(u16);
+
+impl std::fmt::Display for DownloadStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&trf!("Descarga fallida ({})", "Download failed ({})", self.0))
+    }
+}
+
+impl std::error::Error for DownloadStatus {}
+
+/// Los errores de transporte, las respuestas de servidor y los límites
+/// temporales admiten reintentos. Una URL inexistente no debe saturar la cola.
+pub fn retry_download(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<DownloadStatus>() {
+        Some(DownloadStatus(status)) => matches!(status, 408 | 425 | 429 | 500..=599),
+        None => true,
+    }
+}
+
+fn downloaded(resp: Response) -> Result<Vec<u8>> {
     if !resp.ok() {
-        bail!("{}", trf!("Descarga fallida ({}): {url}", "Download failed ({}): {url}", resp.status));
+        bail!(DownloadStatus(resp.status));
     }
     Ok(resp.body)
 }
@@ -82,7 +102,7 @@ impl Downloads {
 
 impl<L: Link> Downloads<L> {
     pub fn download(&mut self, url: &str) -> Result<Vec<u8>> {
-        downloaded(url, fetch(Some(self), "GET", url, &[], Body::None, MAX_RESPONSE, &mut |_, _| {})?)
+        downloaded(fetch(Some(self), "GET", url, &[], Body::None, MAX_RESPONSE, &mut |_, _| {})?)
     }
 
     /// Cuándo caduca la primera conexión guardada, si hay alguna.
@@ -172,7 +192,7 @@ impl Link for Tls {
 
 /// Abre una conexión TLS con timeouts de lectura y escritura.
 pub fn tls_connect(host: &str, port: u16, timeout: Duration) -> Result<Tls> {
-    tls_connect_with(crate::engine::rtmp::tls_config(), host, port, timeout)
+    tls_connect_with(crate::tls::config(), host, port, timeout)
 }
 
 fn tls_connect_with(config: Arc<rustls::ClientConfig>, host: &str, port: u16, timeout: Duration) -> Result<Tls> {
@@ -289,7 +309,7 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Body) ->
 /// `progress(recibido, total)` se llama tras cada lectura del cuerpo final (el
 /// de después de las redirecciones); `total` es `None` si el servidor no lo dice.
 pub fn download_with_progress(url: &str, max: usize, progress: &mut dyn FnMut(usize, Option<usize>)) -> Result<Vec<u8>> {
-    downloaded(url, fetch(None::<&mut Downloads>, "GET", url, &[], Body::None, max, progress)?)
+    downloaded(fetch(None::<&mut Downloads>, "GET", url, &[], Body::None, max, progress)?)
 }
 
 /// Con `reuse`, la petición (un `GET` sin cuerpo) va por las conexiones guardadas.
@@ -375,6 +395,7 @@ fn receive(
 ) -> Result<Received> {
     let mut chunk = [0u8; 16 * 1024];
     let mut parsed_head: Option<Head> = None;
+    let mut chunks = Chunks::default();
     loop {
         if parsed_head.is_none() {
             if let Some(h) = parse_head(&buf)? {
@@ -387,16 +408,18 @@ fn receive(
             }
         }
         if let Some(h) = &parsed_head {
+            let received = buf.len();
+            let complete = chunks.consume(h, &mut buf, max)?;
             if h.location.is_none() {
-                let got = buf.len() - h.body_start;
+                let got = if h.chunked { chunks.written } else { buf.len() - h.body_start };
                 progress(h.content_length.map_or(got, |total| got.min(total)), h.content_length);
             }
-            if let Some(response) = finish_response(h, &buf, max)? {
-                let reusable = h.keep_alive && ends_exactly(h, &buf, max);
+            if let Some((response, end)) = complete {
+                let reusable = h.keep_alive && h.status >= 200 && end == received;
                 return Ok(Received { response, location: h.location.clone(), reusable });
             }
         }
-        if buf.len() > max + 64 * 1024 {
+        if buf.len() > max.saturating_add(64 * 1024) {
             bail!("{}", tr("Respuesta demasiado grande", "Response too large"));
         }
         match stream.read(&mut chunk) {
@@ -406,7 +429,7 @@ fn receive(
                 return Err(e).with_context(|| trf!("Error leyendo de {host}", "Error reading from {host}"));
             }
             _ => {
-                let response = parse_response_eof(&buf, max)?;
+                let response = parse_response_eof(parsed_head.as_ref(), &buf, max)?;
                 return Ok(Received { response, location: parsed_head.and_then(|h| h.location), reusable: false });
             }
         }
@@ -451,45 +474,93 @@ fn parse_head(buf: &[u8]) -> Result<Option<Head>> {
     Ok(Some(Head { status, body_start: end + 4, content_length, chunked, location, keep_alive }))
 }
 
-fn finish_response(head: &Head, buf: &[u8], max: usize) -> Result<Option<Response>> {
-    let rest = &buf[head.body_start..];
-    // 1xx, 204 y 304 no llevan cuerpo.
-    if head.status == 204 || head.status == 304 || (100..200).contains(&head.status) {
-        return Ok(Some(Response { status: head.status, body: Vec::new() }));
-    }
-    if head.chunked {
-        return Ok(decode_chunked(rest, max)?.map(|body| Response { status: head.status, body }));
-    }
-    match head.content_length {
-        Some(len) if rest.len() >= len => Ok(Some(Response { status: head.status, body: rest[..len].to_vec() })),
-        _ => Ok(None),
+/// Cursores absolutos del cuerpo chunked. Compacta cada trozo una sola vez
+/// sobre la parte ya leída del búfer, sin conservar una segunda copia.
+#[derive(Default)]
+struct Chunks {
+    cursor: usize,
+    scan: usize,
+    written: usize,
+    pending: Option<usize>,
+    trailers: bool,
+}
+
+impl Chunks {
+    /// La posición final permite decidir si se puede reutilizar la conexión.
+    fn consume(&mut self, head: &Head, buf: &mut Vec<u8>, max: usize) -> Result<Option<(Response, usize)>> {
+        let status = head.status;
+        let start = head.body_start;
+        if matches!(status, 100..=199 | 204 | 304) {
+            return Ok(Some((Response { status, body: Vec::new() }, start)));
+        }
+        if !head.chunked {
+            return Ok(head.content_length.filter(|&len| len <= buf.len() - start).map(|len| {
+                (Response { status, body: buf[start..start + len].to_vec() }, start + len)
+            }));
+        }
+        self.cursor = self.cursor.max(start);
+        loop {
+            if let Some(size) = self.pending {
+                let Some(end) = self.cursor.checked_add(size).and_then(|n| n.checked_add(2)) else {
+                    bail!("{}", tr("Respuesta demasiado grande", "Response too large"));
+                };
+                if end > buf.len() { return Ok(None); }
+                if &buf[end - 2..end] != b"\r\n" {
+                    bail!("{}", tr("Trozo HTTP mal terminado", "HTTP chunk not properly terminated"));
+                }
+                buf.copy_within(self.cursor..end - 2, self.written);
+                self.written += size;
+                self.cursor = end;
+                self.pending = None;
+            }
+            self.scan = self.scan.max(self.cursor);
+            let Some(offset) = buf[self.scan..].windows(2).position(|w| w == b"\r\n") else {
+                // El último byte puede ser el CR de una línea partida.
+                self.scan = self.cursor.max(buf.len().saturating_sub(1));
+                if buf.len() - self.cursor > 64 * 1024 {
+                    bail!("{}", tr("Cabeceras HTTP demasiado grandes", "HTTP headers too large"));
+                }
+                return Ok(None);
+            };
+            let end = self.scan + offset;
+            let line = &buf[self.cursor..end];
+            self.cursor = end + 2;
+            if self.trailers {
+                if line.is_empty() {
+                    let mut body = std::mem::take(buf);
+                    body.truncate(self.written);
+                    return Ok(Some((Response { status, body }, self.cursor)));
+                }
+                if !line.contains(&b':') {
+                    bail!("{}", tr("Cabeceras HTTP no válidas", "Invalid HTTP headers"));
+                }
+                continue;
+            }
+            let size = line.split(|&b| b == b';').next().unwrap_or_default();
+            let size = std::str::from_utf8(size).ok().map(str::trim)
+                .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .and_then(|s| usize::from_str_radix(s, 16).ok())
+                .ok_or_else(|| anyhow!(tr("Tamaño de trozo inválido", "Invalid chunk size")))?;
+            if size > max - self.written {
+                bail!("{}", tr("Respuesta demasiado grande", "Response too large"));
+            }
+            if size == 0 {
+                self.trailers = true;
+            } else {
+                self.pending = Some(size);
+            }
+        }
     }
 }
 
-/// Con la respuesta ya completa: no se ha leído nada más allá de su final (se
-/// confundiría con la siguiente).
-fn ends_exactly(head: &Head, buf: &[u8], max: usize) -> bool {
-    let rest = &buf[head.body_start..];
-    match head.status {
-        ..200 => false,
-        204 | 304 => rest.is_empty(),
-        _ if head.chunked => matches!(chunked_body(rest, max, None), Ok(Some((_, b"\r\n")))),
-        _ => head.content_length == Some(rest.len()),
-    }
-}
-
-/// `Ok(None)` mientras la respuesta no esté completa.
 #[cfg(test)]
 fn parse_response(buf: &[u8]) -> Result<Option<Response>> {
     let Some(head) = parse_head(buf)? else { return Ok(None) };
-    finish_response(&head, buf, MAX_RESPONSE)
+    Ok(Chunks::default().consume(&head, &mut buf.to_vec(), MAX_RESPONSE)?.map(|(r, _)| r))
 }
 
-fn parse_response_eof(buf: &[u8], max: usize) -> Result<Response> {
-    let head = parse_head(buf)?.ok_or_else(|| anyhow!(tr("La conexión se cerró antes de recibir la respuesta", "The connection closed before the response arrived")))?;
-    if let Some(resp) = finish_response(&head, buf, max)? {
-        return Ok(resp);
-    }
+fn parse_response_eof(head: Option<&Head>, buf: &[u8], max: usize) -> Result<Response> {
+    let head = head.ok_or_else(|| anyhow!(tr("La conexión se cerró antes de recibir la respuesta", "The connection closed before the response arrived")))?;
     if head.chunked || head.content_length.is_some() {
         bail!("{}", tr("La conexión se cerró a mitad de la respuesta", "The connection closed in the middle of the response"));
     }
@@ -497,47 +568,6 @@ fn parse_response_eof(buf: &[u8], max: usize) -> Result<Response> {
         bail!("{}", tr("Respuesta demasiado grande", "Response too large"));
     }
     Ok(Response { status: head.status, body: buf[head.body_start..].to_vec() })
-}
-
-/// Decodifica `Transfer-Encoding: chunked`; `Ok(None)` si falta el último trozo.
-/// Se llama tras cada lectura: sólo copia el cuerpo cuando ya está completo.
-fn decode_chunked(data: &[u8], max: usize) -> Result<Option<Vec<u8>>> {
-    let Some((len, _)) = chunked_body(data, max, None)? else { return Ok(None) };
-    let mut body = Vec::with_capacity(len);
-    chunked_body(data, max, Some(&mut body))?;
-    Ok(Some(body))
-}
-
-/// Recorre los trozos; con `out`, copia su contenido. Devuelve la longitud del
-/// cuerpo y lo que sigue al último trozo (un salto de línea, si no hay nada más).
-fn chunked_body<'a>(mut data: &'a [u8], max: usize, mut out: Option<&mut Vec<u8>>) -> Result<Option<(usize, &'a [u8])>> {
-    let mut total = 0usize;
-    loop {
-        let Some(line_end) = data.windows(2).position(|w| w == b"\r\n") else { return Ok(None) };
-        let line = std::str::from_utf8(&data[..line_end]).context(tr("Trozo HTTP no válido", "Invalid HTTP chunk"))?;
-        let size_text = line.split(';').next().unwrap_or_default().trim();
-        let size = usize::from_str_radix(size_text, 16).with_context(|| trf!("Tamaño de trozo inválido: {line}", "Invalid chunk size: {line}"))?;
-        data = &data[line_end + 2..];
-        if size == 0 {
-            return if data.len() >= 2 { Ok(Some((total, data))) } else { Ok(None) };
-        }
-        // Un tamaño absurdo no puede desbordar la suma (y abortar la app).
-        let Some(needed) = size.checked_add(2) else { anyhow::bail!("{}", trf!("Tamaño de trozo inválido: {line}", "Invalid chunk size: {line}")) };
-        if data.len() < needed {
-            return Ok(None);
-        }
-        if &data[size..size + 2] != b"\r\n" {
-            bail!("{}", tr("Trozo HTTP mal terminado", "HTTP chunk not properly terminated"));
-        }
-        total = total
-            .checked_add(size)
-            .filter(|&t| t <= max)
-            .ok_or_else(|| anyhow!(tr("Respuesta demasiado grande", "Response too large")))?;
-        if let Some(out) = out.as_deref_mut() {
-            out.extend_from_slice(&data[..size]);
-        }
-        data = &data[size + 2..];
-    }
 }
 
 #[cfg(test)]
@@ -576,6 +606,14 @@ mod tests {
     }
 
     #[test]
+    fn only_transient_http_errors_retry() {
+        for (status, retry) in [(403, false), (404, false), (408, true), (429, true), (503, true)] {
+            let error = downloaded(Response { status, body: Vec::new() }).unwrap_err();
+            assert_eq!(retry_download(&error), retry);
+        }
+    }
+
+    #[test]
     fn parses_chunked() {
         let raw = b"HTTP/1.1 400 Bad Request\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5;x=1\r\npedia\r\n";
         assert!(parse_response(raw).unwrap().is_none());
@@ -586,11 +624,36 @@ mod tests {
     }
 
     #[test]
+    fn fragmented_chunks_resume_and_consume_trailers() {
+        let header = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let head = parse_head(header).unwrap().unwrap();
+        let data = b"2;x=1\r\nab\r\n3\r\ncde\r\n0\r\nX-Test: yes\r\n\r\n";
+        let mut buf = header.to_vec();
+        let mut chunks = Chunks::default();
+        for (i, &byte) in data.iter().enumerate() {
+            buf.push(byte);
+            let prev = chunks.cursor;
+            let result = chunks.consume(&head, &mut buf, 5).unwrap();
+            assert!(chunks.cursor >= prev);
+            if i + 1 == data.len() {
+                let (response, end) = result.unwrap();
+                assert_eq!(response.body, b"abcde");
+                assert_eq!(end, header.len() + data.len());
+            } else {
+                assert!(result.is_none());
+            }
+        }
+        for bad in ["1\r\nx!!", "0\r\nX: y\r\n", "ffffffffffffffff\r\n", "3\r\nabc\r\n3\r\n"] {
+            assert!(receive(&mut bad.as_bytes(), header.to_vec(), "test", 5, &mut |_, _| {}).is_err());
+        }
+    }
+
+    #[test]
     fn no_content_and_eof() {
         let r = parse_response(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap().unwrap();
         assert_eq!(r.status, 204);
         assert!(parse_response(b"HTTP/1.1 200 OK\r\n\r\n{}").unwrap().is_none());
-        assert_eq!(parse_response_eof(b"HTTP/1.1 200 OK\r\n\r\n{}", MAX_RESPONSE).unwrap().body, b"{}");
+        assert_eq!(receive(&mut &b"HTTP/1.1 200 OK\r\n\r\n{}"[..], Vec::new(), "test", MAX_RESPONSE, &mut |_, _| {}).unwrap().response.body, b"{}");
     }
 
     #[test]
