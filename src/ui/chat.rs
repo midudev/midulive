@@ -28,10 +28,6 @@ const BATCH_GAP: Duration = Duration::from_millis(100);
 /// Mensajes de cada plataforma que reciben las fuentes «Chat»: más de los que caben.
 const FEED_LINES: usize = 50;
 
-/// Cuando este moderador menciona al canal, quiere avisar de algo: su mensaje se
-/// destaca y queda fijado si deja de verse.
-const MODERATOR: &str = "pheralb";
-const MENTION: &str = "@midudev";
 /// Lo que tarda en quitarse solo un aviso fijado, desde que llega.
 pub const ALERT_TIME: Duration = Duration::from_secs(120);
 
@@ -116,6 +112,8 @@ pub struct SuperChat {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
+    /// Se calcula al recibir el mensaje, con la identidad y el rol de esa sesión.
+    pub moderator_alert: bool,
     pub platform: Platform,
     pub id: String,
     /// Login en Twitch, id de canal en YouTube: identifica al autor para borrar sus mensajes.
@@ -134,22 +132,18 @@ pub struct Message {
     pub avatar: Option<String>,
 }
 
-impl Message {
-    /// Aviso del moderador al canal.
-    pub fn is_alert(&self) -> bool {
-        self.name.trim_start_matches('@').eq_ignore_ascii_case(MODERATOR)
-            && self
-                .text
-                .split(|c: char| !(c.is_alphanumeric() || c == '@' || c == '_'))
-                .any(|word| word.eq_ignore_ascii_case(MENTION))
-    }
+pub(super) fn mentions_channel(text: &str, handle: &str) -> bool {
+    let handle = handle.trim_start_matches('@');
+    !handle.is_empty() && text
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '@' | '_' | '-' | '.')))
+        .any(|word| word.strip_prefix('@').is_some_and(|s| s.trim_end_matches('.').eq_ignore_ascii_case(handle)))
 }
 
 /// Imagen de un emoji.
 enum Picture {
     Loading,
     Ready(Arc<Image>, PictureUse),
-    Failed,
+    Failed(std::time::Instant),
 }
 
 #[derive(Default)]
@@ -165,7 +159,7 @@ impl Picture {
     fn bytes(&self) -> Option<Arc<Vec<u8>>> {
         match self {
             Self::Loading => Some(Arc::default()),
-            Self::Failed => None,
+            Self::Failed(_) => None,
             Self::Ready(image, used) => {
                 let mut weak = used.bytes.borrow_mut();
                 if let Some(bytes) = weak.as_ref().and_then(std::sync::Weak::upgrade) {
@@ -218,10 +212,74 @@ pub struct ChatLine {
     pub deleted: bool,
 }
 
+/// Posiciones absolutas dentro del historial. Al expulsar una línea no hay
+/// que desplazar índices ni recorrer la plataforma que lleva tiempo en silencio.
+#[derive(Default)]
+struct FeedIndex {
+    base: usize,
+    twitch: VecDeque<usize>,
+    youtube: VecDeque<usize>,
+    emotes: HashMap<String, usize>,
+}
+
+impl FeedIndex {
+    fn append(&mut self, index: usize, line: &ChatLine) {
+        let Line::Message(m) = &line.line else { return };
+        if line.deleted { return; }
+        for emote in &m.emotes {
+            if let Some(count) = self.emotes.get_mut(&emote.url) {
+                *count += 1;
+            } else {
+                self.emotes.insert(emote.url.clone(), 1);
+            }
+        }
+        if m.super_chat.is_none() && m.text.trim().is_empty() { return; }
+        let positions = match m.platform {
+            Platform::Twitch => &mut self.twitch,
+            Platform::YouTube => &mut self.youtube,
+            _ => return,
+        };
+        positions.push_back(self.base + index);
+    }
+
+    fn discard(&mut self, line: ChatLine) {
+        if let Line::Message(m) = line.line && !line.deleted {
+            for emote in m.emotes {
+                if let Some(n) = self.emotes.get_mut(&emote.url) {
+                    *n -= 1;
+                    if *n == 0 { self.emotes.remove(&emote.url); }
+                }
+            }
+        }
+        self.base += 1;
+        for positions in [&mut self.twitch, &mut self.youtube] {
+            while positions.front().is_some_and(|&n| n < self.base) { positions.pop_front(); }
+        }
+    }
+
+    fn rebuild(&mut self, lines: &VecDeque<ChatLine>) {
+        self.base = 0;
+        self.twitch.clear();
+        self.youtube.clear();
+        self.emotes.clear();
+        for (i, line) in lines.iter().enumerate() { self.append(i, line); }
+    }
+
+    fn recent(&self) -> impl Iterator<Item = usize> + '_ {
+        let mut a = self.twitch.iter().rev().take(FEED_LINES).peekable();
+        let mut b = self.youtube.iter().rev().take(FEED_LINES).peekable();
+        std::iter::from_fn(move || {
+            let index = if a.peek() > b.peek() { a.next() } else { b.next() }?;
+            Some(index - self.base)
+        })
+    }
+}
+
 pub struct Chat {
     main: WeakEntity<MainView>,
     engine: Engine,
     lines: VecDeque<ChatLine>,
+    feed: FeedIndex,
     next_key: u64,
     pub scroller: Entity<MessageScrollerState>,
     /// Línea que se muestra ahora en el directo.
@@ -253,6 +311,7 @@ impl Chat {
             main,
             engine,
             lines: VecDeque::new(),
+            feed: FeedIndex::default(),
             next_key: 1,
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
             on_stream: None,
@@ -313,7 +372,7 @@ impl Chat {
             let key = self.next_key;
             self.next_key += 1;
             if let Line::Message(message) = &line
-                && message.is_alert()
+                && message.moderator_alert
             {
                 self.alerts.push((key, message.clone()));
                 cx.spawn(async move |this, cx| {
@@ -322,7 +381,9 @@ impl Chat {
                 })
                 .detach();
             }
-            self.lines.push_back(ChatLine { key, line, deleted: false });
+            let item = ChatLine { key, line, deleted: false };
+            self.feed.append(self.lines.len(), &item);
+            self.lines.push_back(item);
             added += 1;
         }
         if added == 0 {
@@ -331,8 +392,8 @@ impl Chat {
         // Si entran más de `MAX_LINES` de golpe, parte de los nuevos ya caen por el principio.
         let prev_len = self.lines.len() - added;
         let total_overflow = self.lines.len().saturating_sub(MAX_LINES);
-        for _ in 0..total_overflow {
-            self.lines.pop_front();
+        for line in self.lines.drain(..total_overflow) {
+            self.feed.discard(line);
         }
         let removed_from_prev = total_overflow.min(prev_len);
         let net_added = self.lines.len() - (prev_len - removed_from_prev);
@@ -359,22 +420,18 @@ impl Chat {
             }
             return;
         }
-        let mut left = [(Platform::Twitch, FEED_LINES), (Platform::YouTube, FEED_LINES)];
         let mut messages = Vec::with_capacity(previous.len().min(2 * FEED_LINES) + 1);
-        for line in self.lines.iter().rev().filter(|line| !line.deleted) {
+        let mut cached = previous.iter().rev().peekable();
+        for index in self.feed.recent() {
+            let line = &self.lines[index];
             let Line::Message(message) = &line.line else { continue };
-            let Some((_, quota)) = left.iter_mut().find(|(p, n)| *p == message.platform && *n > 0) else { continue };
-            if message.super_chat.is_none() && message.text.trim().is_empty() {
-                continue;
-            }
-            *quota -= 1;
-            let cached = previous.binary_search_by_key(&line.key, |m| m.content.key).ok()
+            while cached.peek().is_some_and(|m| m.content.key > line.key) { cached.next(); }
+            let reusable = cached.next_if(|m| m.content.key == line.key)
                 .filter(|_| dirty.is_empty() || !message.emotes.iter().any(|e| dirty.contains(&e.url)));
-            messages.push(match cached {
-                Some(index) => previous[index].clone(),
+            messages.push(match reusable {
+                Some(entry) => entry.clone(),
                 None => ChatMessage { platform: message.platform, content: self.highlight(line.key, message).into() },
             });
-            if left.iter().all(|(_, n)| *n == 0) { break; }
         }
         messages.reverse();
         if previous.len() != messages.len() || previous.iter().zip(&messages).any(|(a, b)| !Arc::ptr_eq(&a.content, &b.content)) {
@@ -431,7 +488,7 @@ impl Chat {
                                 None => forget_image(image, cx),
                             }
                         }
-                        if self.lines.iter().any(|l| matches!(&l.line, Line::Message(m) if m.emotes.iter().any(|e| e.url == url))) {
+                        if self.feed.emotes.contains_key(&url) {
                             self.dirty_emotes.insert(url);
                             remeasure = true;
                         }
@@ -462,6 +519,7 @@ impl Chat {
         if changed.iter().any(|(_, key)| Some(*key) == self.on_stream) || self.on_stream_copy.as_ref().is_some_and(&matches) {
             self.hide_on_stream(cx);
         }
+        if !changed.is_empty() { self.feed.rebuild(&self.lines); }
         self.scroller.update(cx, |s, cx| {
             for (ix, _) in changed {
                 s.remeasure_items(ix..ix + 1, cx);
@@ -476,16 +534,21 @@ impl Chat {
         if platform == Platform::Twitch {
             self.clear_twitch_alerts();
         }
+        // El destacado y los avisos pueden sobrevivir a su línea en el historial.
+        if self.on_stream_copy.as_ref().is_some_and(|m| m.platform == platform) {
+            self.hide_on_stream(cx);
+        }
+        let alerts = self.alerts.len();
+        self.alerts.retain(|(_, m)| m.platform != platform);
         let before = self.lines.len();
         self.lines.retain(|line| !matches!(&line.line, Line::Message(m) if m.platform == platform));
         if self.lines.len() != before {
-            self.alerts.retain(|(_, m)| m.platform != platform);
-            if self.on_stream_copy.as_ref().is_some_and(|m| m.platform == platform) {
-                self.hide_on_stream(cx);
-            }
+            self.feed.rebuild(&self.lines);
             let count = self.lines.len();
             self.scroller.update(cx, |s, cx| s.reset(count, cx));
             self.update_feeds();
+        }
+        if self.lines.len() != before || self.alerts.len() != alerts {
             cx.notify();
         }
     }
@@ -496,9 +559,8 @@ impl Chat {
             self.hide_on_stream(cx);
             return;
         }
-        let Some(Line::Message(message)) = self.lines.iter().find(|l| l.key == key && !l.deleted).map(|l| &l.line) else {
-            return;
-        };
+        let Ok(i) = self.lines.binary_search_by_key(&key, |l| l.key) else { return };
+        let ChatLine { line: Line::Message(message), deleted: false, .. } = &self.lines[i] else { return };
         let message = message.clone();
         for emote in &message.emotes {
             self.load_picture(&emote.url, cx);
@@ -540,24 +602,53 @@ impl Chat {
 
     /// Descarga la imagen de un emoji la primera vez que aparece.
     fn load_picture(&mut self, url: &str, cx: &mut Context<Self>) {
-        if self.pictures.contains_key(url) {
-            return;
-        }
+        self.load_picture_with(url, super::twitch::download_image, cx);
+    }
+
+    fn load_picture_with<F: Future<Output = anyhow::Result<Vec<u8>>> + 'static>(
+        &mut self, url: &str, download: impl Fn(String) -> F + 'static, cx: &mut Context<Self>,
+    ) {
+        let retry = match self.pictures.get(url) {
+            Some(Picture::Failed(at)) if cx.background_executor().now() >= *at => {
+                self.cached.retain(|(file, _)| !matches!(file, CachedFile::Emote(key) if key == url));
+                true
+            }
+            Some(_) => return,
+            None => false,
+        };
         self.pictures.insert(url.to_string(), Picture::Loading);
         let url = url.to_string();
         cx.spawn(async move |this, cx| {
-            let file = super::twitch::download_image(url.clone()).await;
+            let mut file = download(url.clone()).await;
+            // Una sola tarea por URL, incluso si llega una ráfaga del mismo emoji.
+            for delay in [2, 8] {
+                let Err(error) = &file else { break };
+                if !crate::http::retry_download(error) { break; }
+                cx.background_executor().timer(Duration::from_secs(delay)).await;
+                let needed = this.update(cx, |chat, _| {
+                    let uses = |_: &str, emotes: &[Emote]| emotes.iter().any(|e| e.url == url);
+                    let needed = chat.feed.emotes.contains_key(&url)
+                        || chat.twitch_alerts.uses(uses)
+                        || chat.on_stream_copy.as_ref().is_some_and(|m| uses(&m.author, &m.emotes))
+                        || chat.alerts.iter().any(|(_, m)| uses(&m.author, &m.emotes));
+                    if !needed { chat.pictures.remove(&url); }
+                    needed
+                });
+                if !matches!(needed, Ok(true)) { return; }
+                file = download(url.clone()).await;
+            }
             this.update(cx, |this, cx| {
                 let picture = file.and_then(|file| {
                     let format = image_format(&file).ok_or_else(|| anyhow::anyhow!("formato desconocido"))?;
                     Ok(Picture::Ready(Arc::new(Image::from_bytes(format, file)), Default::default()))
                 });
                 let picture = picture.unwrap_or_else(|e| {
-                    log::warn!("Emoji del chat: {e:#}");
-                    // Se queda su texto, que ocupa otro ancho.
-                    this.scroller.update(cx, |s, cx| s.remeasure(cx));
-                    Picture::Failed
+                    log::warn!("Emoji del chat: {}", crate::logging::remote_error(&e));
+                    Picture::Failed(cx.background_executor().now() + Duration::from_secs(60))
                 });
+                if retry || matches!(picture, Picture::Failed(_)) {
+                    this.scroller.update(cx, |s, cx| s.remeasure(cx));
+                }
                 let bytes = match &picture { Picture::Ready(image, _) => image.bytes.len(), _ => 0 };
                 this.pictures.insert(url.clone(), picture);
                 this.cache_file(CachedFile::Emote(url.clone()), bytes, cx);
@@ -613,7 +704,7 @@ impl Chat {
                 }
                 Err(e) => {
                     this.update(cx, |this, _| this.loading_avatars.remove(&author)).ok();
-                    log::warn!("Avatar del chat: {e:#}");
+                    log::warn!("Avatar del chat: {}", crate::logging::remote_error(&e));
                 }
             }
         })
@@ -848,7 +939,7 @@ fn rich_text(chat: &Chat, name: Option<Div>, pieces: Vec<(Piece<'_>, bool)>, act
                     img(image.clone()).size(emote_size).object_fit(ObjectFit::Contain).into_any_element()
                 }
                 Some(Picture::Loading) => div().size(emote_size).into_any_element(),
-                Some(Picture::Failed) | None => word(code).into_any_element(),
+                Some(Picture::Failed(_)) | None => word(code).into_any_element(),
             },
         };
         div().max_w_full().when(space, |d| d.mr(space_width)).child(el)
@@ -900,7 +991,7 @@ pub fn chat_line(chat: &Chat, line: &ChatLine, twitch: &Twitch, handle: WeakEnti
     let paid = message.super_chat.as_ref().filter(|_| !line.deleted);
     // Los avisos del moderador y los mensajes especiales van sobre un fondo de su color.
     let tint: Option<Hsla> = match label {
-        _ if !line.deleted && message.is_alert() => Some(palette::warn()),
+        _ if !line.deleted && message.moderator_alert => Some(palette::warn()),
         label => label.map(|label| rgb(label.color).into()),
     };
     let key = line.key;
@@ -1035,6 +1126,7 @@ mod tests {
 
     fn message(badges: Vec<Badge>, color: Option<u32>) -> Message {
         Message {
+            moderator_alert: false,
             platform: Platform::YouTube,
             id: "1".into(),
             author: "UC1".into(),
@@ -1048,6 +1140,31 @@ mod tests {
             emotes: Vec::new(),
             avatar: None,
         }
+    }
+
+    #[gpui_kit::test]
+    fn youtube_logout_clears_a_highlight_evicted_from_history(cx: &mut TestAppContext) {
+        let (_, main) = crate::ui::ui_tests::open(cx);
+        let (chat, youtube) = main.read_with(cx, |m, _| (m.chat.clone(), m.youtube.clone()));
+        chat.update(cx, |chat, cx| {
+            let mut alert = message(Vec::new(), None);
+            alert.moderator_alert = true;
+            alert.text = "@canal".into();
+            chat.push(Line::Message(alert), cx);
+            chat.toggle_on_stream(chat.lines.back().unwrap().key, cx);
+            chat.push_batch((0..MAX_LINES).map(|_| Line::Notice(String::new())), cx);
+            chat.remove_platform(Platform::Twitch, cx);
+            assert_eq!(chat.alerts.len(), 1);
+        });
+        assert!(main.read_with(cx, |m, _| m.chat_highlight.is_some()));
+        youtube.update(cx, |yt, cx| yt.logout(cx));
+        chat.read_with(cx, |chat, _| {
+            assert!(chat.alerts.is_empty());
+            assert!(chat.on_stream.is_none() && chat.on_stream_copy.is_none());
+            assert_eq!(chat.lines.len(), MAX_LINES);
+        });
+        assert!(main.read_with(cx, |m, _| m.chat_highlight.is_none()));
+        main.update(cx, |m, _| m.engine.shutdown());
     }
 
     #[gpui_kit::test]
@@ -1141,6 +1258,108 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn temporary_emote_failure_retries_once_for_all_messages(cx: &mut TestAppContext) {
+        let (_, main) = crate::ui::ui_tests::open(cx);
+        let chat = main.read_with(cx, |m, _| m.chat.clone());
+        let attempts = std::rc::Rc::new(std::cell::Cell::new(0));
+        chat.update(cx, |chat, cx| {
+            let count = attempts.clone();
+            chat.load_picture_with("test", move |_| {
+                count.set(count.get() + 1);
+                let n = count.get();
+                async move {
+                    if n == 1 { anyhow::bail!("temporal"); }
+                    Ok(include_bytes!("../../resources/platforms/twitch.png").to_vec())
+                }
+            }, cx);
+            let mut msg = message(Vec::new(), None);
+            msg.emotes.push(Emote { range: 0..4, url: "test".into() });
+            chat.push_batch((0..100).map(|_| Line::Message(msg.clone())), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(attempts.get(), 1);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(attempts.get(), 2);
+        chat.read_with(cx, |chat, _| {
+            assert!(matches!(chat.pictures.get("test"), Some(Picture::Ready(..))));
+            assert_eq!(chat.cached.len(), 1);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn failed_emote_cools_down_then_reloads_without_duplicate_cache_entries(cx: &mut TestAppContext) {
+        let (_, main) = crate::ui::ui_tests::open(cx);
+        let chat = main.read_with(cx, |m, _| m.chat.clone());
+        chat.update(cx, |chat, cx| {
+            let retry_at = cx.background_executor().now() + Duration::from_secs(60);
+            chat.pictures.insert("test".into(), Picture::Failed(retry_at));
+            chat.cache_file(CachedFile::Emote("test".into()), 0, cx);
+            chat.load_picture_with("test", |_| async { panic!("premature retry") }, cx);
+            assert!(matches!(chat.pictures["test"], Picture::Failed(_)));
+        });
+        cx.executor().advance_clock(Duration::from_secs(61));
+        chat.update(cx, |chat, cx| {
+            chat.load_picture_with("test", |_| async {
+                Ok(include_bytes!("../../resources/platforms/twitch.png").to_vec())
+            }, cx);
+        });
+        cx.run_until_parked();
+        chat.read_with(cx, |chat, _| {
+            assert!(matches!(chat.pictures["test"], Picture::Ready(..)));
+            assert_eq!(chat.cached.len(), 1);
+            assert!(chat.cached_bytes > 0);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn removed_messages_cancel_pending_emote_retries(cx: &mut TestAppContext) {
+        let (_, main) = crate::ui::ui_tests::open(cx);
+        let chat = main.read_with(cx, |m, _| m.chat.clone());
+        chat.update(cx, |chat, cx| {
+            chat.load_picture_with("old", |_| async { anyhow::bail!("temporal") }, cx);
+            let mut msg = message(Vec::new(), None);
+            msg.emotes.push(Emote { range: 0..4, url: "old".into() });
+            chat.push(Line::Message(msg), cx);
+        });
+        cx.run_until_parked();
+        chat.update(cx, |chat, cx| {
+            chat.push_batch((0..MAX_LINES).map(|_| Line::Notice(String::new())), cx);
+            assert!(chat.feed.emotes.is_empty());
+        });
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        chat.read_with(cx, |chat, _| assert!(!chat.pictures.contains_key("old")));
+    }
+
+    #[gpui_kit::test]
+    fn mixed_feed_stays_ordered_after_overflow_deletion_and_logout(cx: &mut TestAppContext) {
+        let (_, main) = crate::ui::ui_tests::open(cx);
+        let chat = main.read_with(cx, |m, _| m.chat.clone());
+        main.update(cx, |m, cx| m.add_source("Chat".into(), crate::config::SourceKind::ChatFeed(Default::default()), cx));
+        chat.update(cx, |chat, cx| {
+            chat.push_batch((0..700).map(|i| {
+                let mut m = message(Vec::new(), None);
+                m.id = i.to_string();
+                if i % 7 == 0 { m.platform = Platform::Twitch; }
+                Line::Message(m)
+            }), cx);
+            let messages = chat.engine.chat_messages();
+            assert_eq!(messages.len(), 2 * FEED_LINES);
+            assert!(messages.windows(2).all(|pair| pair[0].content.key < pair[1].content.key));
+            chat.mark_deleted(|m| m.id == "693", cx);
+            let messages = chat.engine.chat_messages();
+            assert_eq!(messages.len(), 2 * FEED_LINES);
+            assert!(!messages.iter().any(|m| m.content.key == 694));
+            chat.remove_platform(Platform::YouTube, cx);
+            chat.push(Line::Message(message(Vec::new(), None)), cx);
+            let messages = chat.engine.chat_messages();
+            assert_eq!(messages.len(), FEED_LINES + 1);
+            assert_eq!(messages.last().unwrap().content.key, 701);
+        });
+    }
+
+    #[gpui_kit::test]
     fn chat_cache_limits_files_and_bytes_while_protecting_the_highlight(cx: &mut TestAppContext) {
         let (_, main) = crate::ui::ui_tests::open(cx);
         let chat = main.read_with(cx, |m, _| m.chat.clone());
@@ -1152,7 +1371,7 @@ mod tests {
             chat.cache_file(CachedFile::Avatar(author.clone()), 1, cx);
             for i in 0..10000 {
                 let key = i.to_string();
-                chat.pictures.insert(key.clone(), Picture::Failed);
+                chat.pictures.insert(key.clone(), Picture::Failed(std::time::Instant::now()));
                 chat.cache_file(CachedFile::Emote(key), 0, cx);
             }
             assert_eq!(chat.cached.len(), IMAGE_COUNT);
@@ -1272,15 +1491,13 @@ mod tests {
     }
 
     #[test]
-    fn alerts_are_mentions_from_the_moderator() {
-        let alert = |name: &str, text: &str| {
-            Message { name: name.into(), text: text.into(), ..message(vec![], None) }.is_alert()
-        };
-        assert!(alert("pheralb", "@midudev no se te oye"));
-        assert!(alert("@Pheralb", "oye, @MiduDev: el micro"));
-        assert!(!alert("pheralb", "hola midudev"));
-        assert!(!alert("pheralb", "mirad @midudev_fan"));
-        assert!(!alert("otro", "@midudev hola"));
+    fn mentions_match_only_the_connected_handle() {
+        assert!(mentions_channel("oye, @Canal: el micro", "canal"));
+        assert!(mentions_channel("@canal.", "@canal"));
+        for text in ["hola canal", "@canal_fan", "@canal.otro", "@canal-otro", "ana@canal", "@otro"] {
+            assert!(!mentions_channel(text, "canal"));
+        }
+        assert!(!mentions_channel("@", ""));
     }
 
     #[test]

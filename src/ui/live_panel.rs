@@ -285,7 +285,7 @@ impl LivePanel {
                 }
                 this.searching = false;
                 this.results = result.unwrap_or_else(|e| {
-                    log::warn!("Búsqueda de categorías: {e:#}");
+                    log::warn!("Búsqueda de categorías: {}", crate::logging::remote_error(&e));
                     Vec::new()
                 });
                 cx.notify();
@@ -955,6 +955,7 @@ mod tests {
         });
         config.youtube = Some(YouTubeAccount {
             channel_id: "UC1".into(),
+            handle: "@midudev".into(),
             title: "midudev".into(),
             access_token: "a".into(),
             refresh_token: "r".into(),
@@ -1050,6 +1051,7 @@ mod tests {
         twitch.update(cx, |t, cx| t.fake_session(cx));
         let notice = |cx: &mut TestAppContext, login: &str, kind: NoticeKind, text: &str| {
             let message = ChatMessage {
+                moderator: None,
                 id: format!("{login}-{text}"),
                 login: login.into(),
                 display_name: login.into(),
@@ -1111,11 +1113,20 @@ mod tests {
         cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
         let mut cx = VisualTestContext::from_window(handle, cx);
         let alert = |cx: &mut VisualTestContext| {
-            chat.update(cx, |c, cx| {
-                let Line::Message(message) = &c.lines()[0].line else { unreachable!() };
-                let message = chat::Message { name: "pheralb".into(), text: "@midudev no se te oye".into(), ..message.clone() };
-                c.push(Line::Message(message), cx);
-            });
+            use crate::twitch::chat::{ChatEvent, ChatMessage};
+            let message = ChatMessage {
+                moderator: Some((42, 1)),
+                id: "aviso".into(),
+                login: "mod".into(),
+                display_name: "Mod".into(),
+                color: None,
+                text: "@midudev no se te oye".into(),
+                action: false,
+                badges: Vec::new(),
+                emotes: Vec::new(),
+                notice: None,
+            };
+            twitch.update(cx, |t, cx| t.on_chat_event(ChatEvent::Message(message), cx));
             cx.run_until_parked();
         };
         let fill = |cx: &mut VisualTestContext| {
