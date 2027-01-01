@@ -266,6 +266,7 @@ impl Studio {
         if self.active.borrow().is_some() {
             return;
         }
+        let standalone = !s.recording_or_live();
         let publish = !s.destinations.is_empty();
         let (updates, status) = crossbeam_channel::bounded::<Status>(1);
         let (sender, receiver) = crossbeam_channel::bounded(1);
@@ -311,6 +312,7 @@ impl Studio {
         self.set_status(tr("Preparando la captura…", "Starting capture…"));
         let this = self.clone();
         let mut preview: Option<Preview> = None;
+        let mut displayed = None;
         let mut paused = false;
         glib::timeout_add_local(Duration::from_millis(50), move || {
             if worker.as_ref().is_some_and(|thread| thread.is_finished()) {
@@ -346,10 +348,15 @@ impl Studio {
                 }
                 if !hidden
                     && let Some(sample) = preview.sink.try_pull_sample(gst::ClockTime::ZERO)
-                    && let Some(texture) = preview_texture(sample)
+                    && let Some(frame) = PreviewFrame::read(sample)
+                    && (!standalone || displayed.as_ref() != Some(&frame))
                 {
+                    // Skip duplicate uploads for a standalone preview. Avoid
+                    // the pixel comparison during recording and streaming.
+                    let texture = frame.texture();
                     this.picture.set_paintable(Some(&texture));
                     this.prompt.set_visible(false);
+                    displayed = standalone.then_some(frame);
                 }
             }
             glib::ControlFlow::Continue
@@ -375,29 +382,55 @@ impl Studio {
 
 // Hold the small GStreamer buffer alive through GBytes. GTK never maps a
 // full-resolution capture, and the media worker does not wait for the UI.
-fn preview_texture(sample: gst::Sample) -> Option<gdk::MemoryTexture> {
-    let info = gst_video::VideoInfo::from_caps(sample.caps()?).ok()?;
-    if (info.width(), info.height(), info.format()) != (640, 360, gst_video::VideoFormat::Rgba) {
-        return None;
+#[derive(PartialEq, Eq)]
+struct PreviewFrame {
+    stride: usize,
+    bytes: glib::Bytes,
+}
+
+impl PreviewFrame {
+    fn read(sample: gst::Sample) -> Option<Self> {
+        let info = gst_video::VideoInfo::from_caps(sample.caps()?).ok()?;
+        if (info.width(), info.height(), info.format()) != (640, 360, gst_video::VideoFormat::Rgba) {
+            return None;
+        }
+        let buffer = sample.buffer_owned()?;
+        let (offset, stride) = if let Some(meta) = buffer.meta::<gst_video::VideoMeta>() {
+            (*meta.offset().first()?, *meta.stride().first()?)
+        } else {
+            (info.offset()[0], info.stride()[0])
+        };
+        let stride: usize = stride.try_into().ok()?;
+        if offset != 0 || stride < 640 * 4 || buffer.size() < stride.checked_mul(360)? {
+            return None;
+        }
+        let bytes = glib::Bytes::from_owned(buffer.into_mapped_buffer_readable().ok()?);
+        Some(Self { stride, bytes })
     }
-    let buffer = sample.buffer_owned()?;
-    let (offset, stride) = if let Some(meta) = buffer.meta::<gst_video::VideoMeta>() {
-        (*meta.offset().first()?, *meta.stride().first()?)
-    } else {
-        (info.offset()[0], info.stride()[0])
+
+    fn texture(&self) -> gdk::MemoryTexture {
+        gdk::MemoryTexture::new(640, 360, gdk::MemoryFormat::R8g8b8a8, &self.bytes, self.stride)
+    }
+}
+
+#[test]
+fn unchanged_preview_is_skipped_but_the_last_pixel_still_matters() -> Result<()> {
+    gst::init()?;
+    let caps = gst_video::VideoInfo::builder(gst_video::VideoFormat::Rgba, 640, 360)
+        .build()?
+        .to_caps()?;
+    let frame = |length, value| {
+        let mut pixels = vec![0u8; length];
+        pixels[length - 4] = value;
+        let buffer = gst::Buffer::from_mut_slice(pixels);
+        PreviewFrame::read(gst::Sample::builder().caps(&caps).buffer(&buffer).build())
     };
-    let stride: usize = stride.try_into().ok()?;
-    if offset != 0 || stride < 640 * 4 || buffer.size() < stride.checked_mul(360)? {
-        return None;
-    }
-    let bytes = glib::Bytes::from_owned(buffer.into_mapped_buffer_readable().ok()?);
-    Some(gdk::MemoryTexture::new(
-        640,
-        360,
-        gdk::MemoryFormat::R8g8b8a8,
-        &bytes,
-        stride,
-    ))
+    const SIZE: usize = 640 * 360 * 4;
+    let first = frame(SIZE, 0).unwrap();
+    assert!(first == frame(SIZE, 0).unwrap());
+    assert!(first != frame(SIZE, 1).unwrap());
+    assert!(frame(SIZE - 1, 0).is_none());
+    Ok(())
 }
 
 fn studio(app: &gtk::Application) -> Rc<Studio> {
