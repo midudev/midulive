@@ -18,6 +18,8 @@ case $machine in
 esac
 # A hyphen starts the package revision, and ~ sorts an alpha before its release.
 plain=${version/-/\~}
+# GitHub changes ~ in the name of a file, and SHA256SUMS would not find it.
+named=${version/-/.}
 out="$target/package"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -45,13 +47,13 @@ Description: Stream and record your screen, camera and microphone
  images and text in scenes, mix your microphone with the system sound, and
  stream to up to three destinations while you record. This is an alpha.
 CONTROL
-dpkg-deb --root-owner-group --build "$root" "$out/midulive_${plain}_$deb.deb" >/dev/null
+dpkg-deb --root-owner-group --build "$root" "$out/midulive_${named}_$deb.deb" >/dev/null
 
 if command -v rpmbuild >/dev/null; then
   packaging/install.sh "$binary" "$work/rpm-root"
   rpmbuild --quiet -bb --target "$machine" \
     --define "_topdir $work/rpm" --define "_rpmdir $out" \
-    --define "_rpmfilename %{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm" \
+    --define "_rpmfilename %{NAME}-$named-%{RELEASE}.%{ARCH}.rpm" \
     --define "_sharedstatedir /var/lib" --define "source_date_epoch_from_changelog 0" \
     --define "app_version $plain" --define "app_release 1" \
     --define "app_root $work/rpm-root" packaging/midulive.spec
@@ -66,5 +68,5 @@ echo "https://github.com/midudev/midulive/tree/$commit" > "$work/$name/SOURCE.tx
 tar -C "$work" --owner=0 --group=0 --sort=name --mtime="@$SOURCE_DATE_EPOCH" -czf "$out/$name.tar.gz" "$name"
 
 cd "$out"
-sha256sum -- *"$plain"*.deb *"$plain"*.rpm "$name.tar.gz" 2>/dev/null > SHA256SUMS || true
+sha256sum -- *"$named"*.deb *"$named"*.rpm "$name.tar.gz" 2>/dev/null > SHA256SUMS || true
 cat SHA256SUMS

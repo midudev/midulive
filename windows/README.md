@@ -1,10 +1,10 @@
 # Midulive for Windows 11 x64 · BETA
 
-[Español](#español) · [Download the beta](https://github.com/midudev/midulive/releases/tag/windows-v0.7.0-beta.1) · [Report a problem](https://github.com/midudev/midulive/issues)
+[Español](#español) · [Download the beta](https://github.com/midudev/midulive/releases/tag/windows-v0.7.0-beta.2) · [Report a problem](https://github.com/midudev/midulive/issues)
 
 > **Early beta.** Test your own computer before a live show. GPU drivers, webcams, audio devices and sustained 1080p60 still need testing on physical Windows machines. The executable is unsigned. Windows may show a SmartScreen warning. Use the official GitHub release and compare the SHA-256 against its companion file.
 
-The published beta.1 has no updater and predates the changes described here. To try them before the next beta, choose **windows-beta-package** from a successful [Windows test run](https://github.com/midudev/midulive/actions/workflows/windows.yml). Packages from other branches include `-test-` and the short commit ID in the name, with a link to the exact source in `SOURCE.txt`. They expire after seven days.
+To try changes before the next beta, choose **windows-beta-package** from a successful [Windows test run](https://github.com/midudev/midulive/actions/workflows/windows.yml). Packages from other branches include `-test-` and the short commit ID in the name, with a link to the exact source in `SOURCE.txt`. They expire after seven days.
 
 ## First recording
 
@@ -20,7 +20,7 @@ The encoder uses Media Foundation H.264 and 48 kHz stereo AAC. **GPU** or **CPU*
 
 ### Updates
 
-From beta.2, Midulive looks for a new version when it opens and every six hours. A button appears at the top when there is one. It downloads the package from the GitHub releases of this project, checks its SHA-256 and asks before restarting. It never installs anything during a recording or a stream. If the app is in a folder that you cannot write to, the button opens the download page instead. Set `MIDULIVE_NO_UPDATE_CHECK=1` to turn the check off.
+Midulive looks for a new version when it opens and every six hours. A button appears at the top when there is one. It downloads the package from the GitHub releases of this project, checks its SHA-256 and asks before restarting. It never installs anything during a recording or a stream. If the app is in a folder that you cannot write to, the button opens the download page instead. Set `MIDULIVE_NO_UPDATE_CHECK=1` to turn the check off.
 
 ### Log
 
@@ -64,10 +64,10 @@ Win32 owns the native controls and DXGI preview. Windows Graphics Capture feeds 
 
 ### Compare two builds
 
-Extract the original beta to a separate directory. Run these commands from `windows` after building the release executable.
+Extract the build to compare with to a separate directory. Run these commands from `windows` after building the release executable.
 
 ```powershell
-./benchmark.ps1 -Baseline C:\Midulive-beta1\Midulive.exe
+./benchmark.ps1 -Baseline C:\Midulive-before\Midulive.exe
 cargo test --locked --release -- --ignored benchmark_camera_overlay --nocapture
 ```
 
@@ -75,7 +75,7 @@ The script alternates the order of five pairs of ten-second CPU encoder diagnost
 
 ## Español
 
-La beta.1 publicada no se actualiza sola y es anterior a los cambios que se describen aquí. Para probarlos antes de la próxima beta, descarga **windows-beta-package** de una [ejecución correcta](https://github.com/midudev/midulive/actions/workflows/windows.yml). Los paquetes de otras ramas llevan `-test-` y el identificador del commit en el nombre, con el enlace al código en `SOURCE.txt`. Caducan a los siete días. El apartado *Compare two builds* explica cómo comparar dos ejecutables en el mismo equipo.
+[Descarga la beta](https://github.com/midudev/midulive/releases/tag/windows-v0.7.0-beta.2) desde GitHub. Para probar cambios antes de la próxima, usa **windows-beta-package** de una [ejecución correcta](https://github.com/midudev/midulive/actions/workflows/windows.yml). Los paquetes de otras ramas llevan `-test-` y el identificador del commit en el nombre, con el enlace al código en `SOURCE.txt`. Caducan a los siete días. El apartado *Compare two builds* explica cómo comparar dos ejecutables en el mismo equipo.
 
 **Beta inicial para Windows 11 x64.** El ejecutable no está firmado y Windows puede mostrar un aviso de SmartScreen. Descarga el ZIP oficial de GitHub, comprueba el SHA-256 y extrae el contenido. Windows 11 N necesita el paquete de características multimedia. Prueba tu equipo antes del directo.
 
@@ -86,7 +86,7 @@ La beta.1 publicada no se actualiza sola y es anterior a los cambios que se desc
 5. Si hay saltos, prueba **720p a 30 fps**. Si falla el codificador de la GPU durante una emisión o una grabación, Midulive sigue con la CPU y te avisa. Si se repite, activa **Forzar CPU**. Para medir 1080p60, ejecuta el comando de PowerShell de la sección *Performance test*. El vídeo sintético y el informe quedan en Vídeos → Midulive → Diagnostics. El informe indica el adaptador, el codificador, el motivo si se usó la CPU y cuántos de los 600 fotogramas se codificaron. La prueba no incluye captura ni red.
 6. Si se cierra la ventana capturada o se desconecta la cámara, la emisión y la grabación siguen con lo demás. Sólo se desbloquea ese selector, para que elijas otra fuente. El micrófono y el audio del sistema siguen al dispositivo predeterminado de Windows.
 
-**Actualizaciones.** Desde la beta.2, Midulive busca versiones nuevas al abrirse y cada seis horas. Cuando hay una, aparece un botón arriba. Descarga el paquete de las releases de GitHub de este proyecto, comprueba su SHA-256 y pregunta antes de reiniciar. Nunca instala nada durante una emisión o una grabación. Si no puedes escribir en la carpeta de la app, el botón abre la página de descarga. Con `MIDULIVE_NO_UPDATE_CHECK=1` no busca nada.
+**Actualizaciones.** Midulive busca versiones nuevas al abrirse y cada seis horas. Cuando hay una, aparece un botón arriba. Descarga el paquete de las releases de GitHub de este proyecto, comprueba su SHA-256 y pregunta antes de reiniciar. Nunca instala nada durante una emisión o una grabación. Si no puedes escribir en la carpeta de la app, el botón abre la página de descarga. Con `MIDULIVE_NO_UPDATE_CHECK=1` no busca nada.
 
 **Registro.** Los errores y el motivo de un cierre inesperado quedan en `%LOCALAPPDATA%\Midulive\midulive.log`. Adjúntalo al informar de un problema. No contiene claves.
 

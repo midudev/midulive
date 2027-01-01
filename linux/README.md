@@ -1,19 +1,19 @@
 # Midulive for Linux · ALPHA
 
-[Español](#español) · [Test builds](https://github.com/midudev/midulive/actions/workflows/linux.yml?query=branch%3Amain)
+[Español](#español) · [Download the alpha](https://github.com/midudev/midulive/releases/tag/linux-v0.7.0-alpha.1) · [Report a problem](https://github.com/midudev/midulive/issues)
 
 A native GTK 4 studio with a command-line mode. It uses GStreamer and the same Rust RTMP, FLV and MP4 code as the other platforms. The separate Cargo workspace leaves the Mac and Windows build graphs independent.
 
 ## Install
 
-The **linux-x64-alpha-test** artifact of a successful run has packages for x86-64. GitHub retains it for seven days. They are unsigned: run `sha256sum -c SHA256SUMS` first.
+The [release](https://github.com/midudev/midulive/releases/tag/linux-v0.7.0-alpha.1) has packages for x86-64. They are unsigned: download `SHA256SUMS` too and run `sha256sum --ignore-missing -c SHA256SUMS` first. To try later changes, a successful [test run](https://github.com/midudev/midulive/actions/workflows/linux.yml?query=branch%3Amain) keeps its packages in **linux-x64-alpha-test** for seven days.
 
 | Distribution | Install |
 | --- | --- |
 | Debian 12, Ubuntu 24.04 or later, and derivatives | `sudo apt install ./midulive_*_amd64.deb` |
 | Fedora 43 or later | `sudo dnf install ./midulive-*.x86_64.rpm` |
 | openSUSE Leap 16 or Tumbleweed | `sudo zypper install --allow-unsigned-rpm ./midulive-*.x86_64.rpm` |
-| Arch, Omarchy and derivatives | `makepkg -si` with [this PKGBUILD](packaging/PKGBUILD) once its tag is published. Until then, use the `.tar.gz` |
+| Arch, Omarchy and derivatives | `makepkg -si` with [this PKGBUILD](packaging/PKGBUILD) |
 | Others with glibc 2.34, GTK 4.8 and GStreamer 1.22 or later | Extract the `.tar.gz`, install the GStreamer plugins and run `./midulive` |
 
 - **Encoding.** NVIDIA (NVENC) and AMD or Intel (VA-API) are used when they work, and the CPU otherwise. Arch needs `gst-plugin-va` for VA-API. Fedora and openSUSE ship OpenH264 for the CPU. In Fedora, `gstreamer1-plugins-ugly` from RPM Fusion adds x264, with better quality at the same bitrate.
@@ -71,12 +71,12 @@ Run `target/release/midulive` to open the studio. `./package.sh` turns that bina
 
 ## Español
 
-**Versión alfa para Linux.** El artefacto **linux-x64-alpha-test** de una ejecución correcta trae los paquetes para x86-64 y caduca a los siete días. No están firmados: comprueba antes `sha256sum -c SHA256SUMS`.
+**Versión alfa para Linux.** La [release](https://github.com/midudev/midulive/releases/tag/linux-v0.7.0-alpha.1) trae los paquetes para x86-64. No están firmados: descarga también `SHA256SUMS` y comprueba antes `sha256sum --ignore-missing -c SHA256SUMS`. Para probar cambios posteriores, una [ejecución correcta](https://github.com/midudev/midulive/actions/workflows/linux.yml?query=branch%3Amain) guarda sus paquetes en **linux-x64-alpha-test** durante siete días.
 
 - **Debian 12, Ubuntu 24.04 o posterior, y derivadas:** `sudo apt install ./midulive_*_amd64.deb`
 - **Fedora 43 o posterior:** `sudo dnf install ./midulive-*.x86_64.rpm`. Trae OpenH264. Con `gstreamer1-plugins-ugly`, de RPM Fusion, se usa x264, que da más calidad con el mismo bitrate.
 - **openSUSE Leap 16 o Tumbleweed:** `sudo zypper install --allow-unsigned-rpm ./midulive-*.x86_64.rpm`
-- **Arch, Omarchy y derivadas:** `makepkg -si` con [este PKGBUILD](packaging/PKGBUILD) cuando se publique su etiqueta. Hasta entonces, usa el `.tar.gz`. Para codificar con AMD o Intel, instala `gst-plugin-va`.
+- **Arch, Omarchy y derivadas:** `makepkg -si` con [este PKGBUILD](packaging/PKGBUILD). Para codificar con AMD o Intel, instala `gst-plugin-va`.
 - **Otras con glibc 2.34, GTK 4.8 y GStreamer 1.22 o posterior:** extrae el `.tar.gz`, instala los complementos de GStreamer y ejecuta `./midulive`.
 
 Para capturar la pantalla hace falta el portal de tu escritorio (`xdg-desktop-portal-gnome`, `-kde`, `-hyprland` o `-wlr`). Para recordar las claves, un llavero como GNOME Keyring o KWallet.

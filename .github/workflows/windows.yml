@@ -59,8 +59,6 @@ jobs:
           MIDULIVE_TEST_MP4: test-output.mp4
       - run: cargo test --locked --release -- --ignored day_long_recording_writes_full_index_in_blocks
       - run: cargo test --locked --release -- --ignored repeated_recordings_release_windows_handles --nocapture
-      - run: cargo test --locked --release -- --ignored benchmark_camera_overlay --nocapture
-        if: github.event_name == 'push' && github.ref == 'refs/heads/perf-native'
       - run: cargo build --locked --release
       - run: ./smoke.ps1
       - name: Capture the display, leaving the process each time
@@ -106,20 +104,5 @@ jobs:
         with:
           name: windows-beta-package
           path: windows/target/package/*
-          if-no-files-found: error
-          retention-days: 7
-      - name: Compare release and candidate on the same machine
-        if: github.event_name == 'push' && github.ref == 'refs/heads/perf-native' && github.repository == 'midudev/midulive'
-        run: |
-          $url = 'https://github.com/midudev/midulive/releases/download/windows-v0.7.0-beta.1/Midulive-0.7.0-beta.1-windows-x64.zip'
-          Invoke-WebRequest $url -OutFile target/base.zip
-          if ((Get-FileHash target/base.zip).Hash -ne 'aca8f930071086291436be0663d9ee3c5c1f267687d87a86bdec78aa3ad07a33') { throw 'Unexpected reference package' }
-          Expand-Archive target/base.zip target/base
-          ./benchmark.ps1 -Baseline (Resolve-Path target/base/Midulive.exe)
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        if: github.event_name == 'push' && github.ref == 'refs/heads/perf-native' && github.repository == 'midudev/midulive'
-        with:
-          name: windows-paired
-          path: windows/target/paired.json
           if-no-files-found: error
           retention-days: 7

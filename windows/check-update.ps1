@@ -24,6 +24,8 @@ $dir = Join-Path ([IO.Path]::GetTempPath()) "midulive-update-$PID"
 New-Item -ItemType Directory $dir | Out-Null
 $exe = Join-Path $dir 'Midulive.exe'
 Copy-Item -LiteralPath "$PSScriptRoot\target\release\Midulive.exe" -Destination $exe
+# The published version can be this same build. Windows ignores what follows a program.
+[IO.File]::AppendAllText($exe, 'rehearsal')
 $before = (Get-FileHash $exe).Hash
 $running = { Get-Process Midulive -ErrorAction SilentlyContinue | Where-Object Path -eq $exe }
 $env:MIDULIVE_UPDATE_FROM = '0.0.1-beta.1'

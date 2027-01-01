@@ -32,7 +32,7 @@ In the [597d94b run](https://github.com/midudev/midulive/actions/runs/5309717210
 
 The same run isolates rendering work. Updating just the moving camera over a static desktop took 289 ms versus 931.5 ms for a full redraw and conversion (median of four 120-frame runs). The separate 720p test encoded 120 frames with two conversions for two distinct canvases. The D3D11 pool test verified all 120 BGRA and 120 NV12 surfaces after simulated reuse. These checks cover WARP. Physical GPU encoding and driver scheduling still need validation.
 
-To repeat the comparison, follow [the Windows instructions](../windows/README.md#compare-two-builds) with both executables on the same machine. The workflow verifies the reference ZIP by SHA-256. The `windows-paired` artifact contains the observations in JSON.
+To repeat the comparison, follow [the Windows instructions](../windows/README.md#compare-two-builds) with both executables on the same machine. The script writes the observations in `windows/target/paired.json`.
 
 ## Linux x64
 

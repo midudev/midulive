@@ -100,13 +100,13 @@ fn kind(exe: &Path) -> Kind {
 /// The names that package.sh gives to the packages.
 fn file_name(kind: Kind, version: &Version) -> String {
     let machine = std::env::consts::ARCH;
-    let plain = version.to_string().replacen('-', "~", 1);
+    let named = version.to_string().replacen('-', ".", 1);
     match kind {
         Kind::Deb => {
             let machine = if machine == "aarch64" { "arm64" } else { "amd64" };
-            format!("midulive_{plain}_{machine}.deb")
+            format!("midulive_{named}_{machine}.deb")
         }
-        Kind::Rpm => format!("midulive-{plain}-1.{machine}.rpm"),
+        Kind::Rpm => format!("midulive-{named}-1.{machine}.rpm"),
         Kind::Folder | Kind::Manual => format!("midulive-{version}-{machine}.tar.gz"),
     }
 }
@@ -289,11 +289,11 @@ mod tests {
         let deb = if machine == "aarch64" { "arm64" } else { "amd64" };
         assert_eq!(
             file_name(Kind::Deb, &version),
-            format!("midulive_0.7.0~alpha.2_{deb}.deb")
+            format!("midulive_0.7.0.alpha.2_{deb}.deb")
         );
         assert_eq!(
             file_name(Kind::Rpm, &version),
-            format!("midulive-0.7.0~alpha.2-1.{machine}.rpm")
+            format!("midulive-0.7.0.alpha.2-1.{machine}.rpm")
         );
         assert_eq!(
             file_name(Kind::Folder, &version),
