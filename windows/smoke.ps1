@@ -53,3 +53,21 @@ try {
 } finally {
     if (-not $app.HasExited) { $app.Kill() }
 }
+
+# Run the shipping executable's diagnostic on the hosted runner. Actual FPS
+# depends on hardware. Check that the encoder yielded frames and the MP4 closed.
+if ($env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+    $test = Start-Process -FilePath "$PSScriptRoot\target\release\Midulive.exe" -ArgumentList '--selftest' -PassThru
+    if (-not $test.WaitForExit(60000)) {
+        $test.Kill()
+        throw 'Diagnostic timed out'
+    }
+    if ($test.ExitCode -ne 0) { throw "Diagnostic exited with code $($test.ExitCode)" }
+    $folder = Join-Path ([Environment]::GetFolderPath('MyVideos')) 'Midulive\Diagnostics'
+    $report = Get-ChildItem -LiteralPath $folder -Filter '*.txt' | Sort-Object LastWriteTime | Select-Object -Last 1
+    $log = Get-Content -LiteralPath $report.FullName -Raw
+    Write-Output $log
+    if ($log -notmatch 'Encoded: [1-9][0-9]*/600' -or $log -notmatch 'Recording packets dropped: 0') {
+        throw 'Diagnostic recording failed'
+    }
+}

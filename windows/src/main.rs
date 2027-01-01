@@ -17,6 +17,7 @@ mod mf;
 use engine::session;
 mod controls;
 mod credentials;
+mod selftest;
 mod sound;
 mod studio;
 #[cfg(test)]
@@ -26,6 +27,9 @@ fn launch() -> anyhow::Result<()> {
     i18n::apply(i18n::Language::System);
     let _com = mf::Apartment::new()?;
     let _media = mf::Media::start()?;
+    if std::env::args_os().any(|a| a == "--selftest") {
+        return selftest::run(std::env::args_os().any(|a| a == "--software"));
+    }
     ui::run()
 }
 fn main() {

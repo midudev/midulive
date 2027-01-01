@@ -51,6 +51,7 @@ pub struct Status {
 }
 pub enum Event {
     Status(Status),
+    AudioLost(usize, String),
     Notice(String),
     Saved(PathBuf),
     End,
@@ -92,9 +93,9 @@ impl Drop for Studio {
     }
 }
 
-struct Clock;
+pub(crate) struct Clock;
 impl Clock {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         unsafe {
             timeBeginPeriod(1);
             SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
@@ -121,7 +122,7 @@ struct Sources {
     sound: Mixer,
 }
 impl Sources {
-    fn change(&mut self, gpu: &Gpu, scene: Scene) -> Result<()> {
+    fn change(&mut self, gpu: &Gpu, scene: Scene, events: &Sender<Event>) -> Result<()> {
         ensure!(
             scene.screen.is_some() || scene.camera.is_some(),
             "{}",
@@ -148,7 +149,9 @@ impl Sources {
         } else {
             None
         };
-        self.sound.configure(scene.volumes).context("WASAPI")?;
+        for (i, error) in self.sound.configure(scene.volumes) {
+            events.send(Event::AudioLost(i, error.to_string()))?;
+        }
         if screen_changed {
             self.display = display;
             self.primary = None;
@@ -244,7 +247,7 @@ fn run(
     let _clock = Clock::new();
     let gpu = Gpu::new(format, Some(HWND(handle as _)), false).context("Direct3D 11")?;
     let mut sources = Sources::default();
-    sources.change(&gpu, scene)?;
+    sources.change(&gpu, scene, events)?;
     let mut session: Option<Session> = None;
     let mut dirty = true;
     let mut next = 0u64;
@@ -264,7 +267,7 @@ fn run(
                 Ok(Command::Scene(scene)) => {
                     // If the selected source cannot be opened, end capture. Never keep
                     // broadcasting a different window from the one shown in the selector.
-                    sources.change(&gpu, scene)?;
+                    sources.change(&gpu, scene, events)?;
                     source_change = Instant::now();
                     dirty = true;
                 }
@@ -316,7 +319,9 @@ fn run(
                     report(events, empty.finish());
                 }
             }
-            sources.sound.poll()?;
+            for (i, error) in sources.sound.poll() {
+                events.send(Event::AudioLost(i, error.to_string()))?;
+            }
             if !sources.ready() && source_change.elapsed() > Duration::from_secs(10) {
                 bail!(
                     "{}",
@@ -346,6 +351,11 @@ fn run(
                     "H.264 timeout. Try CPU mode."
                 );
                 let audio_due = (elapsed * 48_000 / 1_000_000_000) as u64;
+                // A suspended machine must not enqueue minutes of stale audio on resume.
+                if audio_due.saturating_sub(s.audio_samples) > 48_000 {
+                    s.audio_samples = audio_due - BLOCK as u64;
+                    sources.sound.reset();
+                }
                 while s.audio_samples + BLOCK as u64 <= audio_due {
                     s.audio(&sources.sound.pcm())?;
                 }

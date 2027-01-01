@@ -92,7 +92,8 @@ pub struct Mixer {
     gains: [f32; 2],
 }
 impl Mixer {
-    pub fn configure(&mut self, volumes: [u32; 2]) -> Result<()> {
+    pub fn configure(&mut self, volumes: [u32; 2]) -> Vec<(usize, anyhow::Error)> {
+        let mut errors = Vec::new();
         for (i, vol) in volumes.into_iter().enumerate() {
             if vol == 0 {
                 self.inputs[i] = None;
@@ -100,17 +101,26 @@ impl Mixer {
                     self.voice.reset();
                 }
             } else if self.inputs[i].is_none() {
-                self.inputs[i] = Some(Input::new(i == 1)?);
+                match Input::new(i == 1) {
+                    Ok(input) => self.inputs[i] = Some(input),
+                    Err(error) => errors.push((i, error)),
+                }
             }
             self.gains[i] = vol.min(200) as f32 / 100.;
         }
-        Ok(())
+        errors
     }
-    pub fn poll(&mut self) -> Result<()> {
-        for input in self.inputs.iter_mut().flatten() {
-            input.poll()?;
+    pub fn poll(&mut self) -> Vec<(usize, anyhow::Error)> {
+        let mut errors = Vec::new();
+        for (i, slot) in self.inputs.iter_mut().enumerate() {
+            if let Some(input) = slot
+                && let Err(error) = input.poll()
+            {
+                *slot = None;
+                errors.push((i, error));
+            }
         }
-        Ok(())
+        errors
     }
     pub fn levels(&mut self) -> [f32; 2] {
         std::array::from_fn(|i| {

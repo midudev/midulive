@@ -245,7 +245,11 @@ impl Session {
         Some(file)
     }
 
-    pub fn finish(mut self) -> Result<Option<Recording>> {
+    pub fn finish(self) -> Result<Option<Recording>> {
+        self.finish_counted().map(|(recording, _)| recording)
+    }
+
+    pub fn finish_counted(mut self) -> Result<(Option<Recording>, u64)> {
         let video = self.video_output(true);
         let audio = self.audio_output(true);
         self.outputs.tails.clear();
@@ -258,6 +262,6 @@ impl Session {
             anyhow::bail!("{error}");
         }
         ensure!(self.encoded > 0, "H.264 produced no frames");
-        Ok(result)
+        Ok((result, self.encoded))
     }
 }

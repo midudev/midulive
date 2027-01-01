@@ -545,6 +545,27 @@ impl App {
                         );
                     }
                 }
+                Ok(Event::AudioLost(i, reason)) => {
+                    select(w.get(MIC + i as i32), 0);
+                    let source = if i == 0 {
+                        tr("Micrófono", "Microphone")
+                    } else {
+                        tr("Audio del sistema", "System audio")
+                    };
+                    let notice = trf!(
+                        "{source} desactivado. Comprueba el dispositivo y vuelve a activarlo.",
+                        "{source} disabled. Check the device and turn it on again."
+                    );
+                    set(w.get(STATUS), &notice);
+                    unsafe {
+                        MessageBoxW(
+                            Some(w.hwnd),
+                            &HSTRING::from(format!("{notice}\n\nWASAPI · {reason}")),
+                            w!("Midulive · Windows BETA"),
+                            MB_ICONWARNING | MB_OK,
+                        );
+                    }
+                }
                 Ok(Event::Saved(path)) => {
                     self.pending = false;
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
