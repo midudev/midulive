@@ -168,6 +168,7 @@ pub struct Transform {
     input_credit: u32,
     draining: bool,
     activation: Option<IMFActivate>,
+    output_buffer: Option<(u32, u32, IMFMediaBuffer)>,
 }
 
 impl Transform {
@@ -186,6 +187,7 @@ impl Transform {
                 input_credit: 0,
                 draining: false,
                 activation,
+                output_buffer: None,
             })
         }
     }
@@ -283,7 +285,7 @@ impl Transform {
         self.events.is_none() || self.input_credit > 0
     }
 
-    fn output(&self) -> Result<Option<IMFSample>> {
+    fn output(&mut self) -> Result<Option<IMFSample>> {
         unsafe {
             let info = self.inner.GetOutputStreamInfo(0)?;
             let mut out = MFT_OUTPUT_DATA_BUFFER::default();
@@ -292,9 +294,25 @@ impl Transform {
                 == 0
             {
                 let sample = MFCreateSample()?;
-                let buffer =
-                    MFCreateAlignedMemoryBuffer(info.cbSize.max(4096), info.cbAlignment.saturating_sub(1))?;
-                sample.AddBuffer(&buffer)?;
+                let size = info.cbSize.max(4096);
+                let alignment = info.cbAlignment.saturating_sub(1);
+                if self.events.is_none() {
+                    // The synchronous consumer finishes reading before the next
+                    // ProcessOutput. Requirements may change after any call.
+                    let buffer = match &self.output_buffer {
+                        Some((n, a, buffer)) if *n >= size && *a == alignment => buffer,
+                        _ => {
+                            &self
+                                .output_buffer
+                                .insert((size, alignment, MFCreateAlignedMemoryBuffer(size, alignment)?))
+                                .2
+                        }
+                    };
+                    buffer.SetCurrentLength(0)?;
+                    sample.AddBuffer(buffer)?;
+                } else {
+                    sample.AddBuffer(&MFCreateAlignedMemoryBuffer(size, alignment)?)?;
+                }
                 out.pSample = ManuallyDrop::new(Some(sample));
             }
             let result = self
@@ -317,10 +335,10 @@ impl Transform {
     }
 
     #[allow(non_upper_case_globals)]
-    pub fn poll(&mut self, mut emit: impl FnMut(IMFSample) -> Result<()>) -> Result<()> {
+    pub fn poll(&mut self, mut emit: impl FnMut(&IMFSample) -> Result<()>) -> Result<()> {
         unsafe {
-            if let Some(events) = self.events.as_ref() {
-                loop {
+            if self.events.is_some() {
+                while let Some(events) = self.events.as_ref() {
                     let event = match events.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
                         Ok(e) => e,
                         Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
@@ -331,7 +349,7 @@ impl Transform {
                         METransformNeedInput => self.input_credit += 1,
                         METransformHaveOutput => {
                             if let Some(sample) = self.output()? {
-                                emit(sample)?;
+                                emit(&sample)?;
                             }
                         }
                         METransformDrainComplete => self.draining = false,
@@ -340,13 +358,13 @@ impl Transform {
                 }
             } else {
                 while let Some(sample) = self.output()? {
-                    emit(sample)?;
+                    emit(&sample)?;
                 }
             }
         }
         Ok(())
     }
-    pub fn finish(&mut self, mut emit: impl FnMut(IMFSample) -> Result<()>) -> Result<()> {
+    pub fn finish(&mut self, mut emit: impl FnMut(&IMFSample) -> Result<()>) -> Result<()> {
         unsafe {
             self.inner.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
             self.inner.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;

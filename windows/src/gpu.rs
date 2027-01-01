@@ -469,6 +469,48 @@ struct Plane {
     view: ID3D11RenderTargetView,
     rows: u32,
 }
+/// Keep mapped resources tied to their immediate context, including on errors.
+struct ReadMap<'a> {
+    context: &'a ID3D11DeviceContext,
+    texture: &'a ID3D11Texture2D,
+    data: D3D11_MAPPED_SUBRESOURCE,
+}
+impl<'a> ReadMap<'a> {
+    fn new(context: &'a ID3D11DeviceContext, texture: &'a ID3D11Texture2D) -> Result<Self> {
+        let mut data = Default::default();
+        unsafe { context.Map(texture, 0, D3D11_MAP_READ, 0, Some(&mut data))? };
+        Ok(Self {
+            context,
+            texture,
+            data,
+        })
+    }
+
+    fn rows(&self, width: usize, height: usize) -> Result<(&[u8], usize)> {
+        let pitch = self.data.RowPitch as usize;
+        ensure!(
+            pitch >= width && height > 0 && !self.data.pData.is_null(),
+            "Invalid D3D row pitch"
+        );
+        let len = (height - 1)
+            .checked_mul(pitch)
+            .and_then(|n| n.checked_add(width))
+            .filter(|&n| n <= isize::MAX as usize)
+            .context("D3D texture too large")?;
+        // The staging resources have the same dimensions as the source. Never
+        // require trailing padding after the final row.
+        Ok((
+            unsafe { std::slice::from_raw_parts(self.data.pData.cast(), len) },
+            pitch,
+        ))
+    }
+}
+impl Drop for ReadMap<'_> {
+    fn drop(&mut self) {
+        unsafe { self.context.Unmap(self.texture, 0) };
+    }
+}
+
 impl Plane {
     fn new(device: &ID3D11Device, size: (u32, u32), format: DXGI_FORMAT) -> Result<Self> {
         let gpu = texture(device, size, format, D3D11_BIND_RENDER_TARGET.0 as _)?;
@@ -488,19 +530,14 @@ impl Plane {
         data: &mut [std::mem::MaybeUninit<u8>],
     ) -> Result<()> {
         ensure!(data.len() == width * self.rows as usize, "Invalid NV12 plane");
-        unsafe {
-            let mut map = Default::default();
-            context.Map(&self.cpu, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
-            let pitch = map.RowPitch as usize;
-            let start = map.pData.cast::<u8>();
-            if pitch == width {
-                data.write_copy_of_slice(std::slice::from_raw_parts(start, data.len()));
-            } else {
-                for (i, row) in data.chunks_exact_mut(width).enumerate() {
-                    row.write_copy_of_slice(std::slice::from_raw_parts(start.add(i * pitch), width));
-                }
+        let map = ReadMap::new(context, &self.cpu)?;
+        let (bytes, pitch) = map.rows(width, self.rows as usize)?;
+        if pitch == width {
+            data.write_copy_of_slice(bytes);
+        } else {
+            for (row, source) in data.chunks_exact_mut(width).zip(bytes.chunks(pitch)) {
+                row.write_copy_of_slice(&source[..width]);
             }
-            context.Unmap(&self.cpu, 0);
         }
         Ok(())
     }
@@ -513,7 +550,64 @@ pub struct Video {
 }
 enum Input {
     Hardware(IMFVideoSampleAllocatorEx, IMFDXGIDeviceManager, Vec<Views>),
-    Software(Plane, Plane, Option<(u64, IMFMediaBuffer)>),
+    Software(Readback, Option<(u64, IMFMediaBuffer)>),
+}
+enum Readback {
+    Shaders(Plane, Plane),
+    Warp(ID3D11Texture2D),
+}
+impl Readback {
+    fn sample(&self, gpu: &Gpu) -> Result<IMFSample> {
+        let (width, height) = gpu.canvas.size;
+        let pixels = (width * height) as usize;
+        match self {
+            Self::Shaders(y, uv) => {
+                gpu.convert(&y.view, &uv.view);
+                unsafe {
+                    gpu.context.CopyResource(&y.cpu, &y.gpu);
+                    gpu.context.CopyResource(&uv.cpu, &uv.gpu);
+                }
+                mf::sample_with(pixels * 3 / 2, |data| {
+                    let (luma, chroma) = data.split_at_mut(pixels);
+                    y.read(&gpu.context, width as usize, luma)?;
+                    uv.read(&gpu.context, width as usize, chroma)
+                })
+            }
+            Self::Warp(staging) => {
+                // WARP stores the D3D surface in system memory. One SIMD pass
+                // avoids rasterising two further full planes on the CPU.
+                #[cfg(test)]
+                gpu.conversions.set(gpu.conversions.get() + 1);
+                let direct = gpu.direct.borrow();
+                let source = direct.as_ref().unwrap_or(&gpu.canvas);
+                unsafe { gpu.context.CopyResource(staging, &source.texture) };
+                let map = ReadMap::new(&gpu.context, staging)?;
+                let (bgra, stride) = map.rows(width as usize * 4, height as usize)?;
+                mf::sample_with(pixels * 3 / 2, |data| {
+                    data.fill(std::mem::MaybeUninit::new(0));
+                    // The converter requires initialised output slices.
+                    let (y, uv) = unsafe { data.assume_init_mut() }.split_at_mut(pixels);
+                    let mut nv12 = yuv::YuvBiPlanarImageMut {
+                        y_plane: yuv::BufferStoreMut::Borrowed(y),
+                        y_stride: width,
+                        uv_plane: yuv::BufferStoreMut::Borrowed(uv),
+                        uv_stride: width,
+                        width,
+                        height,
+                    };
+                    yuv::bgra_to_yuv_nv12(
+                        &mut nv12,
+                        bgra,
+                        stride.try_into()?,
+                        yuv::YuvRange::Limited,
+                        yuv::YuvStandardMatrix::Bt709,
+                        yuv::YuvConversionMode::Balanced,
+                    )?;
+                    Ok(())
+                })
+            }
+        }
+    }
 }
 struct Views {
     texture: ID3D11Texture2D,
@@ -534,12 +628,18 @@ impl Video {
             }
         };
         let (w, h) = (gpu.format.width, gpu.format.height);
-        let y = Plane::new(&gpu.device, (w, h), DXGI_FORMAT_R8_UNORM)?;
-        let uv = Plane::new(&gpu.device, (w / 2, h / 2), DXGI_FORMAT_R8G8_UNORM)?;
+        let readback = if gpu.warp {
+            Readback::Warp(texture(&gpu.device, (w, h), BGRA, 0)?)
+        } else {
+            Readback::Shaders(
+                Plane::new(&gpu.device, (w, h), DXGI_FORMAT_R8_UNORM)?,
+                Plane::new(&gpu.device, (w / 2, h / 2), DXGI_FORMAT_R8G8_UNORM)?,
+            )
+        };
         Ok(Self {
             codec: Transform::h264(gpu.format, None)?,
             fallback_reason: Some(reason),
-            path: Input::Software(y, uv, None),
+            path: Input::Software(readback, None),
         })
     }
     pub fn accelerated(&self) -> bool {
@@ -609,7 +709,7 @@ impl Video {
     pub fn frame(&mut self, gpu: &Gpu, time: i64, duration: i64) -> Result<()> {
         let sample = match &mut self.path {
             Input::Hardware(..) => self.path.hardware_sample(gpu)?,
-            Input::Software(y, uv, cached) => {
+            Input::Software(readback, cached) => {
                 // Every timestamp gets a separate sample. The immutable
                 // NV12 payload can be shared until the composition changes.
                 let generation = gpu.generation.get();
@@ -620,18 +720,7 @@ impl Video {
                     unsafe { sample.AddBuffer(&*buffer)? };
                     return self.codec.input(&sample, time, duration);
                 }
-                gpu.convert(&y.view, &uv.view);
-                unsafe {
-                    gpu.context.CopyResource(&y.cpu, &y.gpu);
-                    gpu.context.CopyResource(&uv.cpu, &uv.gpu);
-                }
-                let width = gpu.format.width as usize;
-                let pixels = width * gpu.format.height as usize;
-                let sample = mf::sample_with(pixels * 3 / 2, |data| {
-                    let (luma, chroma) = data.split_at_mut(pixels);
-                    y.read(&gpu.context, width, luma)?;
-                    uv.read(&gpu.context, width, chroma)
-                })?;
+                let sample = readback.sample(gpu)?;
                 *cached = Some((generation, unsafe { sample.GetBufferByIndex(0)? }));
                 sample
             }
@@ -726,8 +815,13 @@ fn nv12_planes_match_bt709_studio_range() -> Result<()> {
         None,
         true,
     )?;
-    let y = Plane::new(&gpu.device, (4, 4), DXGI_FORMAT_R8_UNORM)?;
-    let uv = Plane::new(&gpu.device, (2, 2), DXGI_FORMAT_R8G8_UNORM)?;
+    let paths = [
+        Readback::Shaders(
+            Plane::new(&gpu.device, (4, 4), DXGI_FORMAT_R8_UNORM)?,
+            Plane::new(&gpu.device, (2, 2), DXGI_FORMAT_R8G8_UNORM)?,
+        ),
+        Readback::Warp(texture(&gpu.device, (4, 4), BGRA, 0)?),
+    ];
     let mut layer = None;
     for (bgra, expected) in [
         ([0, 0, 0, 255], [16, 128, 128]),
@@ -739,22 +833,16 @@ fn nv12_planes_match_bt709_studio_range() -> Result<()> {
         for size in [1, 4] {
             gpu.upload(&mut layer, (size, size), &bgra.repeat((size * size) as usize))?;
             gpu.compose(layer.as_ref(), None, 0)?;
-            gpu.convert(&y.view, &uv.view);
-            unsafe {
-                gpu.context.CopyResource(&y.cpu, &y.gpu);
-                gpu.context.CopyResource(&uv.cpu, &uv.gpu);
-            }
-            let sample = mf::sample_with(24, |out| {
-                y.read(&gpu.context, 4, &mut out[..16])?;
-                uv.read(&gpu.context, 4, &mut out[16..])
-            })?;
-            let data = mf::bytes(&sample)?;
-            for (i, value) in data.into_iter().enumerate() {
-                let channel = if i < 16 { 0 } else { 1 + i % 2 };
-                assert!(
-                    value.abs_diff(expected[channel]) <= 1,
-                    "{bgra:?} channel {channel} produced {value}"
-                );
+            for path in &paths {
+                let data = mf::bytes(&path.sample(&gpu)?)?;
+                assert_eq!(data.len(), 24);
+                for (i, value) in data.into_iter().enumerate() {
+                    let channel = if i < 16 { 0 } else { 1 + i % 2 };
+                    assert!(
+                        value.abs_diff(expected[channel]) <= 1,
+                        "{bgra:?} channel {channel} produced {value}"
+                    );
+                }
             }
         }
     }

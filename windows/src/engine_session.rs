@@ -107,10 +107,10 @@ impl Session {
     }
 
     fn video_output(&mut self, finish: bool) -> Result<()> {
-        let mut emit = |sample: IMFSample| -> Result<()> {
+        let mut emit = |sample: &IMFSample| -> Result<()> {
             let time = unsafe { sample.GetSampleTime()? }.max(0);
             let ts = (time / 10_000) as u32;
-            mf::with_bytes(&sample, |data| {
+            mf::with_bytes(sample, |data| {
                 self.avc.packetize(data, ts, |packet| {
                     if !packet.header {
                         self.encoded += 1;
@@ -126,11 +126,15 @@ impl Session {
         }
     }
 
-    pub fn video(&mut self, gpu: &Gpu, index: u64) -> Result<bool> {
-        if self.accelerated() {
+    pub fn video_ready(&mut self) -> Result<bool> {
+        if !self.video.codec.ready() {
             self.video_output(false)?;
         }
-        if !self.video.codec.ready() {
+        Ok(self.video.codec.ready())
+    }
+
+    pub fn video(&mut self, gpu: &Gpu, index: u64) -> Result<bool> {
+        if !self.video_ready()? {
             return Ok(false);
         }
         let fps = gpu.format.fps;
@@ -146,10 +150,10 @@ impl Session {
     }
 
     fn audio_output(&mut self, finish: bool) -> Result<()> {
-        let mut emit = |sample: IMFSample| -> Result<()> {
+        let mut emit = |sample: &IMFSample| -> Result<()> {
             let time = unsafe { sample.GetSampleTime()? };
             if time >= 0 {
-                let packet = mf::with_bytes(&sample, |data| {
+                let packet = mf::with_bytes(sample, |data| {
                     ensure!(!data.is_empty() && data.len() <= 65536, "Invalid AAC sample");
                     Ok(flv::audio_frame_track(data, (time / 10_000) as u32, 0))
                 })?;

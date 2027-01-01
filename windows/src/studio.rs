@@ -348,10 +348,11 @@ fn run(
                 let elapsed = s.started.elapsed().as_nanos();
                 let index = (elapsed * u128::from(format.fps) / 1_000_000_000) as u64;
                 if index >= next {
-                    sources.update(&gpu, dirty)?;
-                    dirty = false;
-                    retry = !s.video(&gpu, index)?;
+                    retry = !s.video_ready()?;
                     if !retry {
+                        sources.update(&gpu, dirty)?;
+                        dirty = false;
+                        s.video(&gpu, index)?;
                         skipped += index - next;
                         next = index + 1;
                     }
