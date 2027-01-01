@@ -1,4 +1,5 @@
 #[allow(dead_code)]
+#[rustfmt::skip]
 #[path = "../../src/config/output.rs"]
 mod output;
 pub use output::*;

@@ -43,6 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: rustup show active-toolchain
+      - run: cargo fmt --check
       - run: cargo test --locked --release -- --test-threads=1
         env:
           MIDULIVE_TEST_MP4: test-output.mp4

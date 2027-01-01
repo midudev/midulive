@@ -2,11 +2,13 @@
 
 #[macro_use]
 #[allow(dead_code)]
+#[rustfmt::skip]
 #[path = "../../src/i18n.rs"]
 mod i18n;
 mod config;
 mod disk;
 mod engine;
+#[rustfmt::skip]
 #[path = "../../src/tls.rs"]
 mod tls;
 

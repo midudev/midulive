@@ -36,6 +36,7 @@ Install stable Rust for x64 MSVC, Visual Studio Build Tools with **Desktop devel
 
 ```powershell
 cd windows
+cargo fmt --check
 cargo run --locked --profile iterate
 cargo test --locked --release -- --test-threads=1
 cargo test --locked --release -- --ignored repeated_recordings_release_windows_handles --nocapture
