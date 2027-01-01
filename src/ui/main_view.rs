@@ -561,19 +561,29 @@ impl MainView {
             if answer.await != Ok(0) {
                 return;
             }
-            this.update_in(cx, |m, window, cx| {
+            this.update(cx, |m, cx| {
+                m.disconnect_destination(id);
                 m.set_dest_flag(id, false);
-                if last && m.engine.is_streaming() {
-                    m.toggle_stream(window, cx);
-                } else {
-                    m.engine.remove_destination(id);
-                    m.stats = m.engine.stats();
-                }
                 m.settings_changed(cx);
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Al desactivar o borrar, decide si es el último después de confirmar.
+    /// La lista de conexiones puede haber cambiado con el aviso abierto.
+    pub(super) fn disconnect_destination(&mut self, id: u64) {
+        if !self.engine.is_streaming() {
+            return;
+        }
+        self.engine.remove_destination(id);
+        self.stats = self.engine.stats();
+        if self.stats.dests.is_empty() {
+            self.engine.stop_stream();
+            self.stats = self.engine.stats();
+            self.viewers = Viewers::default();
+        }
     }
 
     fn set_dest_flag(&mut self, id: u64, enabled: bool) {
@@ -1204,38 +1214,33 @@ impl MainView {
 
     // ----- cuenta atrás -----
 
-    /// Modifica una cuenta atrás sin notificar todavía (`(cambió, redimensionó)`).
-    pub(super) fn edit_countdown_silent(&mut self, id: u64, edit: impl FnOnce(&mut Countdown)) -> (bool, bool) {
-        let editing_canvas = self.editing_canvas();
-        let Some(source) = self.source_mut(id) else { return (false, false) };
-        let SourceKind::Countdown(countdown) = &mut source.kind else { return (false, false) };
+    /// Modifica una cuenta atrás sin notificar todavía. Devuelve si ha cambiado.
+    pub(super) fn edit_countdown_silent(&mut self, id: u64, edit: impl FnOnce(&mut Countdown)) -> bool {
+        let Some(source) = self.source_mut(id) else { return false };
+        let SourceKind::Countdown(countdown) = &mut source.kind else { return false };
         let before = countdown.clone();
         edit(countdown);
         if *countdown == before {
-            return (false, false);
+            return false;
         }
         let after = countdown.clone();
         // La caja se reajusta en cada lienzo que tenga su propia posición.
-        let mut resized = relayout_countdown(source, &before, &after);
+        relayout_countdown(source, &before, &after);
         if source.vertical.is_some() {
             let mut view = source.view(Canvas::Vertical);
             if relayout_countdown(&mut view, &before, &after) {
                 source.apply_view(Canvas::Vertical, view);
-                resized |= editing_canvas == Canvas::Vertical;
             }
         }
-        (true, resized)
+        true
     }
 
     /// Modifica una cuenta atrás. Si cambia el tamaño de su texto, la caja se
     /// redimensiona alrededor de su centro conservando la escala que tuviera.
-    /// Devuelve `true` si la caja ha cambiado.
-    pub fn edit_countdown(&mut self, id: u64, edit: impl FnOnce(&mut Countdown), cx: &mut Context<Self>) -> bool {
-        let (changed, resized) = self.edit_countdown_silent(id, edit);
-        if changed {
+    pub fn edit_countdown(&mut self, id: u64, edit: impl FnOnce(&mut Countdown), cx: &mut Context<Self>) {
+        if self.edit_countdown_silent(id, edit) {
             self.scene_changed(cx);
         }
-        resized
     }
 
     /// Inicia, pausa o reanuda (y, si había terminado, vuelve a empezar).
@@ -1290,6 +1295,23 @@ impl MainView {
 
     // ----- interacción con el preview (coordenadas de lienzo) -----
 
+    /// Fuente visible en `pos`, la de más delante.
+    fn source_at(&self, pos: (f32, f32)) -> Option<&Source> {
+        let canvas = self.editing_canvas();
+        self.config.active_scene().sources.iter().rev().find(|source| {
+            let l = source.layout(canvas);
+            l.visible && pos.0 >= l.x && pos.0 <= l.x + l.w && pos.1 >= l.y && pos.1 <= l.y + l.h
+        })
+    }
+
+    /// Clic derecho: selecciona la fuente que hay debajo, de la que será el
+    /// menú contextual.
+    fn preview_right_mouse_down(&mut self, pos: (f32, f32), cx: &mut Context<Self>) {
+        self.target = EditTarget::Sources;
+        self.selected = self.source_at(pos).map(|source| source.id);
+        cx.notify();
+    }
+
     /// `crop_modifier` (⌥): las esquinas recortan en vez de escalar. Los
     /// tiradores laterales siempre recortan las fuentes que lo admiten.
     fn preview_mouse_down(&mut self, pos: (f32, f32), handle_radius: f32, crop_modifier: bool, cx: &mut Context<Self>) {
@@ -1317,12 +1339,11 @@ impl MainView {
                 return;
             }
         }
-        // 2) Fuente bajo el cursor, de delante hacia atrás.
+        // 2) Fuente bajo el cursor.
         let canvas = self.editing_canvas();
-        let hit = self.config.active_scene().sources.iter().rev().find_map(|source| {
+        let hit = self.source_at(pos).map(|source| {
             let l = source.layout(canvas);
-            (l.visible && pos.0 >= l.x && pos.0 <= l.x + l.w && pos.1 >= l.y && pos.1 <= l.y + l.h)
-                .then_some((source.id, source.locked, (l.x, l.y, l.w, l.h), l.crop))
+            (source.id, source.locked, (l.x, l.y, l.w, l.h), l.crop)
         });
         match hit {
             Some((id, locked, rect, crop)) => {
@@ -1506,22 +1527,42 @@ impl MainView {
     }
 
     pub fn toggle_record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.engine.is_recording() {
-            if let Some(path) = self.engine.stop_record() {
-                let reveal = path.clone();
-                window.push_notification(
-                    Notification::success(path.file_name().unwrap_or_default().to_string_lossy().to_string())
-                        .title(tr("Grabación guardada", "Recording saved"))
-                        .on_click(move |_, _, cx| cx.reveal_path(&reveal)),
-                    cx,
-                );
+        if self.stats.recording || self.engine.is_recording() {
+            self.engine.stop_record();
+        } else {
+            match self.engine.start_record(&self.config) {
+                Ok(recording) => {
+                    cx.spawn_in(window, async move |this, cx| {
+                        let result = recording.wait().await;
+                        this.update_in(cx, |m, window, cx| {
+                            let path = recording.path;
+                            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                            let notice = match result {
+                                Ok(()) => Notification::success(name)
+                                    .title(tr("Grabación guardada", "Recording saved")),
+                                Err(error) => {
+                                    m.engine.stop_failed_record();
+                                    Notification::error(format!("{name}\n{error}"))
+                                        .title(tr("Error de grabación. El MP4 puede estar incompleto.", "Recording failed. The MP4 may be incomplete."))
+                                        .autohide(false)
+                                }
+                            };
+                            window.push_notification(notice.on_click(move |_, _, cx| cx.reveal_path(&path)), cx);
+                            m.stats = m.engine.stats();
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+                    .detach();
+                }
+                Err(error) => {
+                    window.push_notification(
+                        Notification::error(format!("{error:#}"))
+                            .title(tr("No se pudo iniciar la grabación", "Couldn't start recording")),
+                        cx,
+                    );
+                }
             }
-        } else if let Err(error) = self.engine.start_record(&self.config) {
-            window.push_notification(
-                Notification::error(format!("{error:#}"))
-                    .title(tr("No se pudo iniciar la grabación", "Couldn't start recording")),
-                cx,
-            );
         }
         self.stats = self.engine.stats();
         cx.notify();
@@ -2068,18 +2109,14 @@ impl Render for TopBar {
             .border_color(theme.border)
             .child(
                 h_flex()
-                    .gap_2()
-                    .child(div().font_bold().text_sm().child("Midulive"))
-                    .child(div().text_color(theme.muted_foreground).text_xs().child("/"))
-                    .child(div().text_sm().text_color(theme.muted_foreground).child(m.config.active_scene().name.clone())),
-            )
-            .child(
-                h_flex()
+                    .debug_selector(|| "top-bar-controls".into())
+                    .ml_auto()
                     .gap_2()
                     .pr_3()
                     .children(super::update::button(&m.updater, m.is_live(), cx))
                     .when(stats.streaming, |el| {
-                        el.child(badge(trf!("EN VIVO  {}", "LIVE  {}", format_clock(stats.stream_secs)), palette::live()))
+                        let (label, color) = stream_indicator(stats);
+                        el.child(badge(label, color))
                     })
                     .when(stats.recording, |el| {
                         el.child(badge(format!("REC  {}", format_clock(stats.record_secs)), palette::live()))
@@ -2364,9 +2401,9 @@ impl PreviewView {
                     .shadow_md()
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(0xD5D8E0)))
-                    // Pulsarla no selecciona la fuente que hay debajo.
+                    // Pulsarla no selecciona la fuente que hay debajo ni abre su menú.
                     .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| chat.update(cx, |c, cx| c.hide_on_stream(cx)))
                     .tooltip(|window, cx| Tooltip::new(tr("Quitar del directo", "Remove from stream")).build(window, cx))
                     .child(Icon::new(IconName::Close).with_size(px(14.)).text_color(rgb(0x15171C)))
@@ -2432,6 +2469,14 @@ impl PreviewView {
             .map_or_else(|| self.main.read(cx).editing_canvas(), |(canvas, _)| canvas)
     }
 
+    /// Al pulsar en el preview: con los dos lienzos a la vista, pasa a editarse
+    /// el que se pulsa. Devuelve dónde, como `to_canvas`.
+    fn press(&self, position: Point<Pixels>, cx: &mut Context<Self>) -> Option<((f32, f32), f32)> {
+        let canvas = self.canvas_at(position, cx);
+        self.main.update(cx, |m, cx| m.set_editing(canvas, cx));
+        self.to_canvas(position, canvas, cx)
+    }
+
     /// Convierte una posición de ventana a coordenadas de un lienzo y devuelve
     /// también cuántos píxeles de lienzo equivalen a un píxel de pantalla.
     fn to_canvas(&self, position: Point<Pixels>, canvas: Canvas, cx: &App) -> Option<((f32, f32), f32)> {
@@ -2490,12 +2535,17 @@ impl Render for PreviewView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                    // Con los dos lienzos a la vista, se edita el que se pulsa.
-                    let canvas = this.canvas_at(ev.position, cx);
-                    this.main.update(cx, |m, cx| m.set_editing(canvas, cx));
-                    if let Some((pos, scale)) = this.to_canvas(ev.position, canvas, cx) {
+                    if let Some((pos, scale)) = this.press(ev.position, cx) {
                         let alt = ev.modifiers.alt;
                         this.main.update(cx, |m, cx| m.preview_mouse_down(pos, HANDLE * scale, alt, cx));
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    if let Some((pos, _)) = this.press(ev.position, cx) {
+                        this.main.update(cx, |m, cx| m.preview_right_mouse_down(pos, cx));
                     }
                 }),
             )
@@ -2621,6 +2671,14 @@ impl Render for PreviewView {
                     .children(twitch_marks)
                     .children(hide_chat),
             )
+            .context_menu({
+                let main = self.main.downgrade();
+                // El clic ya ha seleccionado la fuente que había debajo.
+                move |menu, _, cx| {
+                    let selected = main.upgrade().and_then(|m| m.read(cx).selected);
+                    source_menu(menu, &main, selected, cx)
+                }
+            })
     }
 }
 
@@ -3065,9 +3123,29 @@ fn scene_menu(menu: PopupMenu, main: &WeakEntity<MainView>, id: u64, can_paste: 
         )
 }
 
-fn source_menu(menu: PopupMenu, main: &WeakEntity<MainView>, id: u64, can_paste: bool) -> PopupMenu {
+/// Menú de una fuente, el mismo en la lista y en el preview. Sin ninguna
+/// (clic en un hueco), sólo «Pegar».
+fn source_menu(menu: PopupMenu, main: &WeakEntity<MainView>, id: Option<u64>, cx: &App) -> PopupMenu {
+    let Some(view) = main.upgrade() else { return menu };
+    let m = view.read(cx);
+    let can_paste = matches!(m.clipboard, Some(Clip::Source(_)));
+    let paste = menu_item(main, tr("Pegar", "Paste"), |m, _, cx| m.paste(cx)).action(Box::new(PasteItem)).disabled(!can_paste);
+    let Some(source) = id.and_then(|id| m.source(id)) else { return menu.item(paste) };
+    let (id, locked) = (source.id, source.locked);
     menu.item(menu_item(main, tr("Copiar fuente", "Copy source"), move |m, window, cx| m.copy_source(id, window, cx)).action(Box::new(CopyItem)))
-        .item(menu_item(main, tr("Pegar", "Paste"), |m, _, cx| m.paste(cx)).action(Box::new(PasteItem)).disabled(!can_paste))
+        .item(paste)
+        .separator()
+        // Bloqueada no se mueve, tampoco desde aquí.
+        .item(menu_item(main, tr("Ajustar al lienzo", "Fit to canvas"), move |m, _, cx| m.fit_to_canvas(id, cx)).disabled(locked))
+        .item(menu_item(main, tr("Centrar", "Center"), move |m, _, cx| m.center_source(id, cx)).disabled(locked))
+        .when(matches!(source.kind, SourceKind::Countdown(_)), |menu| {
+            let actual_size = menu_item(main, tr("Tamaño real", "Actual size"), move |m, _, cx| m.countdown_actual_size(id, cx));
+            menu.item(actual_size.disabled(locked))
+        })
+        .when(source.kind.supports_crop(), |menu| {
+            let uncrop = menu_item(main, tr("Quitar recorte", "Remove crop"), move |m, _, cx| m.set_crop(id, Crop::default(), cx));
+            menu.item(uncrop.disabled(locked || source.crop.is_empty()))
+        })
         .separator()
         .item(menu_item(main, tr("Propiedades…", "Properties…"), move |m, window, cx| {
             m.focus_source(id, cx);
@@ -3205,7 +3283,7 @@ fn relayout_countdown(source: &mut Source, before: &Countdown, after: &Countdown
     true
 }
 
-fn source_icon(kind: &SourceKind) -> Icon {
+pub(super) fn source_icon(kind: &SourceKind) -> Icon {
     match kind {
         SourceKind::Display { .. } => AppIcon::Monitor.icon(),
         SourceKind::Window { .. } => AppIcon::Window.icon(),
@@ -3247,6 +3325,7 @@ impl Dock {
             let id = scene.id;
             h_flex()
                 .id(("scene", ix))
+                .debug_selector(move || format!("scene-row-{ix}"))
                 .h(px(30.))
                 .px_2()
                 .gap_2()
@@ -3254,7 +3333,12 @@ impl Dock {
                 .cursor_pointer()
                 .when(active, |el| el.bg(palette::row_selected()))
                 .when(!active, |el| el.hover(|s| s.bg(palette::row_hover())))
-                .on_click(on(main, move |m, _: &ClickEvent, _, cx| m.focus_scene(id, cx)))
+                .on_click(on(main, move |m, ev: &ClickEvent, window, cx| {
+                    m.focus_scene(id, cx);
+                    if ev.click_count() >= 2 {
+                        dialogs::rename_scene(m, window, cx);
+                    }
+                }))
                 .on_mouse_down(MouseButton::Right, on(main, move |m, _: &MouseDownEvent, _, cx| m.focus_scene(id, cx)))
                 .child(
                     div()
@@ -3338,7 +3422,6 @@ impl Dock {
                     .disabled(!has_selection)
                     .on_click(on(main, |m, _: &ClickEvent, _, cx| m.delete_selected(cx))),
             );
-        let can_paste = matches!(m.clipboard, Some(Clip::Source(_)));
         // La lista muestra primero la fuente que queda delante.
         let now = now_ms();
         let editing = m.editing_canvas();
@@ -3431,13 +3514,13 @@ impl Dock {
                 )
                 .context_menu({
                     let weak = main.downgrade();
-                    move |menu, _, _| source_menu(menu, &weak, id, can_paste)
+                    move |menu, _, cx| source_menu(menu, &weak, Some(id), cx)
                 })
         });
         let list = v_flex().size_full().p_1().gap_0p5().overflow_y_scrollbar().children(rows);
         let body = div().id("sources-list").size_full().child(list).context_menu({
             let weak = main.downgrade();
-            move |menu, _, _| menu.item(menu_item(&weak, tr("Pegar", "Paste"), |m, _, cx| m.paste(cx)).action(Box::new(PasteItem)).disabled(!can_paste))
+            move |menu, _, cx| source_menu(menu, &weak, None, cx)
         });
         panel("Fuentes", "Sources", actions, body, cx)
     }
@@ -3695,7 +3778,7 @@ impl Dock {
                 };
                 // En modo prueba Twitch recibe la emisión pero no la publica.
                 let on_air =
-                    if dest.test_mode() { tr("Prueba (no público)", "Test (not public)") } else { tr("En vivo", "Live") };
+                    if s.test_mode { tr("Prueba (no público)", "Test (not public)") } else { tr("En vivo", "Live") };
                 let live = format!("{on_air} · {} kbps{dropped}", s.kbps);
                 match enhanced_state {
                     Some(EnhancedState::Active { summary, warning }) => (
@@ -4024,6 +4107,43 @@ fn hold_button(
         })
 }
 
+/// La sesión sigue activa durante los reintentos, aunque no esté publicando.
+pub(super) fn stream_indicator(stats: &Stats) -> (String, Hsla) {
+    let total = stats.dests.len();
+    let mut live = 0;
+    let mut public = false;
+    let mut connecting = false;
+    let mut retrying = false;
+    for dest in &stats.dests {
+        match dest.state {
+            Some(DestState::Live) => {
+                live += 1;
+                public |= !dest.test_mode;
+            }
+            Some(DestState::Connecting) => connecting = true,
+            Some(DestState::Reconnecting { .. }) => retrying = true,
+            _ => {}
+        }
+    }
+    if live == 0 {
+        return if retrying {
+            (tr("Reconectando…", "Reconnecting…").into(), palette::warn())
+        } else if connecting {
+            (tr("Conectando…", "Connecting…").into(), palette::warn())
+        } else {
+            (tr("Sin conexión", "Disconnected").into(), palette::live())
+        };
+    }
+    let clock = format_clock(stats.stream_secs);
+    if live < total {
+        (trf!("{live}/{total} conectados  {clock}", "{live}/{total} connected  {clock}"), palette::warn())
+    } else if public {
+        (trf!("EN VIVO  {clock}", "LIVE  {clock}"), palette::live())
+    } else {
+        (trf!("PRUEBA  {clock}", "TEST  {clock}"), palette::warn())
+    }
+}
+
 /// Barra de estado: emisión, grabación, avisos y rendimiento.
 fn status_bar(main: &Entity<MainView>, cx: &App) -> Div {
     let m = main.read(cx);
@@ -4068,7 +4188,8 @@ fn status_bar(main: &Entity<MainView>, cx: &App) -> Div {
         .border_color(theme.border)
         .bg(theme.title_bar)
         .child(if s.streaming {
-            item(Some(AppIcon::Radio.icon()), trf!("EN VIVO {}", "LIVE {}", format_clock(s.stream_secs)), palette::live())
+            let (label, color) = stream_indicator(s);
+            item(Some(AppIcon::Radio.icon()), label, color)
         } else {
             item(Some(AppIcon::Radio.icon()), tr("Sin emisión", "Not streaming"), muted)
         })

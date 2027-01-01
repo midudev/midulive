@@ -59,11 +59,38 @@ pub struct Recorder {
     tx: Sender<MediaPacket>,
     /// Hay una tanda que escribir. Al soltarlo, la grabación se cierra.
     wake: Sender<()>,
-    pub path: PathBuf,
     pub bytes: Arc<AtomicU64>,
-    pub error: Arc<Mutex<Option<String>>>,
     pub dropped: AtomicU64,
     delivery: Arc<Mutex<RecorderDelivery>>,
+}
+
+/// Cada archivo tiene su propio resultado, incluso si se empieza a grabar
+/// de nuevo mientras el anterior aún está escribiendo su índice.
+#[derive(Clone)]
+pub struct Recording {
+    pub path: PathBuf,
+    result: Arc<Mutex<Option<Result<(), String>>>>,
+    done: async_channel::Receiver<()>,
+}
+
+impl Recording {
+    fn result(&self) -> Option<Result<(), String>> {
+        let result = self.result.lock();
+        if result.is_none() && self.done.is_closed() {
+            return Some(Err(tr("El grabador se cerró inesperadamente", "The recorder stopped unexpectedly").into()));
+        }
+        result.clone()
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.result()?.err()
+    }
+
+    pub async fn wait(&self) -> Result<(), String> {
+        // El cierre despierta a todos los observadores, también si el hilo terminó con un pánico.
+        let _ = self.done.recv().await;
+        self.result().expect("resultado del grabador cerrado")
+    }
 }
 
 impl Recorder {
@@ -73,21 +100,34 @@ impl Recorder {
         headers: Headers,
         request_keyframe: super::video_encoder::KeyframeRequester,
         workers: &OutputWorkers,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Recording)> {
         std::fs::create_dir_all(dir).with_context(|| trf!("No se pudo crear la carpeta {dir}", "Could not create the folder {dir}"))?;
         let dir_path = Path::new(dir);
         check_free_space(dir_path)?;
         let path = unique_path(dir_path, "mp4");
         let file = File::create(&path).with_context(|| trf!("No se pudo crear {}", "Could not create {}", path.display()))?;
+        Self::start_file(file, path, info, headers, request_keyframe, workers)
+    }
+
+    fn start_file(
+        file: File,
+        path: PathBuf,
+        info: StreamInfo,
+        headers: Headers,
+        request_keyframe: super::video_encoder::KeyframeRequester,
+        workers: &OutputWorkers,
+    ) -> Result<(Self, Recording)> {
+        let space_dir = path.parent().context("MP4 sin carpeta")?.to_owned();
         let writer = BufWriter::with_capacity(1 << 20, file);
         let mut container = Mp4Writer::new(writer, &info)?;
         let (tx, rx) = bounded::<MediaPacket>(RECORD_QUEUE_CAPACITY);
         let (wake, woken) = bounded::<()>(1);
         let bytes = Arc::new(AtomicU64::new(0));
-        let error = Arc::new(Mutex::new(None));
+        let (done, receiver) = async_channel::bounded(1);
+        let result = Arc::new(Mutex::new(None));
+        let recording = Recording { path, result: result.clone(), done: receiver };
         let delivery = Arc::new(Mutex::new(RecorderDelivery::default()));
-        let (bytes2, error2, delivery2) = (bytes.clone(), error.clone(), delivery.clone());
-        let space_dir = PathBuf::from(dir);
+        let (bytes2, delivery2) = (bytes.clone(), delivery.clone());
         let worker = std::thread::Builder::new()
             .name("midulive-record".into())
             .spawn(move || {
@@ -123,6 +163,10 @@ impl Recorder {
                         }
                         if now >= next_space_check {
                             next_space_check = now + SPACE_CHECK_INTERVAL;
+                            // Incluso con una escena estática, no ocultar un fallo de
+                            // escritura hasta llenar el búfer de 1 MiB.
+                            container.w.flush()?;
+                            check_output(container.w.get_ref())?;
                             check_free_space(&space_dir)?;
                         }
                         if container.checkpoint_due(now.saturating_duration_since(last_checkpoint)) {
@@ -132,18 +176,32 @@ impl Recorder {
                         Ok(())
                     })
                 };
-                // Aunque falle la escritura, se intenta cerrar el MP4: sin el índice
-                // final (moov) no se podría abrir nada de lo grabado.
-                let result = run();
-                let finished = container.finish();
-                if let Err(e) = result.and(finished) {
-                    log::error!("Grabación detenida: {e}");
-                    *error2.lock() = Some(e.to_string());
+                if let Err(error) = run() {
+                    // Parar REC antes de intentar rescatar el índice: el disco puede tardar.
+                    log::error!("Grabación detenida: {error}");
+                    *result.lock() = Some(Err(error.to_string()));
+                    done.close();
+                    if let Err(error) = container.finish() {
+                        log::error!("No se pudo recuperar el MP4: {error}");
+                    }
+                    return;
                 }
+                let finished = container.finish().and_then(|()| {
+                    if container.index.video_config.is_empty() || container.index.video.count == 0 {
+                        return Err(std::io::Error::other(tr("El MP4 no contiene vídeo", "The MP4 contains no video")));
+                    }
+                    check_output(container.w.get_ref())
+                });
+                drop(container);
+                if let Err(error) = &finished {
+                    log::error!("No se pudo finalizar el MP4: {error}");
+                }
+                *result.lock() = Some(finished.map_err(|e| e.to_string()));
+                done.close();
             })
             .context(tr("No se pudo iniciar el hilo de grabación", "Could not start the recording thread"))?;
         workers.track(worker);
-        Ok(Self { tx, wake, path, bytes, error, dropped: AtomicU64::new(0), delivery })
+        Ok((Self { tx, wake, bytes, dropped: AtomicU64::new(0), delivery }, recording))
     }
 
     pub fn push(&self, pkt: &MediaPacket) {
@@ -205,6 +263,15 @@ impl Recorder {
 /// y el sistema, y el directo, siguen funcionando con el disco sin llenar).
 const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const SPACE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn check_output(file: &File) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // macOS permite seguir escribiendo en un archivo eliminado hasta cerrarlo.
+    if file.metadata()?.nlink() == 0 {
+        return Err(std::io::Error::other(tr("Se ha eliminado el archivo de grabación", "The recording file was deleted")));
+    }
+    Ok(())
+}
 
 fn check_free_space(dir: &Path) -> std::io::Result<()> {
     let Ok(stats) = rustix::fs::statvfs(dir) else { return Ok(()) };
@@ -940,6 +1007,37 @@ mod tests {
     use crate::engine::flv;
 
     #[test]
+    fn recording_reports_write_and_finalization_errors() {
+        // El búfer acepta la cabecera. El descriptor de sólo lectura falla
+        // en el primer flush, durante la emisión o al cerrar el mdat.
+        for during_recording in [true, false] {
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            let file = File::open(tmp.path()).unwrap();
+            let workers = OutputWorkers::default();
+            let info = StreamInfo { width: 320, height: 180, fps: 30, video_kbps: 800, audio_kbps: 128, hevc: false };
+            let (recorder, recording) = Recorder::start_file(
+                file, tmp.path().to_owned(), info, Headers::default(), Arc::new(|_, _| {}), &workers,
+            ).unwrap();
+            assert!(recording.result().is_none());
+            if during_recording {
+                for ts in 0..BATCH {
+                    recorder.push(&flv::video_frame(&[1; 16], true, ts as u32, 0, false));
+                }
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while recording.error().is_none() {
+                    assert!(std::time::Instant::now() < until, "no se notificó el fallo antes de detener REC");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            drop(recorder);
+            workers.wait();
+            assert!(recording.done.is_closed());
+            let error = recording.error().unwrap();
+            assert!(error.contains("os error"), "{error}");
+        }
+    }
+
+    #[test]
     fn video_timing_preserves_short_and_long_gaps() {
         let info = StreamInfo { width: 320, height: 180, fps: 60, video_kbps: 1000, audio_kbps: 128, hevc: false };
         let mut mp4 = Mp4Writer::new(std::io::Cursor::new(Vec::new()), &info).unwrap();
@@ -1187,7 +1285,7 @@ mod tests {
     fn after_a_full_queue_video_waits_for_the_next_keyframe() {
         let (tx, rx) = bounded(1);
         let recorder = Recorder {
-            tx, wake: bounded(1).0, path: PathBuf::new(), bytes: Arc::default(), error: Arc::default(),
+            tx, wake: bounded(1).0, bytes: Arc::default(),
             dropped: AtomicU64::new(0), delivery: Arc::default(),
         };
         let frame = |key: bool, ts: u32| flv::video_frame(&[1; 10], key, ts, 0, false);
@@ -1215,7 +1313,7 @@ mod tests {
         let (tx, rx) = bounded(64);
         let (wake, woken) = bounded(1);
         let recorder = Recorder {
-            tx, wake, path: PathBuf::new(), bytes: Arc::default(), error: Arc::default(),
+            tx, wake, bytes: Arc::default(),
             dropped: AtomicU64::new(0), delivery: Arc::default(),
         };
         let push = |ts: usize| recorder.push(&flv::audio_frame(&[3; 8], ts as u32));

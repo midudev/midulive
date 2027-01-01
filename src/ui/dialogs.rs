@@ -1,6 +1,6 @@
 //! Diálogos: añadir fuente, selector de pantalla/ventana/cámara, propiedades y renombrar.
 
-use super::main_view::{Devices, MainView};
+use super::main_view::{Devices, MainView, source_icon};
 use super::{AppIcon, dropdown, palette, parse_hex_color, pick_path};
 use crate::config::{
     BROWSER_FPS, BrowserSource, COUNTDOWN_MAX_SECS, ChatBackground, ChatFeed, ChatPlatforms, ChatPreset, Countdown,
@@ -354,13 +354,14 @@ pub fn rename_scene(m: &mut MainView, window: &mut Window, cx: &mut Context<Main
     let current = m.config.active_scene().name.clone();
     let input = cx.new(|cx| InputState::new(window, cx).default_value(current).placeholder(tr("Nombre de la escena", "Scene name")));
     let main = cx.entity().downgrade();
-    input.update(cx, |state, cx| state.focus(window, cx));
+    let field = input.clone();
     window.open_dialog(cx, move |dialog, _, _| {
         let (input2, main) = (input.clone(), main.clone());
         dialog
             .title(tr("Renombrar escena", "Rename scene"))
             .w(px(420.))
-            .child(Input::new(&input))
+            // El margen deja sitio al halo del campo enfocado.
+            .child(div().py_1().child(Input::new(&input)))
             .footer(
                 DialogFooter::new()
                     .child(DialogClose::new().trigger(|b: Button| b.label(tr("Cancelar", "Cancel"))))
@@ -371,6 +372,12 @@ pub fn rename_scene(m: &mut MainView, window: &mut Window, cx: &mut Context<Main
                 main.update(cx, |m, cx| m.rename_scene_by_id(scene_id, name, cx)).ok();
                 true
             })
+    });
+    // Después de abrirlo, que es cuando el diálogo toma el foco: así se escribe
+    // directamente, encima del nombre que tenía.
+    field.update(cx, |state, cx| {
+        state.focus(window, cx);
+        state.select_all(window, cx);
     });
 }
 
@@ -386,7 +393,6 @@ struct SourceEditor {
     /// Del texto en movimiento.
     speed: Option<Entity<InputState>>,
     path: Option<Entity<InputState>>,
-    rect: [Entity<InputState>; 4],
     /// Izquierda, arriba, derecha, abajo (píxeles de la imagen original).
     crop: Option<[Entity<InputState>; 4]>,
     opacity: Entity<SliderState>,
@@ -572,16 +578,14 @@ impl SourceEditor {
         }
         .map(|value| {
             let slider = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.01).default_value(value));
-            subs.push(cx.subscribe_in(&slider, window, |this: &mut Self, _, _: &SliderEvent, window, cx| {
-                this.apply(window, cx)
-            }));
+            subs.push(cx.subscribe(&slider, |this: &mut Self, _, _: &SliderEvent, cx| this.apply(cx)));
             slider
         });
         let mut field = |value: String, placeholder: &'static str, cx: &mut Context<Self>| {
             let state = cx.new(|cx| InputState::new(window, cx).default_value(value).placeholder(placeholder));
-            subs.push(cx.subscribe_in(&state, window, |this: &mut Self, _, ev: &InputEvent, window, cx| {
+            subs.push(cx.subscribe(&state, |this: &mut Self, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
-                    this.apply(window, cx);
+                    this.apply(cx);
                 }
             }));
             state
@@ -654,12 +658,6 @@ impl SourceEditor {
             }
             _ => {}
         }
-        let rect = [
-            field(format!("{:.0}", source.x), "X", cx),
-            field(format!("{:.0}", source.y), "Y", cx),
-            field(format!("{:.0}", source.w), tr("Ancho", "Width"), cx),
-            field(format!("{:.0}", source.h), tr("Alto", "Height"), cx),
-        ];
         let c = source.crop;
         let crop = source.kind.supports_crop().then(|| {
             [
@@ -689,9 +687,7 @@ impl SourceEditor {
             _ => None,
         };
         let opacity = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.01).default_value(source.opacity));
-        subs.push(cx.subscribe_in(&opacity, window, |this: &mut Self, _, _: &SliderEvent, window, cx| {
-            this.apply(window, cx)
-        }));
+        subs.push(cx.subscribe(&opacity, |this: &mut Self, _, _: &SliderEvent, cx| this.apply(cx)));
         let ticker = countdown.is_some().then(|| {
             cx.spawn(async move |this, cx| {
                 loop {
@@ -733,7 +729,6 @@ impl SourceEditor {
             color,
             speed,
             path,
-            rect,
             crop,
             opacity,
             countdown,
@@ -754,7 +749,7 @@ impl SourceEditor {
     }
 
     /// Vuelca los campos válidos a la fuente; los inválidos se ignoran sin tocar el valor actual.
-    fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply(&mut self, cx: &mut Context<Self>) {
         let read = |state: &Entity<InputState>, cx: &App| state.read(cx).value().to_string();
         let number = |state: &Entity<InputState>, cx: &App| {
             read(state, cx).trim().replace(',', ".").parse::<f32>().ok().filter(|v| v.is_finite())
@@ -765,7 +760,6 @@ impl SourceEditor {
         let color = self.color.as_ref().and_then(|s| parse_hex_color(&read(s, cx)));
         let speed = self.speed.as_ref().and_then(|s| number(s, cx));
         let path = self.path.as_ref().map(|s| read(s, cx));
-        let rect: Vec<Option<f32>> = self.rect.iter().map(|s| number(s, cx)).collect();
         let crop: Option<Vec<Option<f32>>> = self.crop.as_ref().map(|fields| {
             fields.iter().map(|s| number(s, cx).filter(|v| (0.0..=32768.0).contains(v))).collect()
         });
@@ -787,10 +781,9 @@ impl SourceEditor {
         let id = self.source_id;
         let chat = self.chat.as_ref();
         let alerts = self.alerts.as_ref();
-        let recropped = self
-            .main
+        self.main
             .update(cx, |m, cx| {
-                // Posición y recorte del lienzo que se edita.
+                // El recorte es el del lienzo que se edita.
                 let Some(current) = m.edit_source(id, |source| {
                     if !name.trim().is_empty() {
                         source.name = name.trim().to_string();
@@ -843,18 +836,6 @@ impl SourceEditor {
                         }
                         _ => {}
                     }
-                    if let Some(v) = rect[0].filter(|v| (-32768.0..=32768.0).contains(v)) {
-                        source.x = v;
-                    }
-                    if let Some(v) = rect[1].filter(|v| (-32768.0..=32768.0).contains(v)) {
-                        source.y = v;
-                    }
-                    if let Some(v) = rect[2].filter(|v| (1.0..=32768.0).contains(v)) {
-                        source.w = v;
-                    }
-                    if let Some(v) = rect[3].filter(|v| (1.0..=32768.0).contains(v)) {
-                        source.h = v;
-                    }
                     source.opacity = opacity.clamp(0., 1.);
                     if let Some((radius, border, border_rgb)) = effect_fields {
                         let fx = &mut source.effects;
@@ -870,7 +851,7 @@ impl SourceEditor {
                     }
                     source.crop
                 }) else {
-                    return false;
+                    return;
                 };
                 // Los campos vacíos o inválidos conservan el valor actual.
                 let crop = crop.map(|v| Crop {
@@ -879,30 +860,15 @@ impl SourceEditor {
                     right: v[2].unwrap_or(current.right),
                     bottom: v[3].unwrap_or(current.bottom),
                 });
-                // Cambiar el texto de una cuenta atrás puede redimensionar su caja.
-                let (countdown_changed, resized) = match countdown {
-                    Some(input) => m.edit_countdown_silent(id, |c| input.apply_to(c)),
-                    None => (false, false),
-                };
-                let recropped = match crop.filter(|c| *c != current) {
-                    Some(crop) => {
-                        m.set_crop(id, crop, cx);
-                        true
-                    }
-                    None => false,
-                };
-                if !recropped {
-                    let _ = countdown_changed;
-                    m.scene_changed(cx);
+                if let Some(input) = countdown {
+                    m.edit_countdown_silent(id, |c| input.apply_to(c));
                 }
-                recropped || resized
+                match crop.filter(|c| *c != current) {
+                    Some(crop) => m.set_crop(id, crop, cx),
+                    None => m.scene_changed(cx),
+                }
             })
-            .unwrap_or(false);
-        // Recortar (o reajustar una cuenta atrás) mueve y redimensiona la caja:
-        // los campos de geometría deben reflejarlo.
-        if recropped {
-            self.reload_rect(window, cx);
-        }
+            .ok();
         cx.notify();
     }
 
@@ -1552,32 +1518,10 @@ impl SourceEditor {
         )
     }
 
-    /// Quita el recorte y refleja la nueva geometría en todos los campos.
-    fn reset_crop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.source_id;
-        self.main.update(cx, |m, cx| m.set_crop(id, Crop::default(), cx)).ok();
-        for state in self.crop.iter().flatten() {
-            state.update(cx, |s, cx| s.set_value("0", window, cx));
-        }
-        self.reload_rect(window, cx);
-    }
-
-    /// Tras «ajustar» o «centrar», refleja en los campos la geometría resultante.
-    fn reload_rect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(main) = self.main.upgrade() else { return };
-        let Some(source) = main.read(cx).source(self.source_id) else { return };
-        for (state, value) in self.rect.iter().zip([source.x, source.y, source.w, source.h]) {
-            state.update(cx, |s, cx| s.set_value(format!("{value:.0}"), window, cx));
-        }
-    }
-
     /// Cambios de la cuenta atrás que no pasan por un campo de texto (botones, menús).
-    fn update_countdown(&mut self, edit: impl FnOnce(&mut Countdown), window: &mut Window, cx: &mut Context<Self>) {
+    fn update_countdown(&mut self, edit: impl FnOnce(&mut Countdown), cx: &mut Context<Self>) {
         let id = self.source_id;
-        let resized = self.main.update(cx, |m, cx| m.edit_countdown(id, edit, cx)).unwrap_or(false);
-        if resized {
-            self.reload_rect(window, cx);
-        }
+        self.main.update(cx, |m, cx| m.edit_countdown(id, edit, cx)).ok();
         cx.notify();
     }
 
@@ -1587,7 +1531,7 @@ impl SourceEditor {
                 state.update(cx, |s, cx| s.set_value(value.to_string(), window, cx));
             }
         }
-        self.update_countdown(move |c| c.duration_secs = secs, window, cx);
+        self.update_countdown(move |c| c.duration_secs = secs, cx);
     }
 
     fn countdown_rows(&self, c: &Countdown, cx: &Context<Self>) -> Vec<Div> {
@@ -1635,9 +1579,9 @@ impl SourceEditor {
                     .gap_2()
                     .child(
                         Button::new("countdown-toggle").small().primary().icon(toggle_icon.icon()).label(toggle_label).on_click(
-                            cx.listener(|this, _: &ClickEvent, window, cx| {
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
                                 let now = now_ms();
-                                this.update_countdown(move |c| c.toggle(now), window, cx);
+                                this.update_countdown(move |c| c.toggle(now), cx);
                             }),
                         ),
                     )
@@ -1648,8 +1592,8 @@ impl SourceEditor {
                             .icon(AppIcon::RotateCcw.icon())
                             .label(tr("Reiniciar", "Reset"))
                             .disabled(stopped)
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.update_countdown(Countdown::reset, window, cx)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.update_countdown(Countdown::reset, cx)
                             })),
                     )
                     .child(div().flex_1().text_sm().text_right().child(status)),
@@ -1660,14 +1604,14 @@ impl SourceEditor {
                 v_flex()
                     .gap_2()
                     .child(
-                        flag("countdown-auto-start", c.auto_start, cx, |this, on, window, cx| {
-                            this.update_countdown(move |c| c.auto_start = on, window, cx)
+                        flag("countdown-auto-start", c.auto_start, cx, |this, on, _, cx| {
+                            this.update_countdown(move |c| c.auto_start = on, cx)
                         })
                         .label(tr("Iniciar automáticamente al mostrar", "Start automatically when shown")),
                     )
                     .child(
-                        flag("countdown-auto-reset", c.auto_reset, cx, |this, on, window, cx| {
-                            this.update_countdown(move |c| c.auto_reset = on, window, cx)
+                        flag("countdown-auto-reset", c.auto_reset, cx, |this, on, _, cx| {
+                            this.update_countdown(move |c| c.auto_reset = on, cx)
                         })
                         .label(tr("Reiniciar automáticamente al mostrar", "Reset automatically when shown")),
                     ),
@@ -1715,8 +1659,8 @@ impl SourceEditor {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(flag("countdown-bg", style.background, cx, |this, on, window, cx| {
-                                this.update_countdown(move |c| c.style.background = on, window, cx)
+                            .child(flag("countdown-bg", style.background, cx, |this, on, _, cx| {
+                                this.update_countdown(move |c| c.style.background = on, cx)
                             }))
                             .child(hint(
                                 if style.background {
@@ -1751,8 +1695,8 @@ fn countdown_picker<T: Copy + PartialEq + 'static>(
     current: T,
     set: fn(&mut Countdown, T),
 ) -> AnyElement {
-    dropdown(id, options, current, false, move |value, window, cx| {
-        editor.update(cx, |this, cx| this.update_countdown(|c| set(c, value), window, cx)).ok();
+    dropdown(id, options, current, false, move |value, _, cx| {
+        editor.update(cx, |this, cx| this.update_countdown(|c| set(c, value), cx)).ok();
     })
 }
 
@@ -1836,7 +1780,6 @@ impl Render for SourceEditor {
         // Tamaño original y recorte actual, para orientar al usuario.
         let native = main.as_ref().and_then(|main| main.read(cx).engine.native_size(id));
         let crop = current.as_ref().map(|s| s.crop).unwrap_or_default();
-        let cropped = !crop.is_empty();
         let crop_hint = match native {
             Some(n) => {
                 let (vw, vh) = crop.visible(n);
@@ -1924,20 +1867,6 @@ impl Render for SourceEditor {
                     app,
                 ))
             })
-            .child(row(
-                tr("Posición", "Position"),
-                h_flex().gap_2().child(Input::new(&self.rect[0]).prefix(div().text_xs().child("X"))).child(
-                    Input::new(&self.rect[1]).prefix(div().text_xs().child("Y")),
-                ),
-                app,
-            ))
-            .child(row(
-                tr("Tamaño", "Size"),
-                h_flex().gap_2().child(Input::new(&self.rect[2]).prefix(div().text_xs().child(tr("An", "W")))).child(
-                    Input::new(&self.rect[3]).prefix(div().text_xs().child(tr("Al", "H"))),
-                ),
-                app,
-            ))
             .when_some(self.crop.as_ref(), |el, [left, top, right, bottom]| {
                 el.child(row(
                     tr("Recorte (px)", "Crop (px)"),
@@ -1968,62 +1897,34 @@ impl Render for SourceEditor {
                 app,
             ))
             .children(effect_rows)
-            .child(row(
-                tr("Ajuste", "Arrange"),
-                h_flex()
-                    .gap_2()
-                    .child(Button::new("fit").small().outline().label(tr("Ajustar al lienzo", "Fit to canvas")).on_click(cx.listener(
-                        move |this, _: &ClickEvent, window, cx| {
-                            this.main.update(cx, |m, cx| m.fit_to_canvas(id, cx)).ok();
-                            this.reload_rect(window, cx);
-                        },
-                    )))
-                    .child(Button::new("center").small().outline().label(tr("Centrar", "Center")).on_click(cx.listener(
-                        move |this, _: &ClickEvent, window, cx| {
-                            this.main.update(cx, |m, cx| m.center_source(id, cx)).ok();
-                            this.reload_rect(window, cx);
-                        },
-                    )))
-                    .when(is_countdown, |el| {
-                        el.child(
-                            Button::new("actual-size")
-                                .small()
-                                .outline()
-                                .label(tr("Tamaño real", "Actual size"))
-                                .tooltip(tr("Caja al tamaño de la letra (1:1), sin escalar", "Box at the font size (1:1), unscaled"))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                    this.main.update(cx, |m, cx| m.countdown_actual_size(id, cx)).ok();
-                                    this.reload_rect(window, cx);
-                                })),
-                        )
-                    })
-                    .when(self.crop.is_some(), |el| {
-                        el.child(
-                            Button::new("reset-crop")
-                                .small()
-                                .outline()
-                                .label(tr("Quitar recorte", "Remove crop"))
-                                .disabled(!cropped)
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.reset_crop(window, cx))),
-                        )
-                    }),
-                app,
-            ))
     }
 }
 
 pub fn edit_source(m: &mut MainView, id: u64, window: &mut Window, cx: &mut Context<MainView>) {
     let main = cx.entity().downgrade();
     let Some(source) = m.source(id) else { return };
-    let title = format!("{} · {}", source.kind.type_label(), source.name);
+    let icon = source_icon(&source.kind);
     let entity = cx.new(|cx| SourceEditor::new(m, id, source, main, window, cx));
+    let name = entity.read(cx).name.clone();
     // Cacheado: la capa de diálogos se rehace con cada frame del preview.
     let body = cx.new(|_| super::measured::Measured::new(entity));
     window.open_dialog(cx, move |dialog, _, cx| {
+        // Como en la lista de fuentes. El nombre cambia a la vez que su campo.
+        let title = h_flex()
+            .gap_2()
+            .pr_6()
+            .child(icon.clone().text_color(cx.theme().muted_foreground))
+            .child(div().min_w_0().truncate().child(name.read(cx).value()));
         dialog
-            .title(title.clone())
+            .title(title)
             .w(px(520.))
-            .child(div().max_h(px(560.)).overflow_y_scrollbar().child(super::measured::Measured::element(&body, cx)))
+            // El desplazamiento recorta: el margen deja sitio al halo del campo
+            // enfocado, y el negativo mantiene la alineación con el título.
+            .child(
+                div().mx(px(-4.)).child(
+                    div().max_h(px(568.)).overflow_y_scrollbar().child(div().p(px(4.)).child(super::measured::Measured::element(&body, cx))),
+                ),
+            )
             .footer(DialogFooter::new().child(DialogClose::new().trigger(|b: Button| b.primary().label(tr("Hecho", "Done")))))
     });
 }

@@ -266,7 +266,7 @@ pub fn run(args: &[String]) -> i32 {
         save_png(engine.preview_frame(preview_canvas), &path.replace(".png", "-antes.png"));
     }
     let path = match engine.start_record(&config) {
-        Ok(path) => path,
+        Ok(recording) => recording.path,
         Err(e) => {
             eprintln!("FALLO start_record: {e:#}");
             return 1;

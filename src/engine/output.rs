@@ -31,6 +31,8 @@ pub enum DestState {
 pub struct DestStatus {
     pub id: u64,
     pub name: String,
+    /// Modo de la clave publicada, independiente de los ajustes posteriores.
+    pub test_mode: bool,
     delivery: Mutex<Delivery>,
     video_bytes_sent: AtomicU64,
     pub dropped_frames: AtomicU64,
@@ -106,6 +108,8 @@ impl DestStatus {
         Self {
             id: dest.id,
             name: dest.name.clone(),
+            test_mode: dest.platform == crate::config::Platform::Twitch
+                && dest.key.trim().split_once('?').is_some_and(|(_, query)| query.split('&').any(|p| p == "bandwidthtest=true")),
             delivery: Mutex::new(Delivery::new(DestState::Connecting)),
             video_bytes_sent: AtomicU64::new(0),
             dropped_frames: AtomicU64::new(0),

@@ -13,7 +13,7 @@ use super::flv::{self, MediaPacket, StreamInfo};
 use super::gpu::{EncoderStatus, GpuSampler, GpuStats, Renderer};
 use super::media::VideoControl;
 use super::output::{BroadcastOptions, Broadcaster, DestState, Headers, OutputWorkers, QueueSample};
-use super::recorder::Recorder;
+use super::recorder::{Recorder, Recording};
 use super::segment::Segmenter;
 use super::sys::PixelBuffer;
 use super::video_encoder::{FrameTick, KeyframeNeed, KeyframeRequester, VideoEncoder, VideoEncoderConfig};
@@ -27,7 +27,6 @@ use objc2_core_video::{kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelF
 use parking_lot::{Mutex, RwLock};
 use std::any::Any;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -281,6 +280,7 @@ struct Transition {
 #[derive(Clone, Debug, Default)]
 pub struct DestStats {
     pub id: u64,
+    pub test_mode: bool,
     pub state: Option<DestState>,
     pub kbps: u32,
     pub dropped_frames: u64,
@@ -349,6 +349,7 @@ impl Stats {
             self.total_kbps += kbps;
             self.dests.push(DestStats {
                 id: status.id,
+                test_mode: status.test_mode,
                 state: Some(status.state()),
                 kbps,
                 dropped_frames: status.dropped_frames.load(Ordering::Relaxed),
@@ -419,8 +420,7 @@ struct Inner {
     output_workers: OutputWorkers,
     stream_started: Mutex<Option<Instant>>,
     record_started: Mutex<Option<Instant>>,
-    last_record_path: Mutex<Option<PathBuf>>,
-    last_record_error: Mutex<Arc<Mutex<Option<String>>>>,
+    last_record: Mutex<Option<Recording>>,
     render_fps_x100: AtomicU32,
     frames_lagged: AtomicU64,
     running: AtomicBool,
@@ -649,8 +649,7 @@ impl Engine {
             output_workers: OutputWorkers::default(),
             stream_started: Mutex::new(None),
             record_started: Mutex::new(None),
-            last_record_path: Mutex::new(None),
-            last_record_error: Default::default(),
+            last_record: Mutex::new(None),
             render_fps_x100: AtomicU32::new(0),
             frames_lagged: AtomicU64::new(0),
             running: AtomicBool::new(true),
@@ -1143,7 +1142,18 @@ impl Engine {
     }
 
     pub fn is_recording(&self) -> bool {
-        self.inner.record_started.lock().is_some()
+        self.inner.record_started.lock().is_some() && self.record_error().is_none()
+    }
+
+    fn record_error(&self) -> Option<String> {
+        self.inner.last_record.lock().as_ref().and_then(Recording::error)
+    }
+
+    /// Una notificación tardía de otro archivo no debe detener la grabación actual.
+    pub fn stop_failed_record(&self) {
+        if self.inner.record_started.lock().is_some() && self.record_error().is_some() {
+            self.stop_record();
+        }
     }
 
     pub fn start_stream(&self, config: &Config) -> Result<()> {
@@ -1353,12 +1363,13 @@ impl Engine {
     }
 
     /// Graba el lienzo principal.
-    pub fn start_record(&self, config: &Config) -> Result<PathBuf> {
+    pub fn start_record(&self, config: &Config) -> Result<Recording> {
         if !self.inner.running.load(Ordering::Relaxed) {
             bail!(tr("Midulive se está cerrando", "Midulive is closing"));
         }
-        if let Some(path) = self.inner.last_record_path.lock().clone().filter(|_| self.is_recording()) {
-            return Ok(path);
+        self.stop_failed_record();
+        if self.is_recording() && let Some(recording) = self.inner.last_record.lock().clone() {
+            return Ok(recording);
         }
         let (hub, info, requester) = self.ensure_recording_pipeline(config)?;
         let headers = hub.headers.lock().clone();
@@ -1366,16 +1377,14 @@ impl Engine {
             &config.output.record_dir, info, headers, requester.clone(), &self.inner.output_workers,
         );
         match result {
-            Ok(recorder) => {
-                let path = recorder.path.clone();
-                *self.inner.last_record_error.lock() = recorder.error.clone();
+            Ok((recorder, recording)) => {
+                *self.inner.last_record.lock() = Some(recording.clone());
                 *hub.recorder.write() = Some(recorder);
                 hub.sync_headers();
                 requester(None, KeyframeNeed::Now);
                 *self.inner.record_started.lock() = Some(Instant::now());
-                *self.inner.last_record_path.lock() = Some(path.clone());
                 self.inner.sync_captures();
-                Ok(path)
+                Ok(recording)
             }
             Err(e) => {
                 self.end_idle_pipelines();
@@ -1384,8 +1393,9 @@ impl Engine {
         }
     }
 
-    pub fn stop_record(&self) -> Option<PathBuf> {
-        let mut path = None;
+    /// Al cerrar el canal, el grabador drena la cola. Sólo `Recording::wait`
+    /// confirma si el archivo se terminó de guardar.
+    pub fn stop_record(&self) {
         let hubs: Vec<Arc<Hub>> = {
             let guard = self.inner.session.lock();
             guard.as_ref().map(|s| {
@@ -1393,15 +1403,11 @@ impl Engine {
             }).unwrap_or_default()
         };
         for hub in hubs {
-            if let Some(r) = hub.recorder.write().take() {
-                // Al cerrarse el canal, el grabador drena la cola y finaliza el archivo.
-                path = Some(r.path);
-            }
+            hub.recorder.write().take();
         }
         *self.inner.record_started.lock() = None;
         self.end_idle_pipelines();
         self.inner.sync_captures();
-        path
     }
 
     /// Picos de audio desde la última lectura (para los vúmetros).
@@ -1422,7 +1428,8 @@ impl Engine {
         // Cada lock en su propia sentencia: los temporales de un literal de struct
         // viven hasta el final de la expresión y se bloquearían entre sí.
         let stream_started = *inner.stream_started.lock();
-        let record_started = *inner.record_started.lock();
+        let record_error = self.record_error();
+        let record_started = inner.record_started.lock().filter(|_| record_error.is_none());
         let mut stats = Stats {
             render_fps: inner.render_fps_x100.load(Ordering::Relaxed) as f32 / 100.0,
             frames_lagged: inner.frames_lagged.load(Ordering::Relaxed),
@@ -1430,6 +1437,7 @@ impl Engine {
             record_secs: record_started.map(|t| t.elapsed().as_secs()).unwrap_or(0),
             streaming: stream_started.is_some(),
             recording: record_started.is_some(),
+            record_error,
             ..Stats::default()
         };
         let session = inner.session.lock();
@@ -1462,7 +1470,6 @@ impl Engine {
             }
         }
         drop(session);
-        stats.record_error = inner.last_record_error.lock().lock().clone();
         let (cpu, mem) = inner.cpu.lock().sample();
         stats.cpu_percent = cpu;
         stats.mem_mb = mem;
@@ -2381,7 +2388,7 @@ fn recording_quality_uses_dedicated_high_bitrate_encoder_and_releases_cleanly() 
         let expected_kind = if hevc { expected_kind } else { EncoderKind::H264Hardware };
 
         let (engine, _preview) = Engine::new(&cfg);
-        let path = engine.start_record(&cfg).unwrap();
+        let path = engine.start_record(&cfg).unwrap().path;
         {
             let guard = engine.inner.session.lock();
             let session = guard.as_ref().unwrap();
@@ -2447,7 +2454,7 @@ fn repeated_publications_release_native_sessions() {
         engine.stop_record();
         engine.wait_for_outputs();
         assert!(engine.stats().record_error.is_none());
-        assert!(recording.metadata().unwrap().len() > 0);
+        assert!(recording.path.metadata().unwrap().len() > 0);
         // El compositor puede conservar el último snapshot hasta su siguiente tick.
         let deadline = Instant::now() + Duration::from_secs(2);
         while encoder.strong_count() != 0 || hub.strong_count() != 0 {

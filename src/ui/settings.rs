@@ -411,12 +411,43 @@ impl SettingsView {
         });
     }
 
-    fn remove_dest(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.dests.retain(|d| d.id != id);
-        self.main.update(cx, |m, cx| {
-            m.config.destinations.retain(|d| d.id != id);
-            m.settings_changed(cx);
-        });
+    fn remove_dest(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let m = self.main.read(cx);
+        let Some(dest) = m.config.destinations.iter().find(|d| d.id == id) else { return };
+        let detail = if m.engine.is_streaming() {
+            tr(
+                "Se desconectará este destino y se borrarán sus ajustes. Si es el último, terminará la transmisión.",
+                "This destination will be disconnected and its settings deleted. If it's the last one, the stream will end.",
+            )
+        } else {
+            tr("Se borrarán el servidor y la clave de emisión de este destino.", "This destination's server and stream key will be deleted.")
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &trf!("¿Eliminar {}?", "Remove {}?", dest.name),
+            Some(detail),
+            &[PromptButton::cancel(tr("Cancelar", "Cancel")), PromptButton::new(tr("Eliminar", "Remove"))],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(1) {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                this.main.update(cx, |m, cx| {
+                    m.disconnect_destination(id);
+                    m.config.destinations.retain(|d| d.id != id);
+                    m.settings_changed(cx);
+                });
+                this.dests.retain(|d| d.id != id);
+                if this.expanded == Some(id) {
+                    this.expanded = None;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 }
 
@@ -576,6 +607,9 @@ enum TwitchOption {
 /// Cambia una opción de Twitch del destino `id`.
 fn set_twitch(main: &Entity<MainView>, id: u64, option: TwitchOption) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
     on(main, move |m: &mut MainView, on: &bool, _, cx| {
+        if matches!(option, TwitchOption::TestMode) && m.engine.is_streaming() {
+            return;
+        }
         if let Some(d) = m.config.destinations.iter_mut().find(|d| d.id == id) {
             match option {
                 TwitchOption::Enhanced => d.enhanced = *on,
@@ -595,21 +629,22 @@ fn twitch_block(ix: usize, dest: &Destination, main: &Entity<MainView>, m: &Main
     let main = main.clone();
     let id = dest.id;
     let vertical_on = m.config.vertical.enabled;
+    let streaming = m.engine.is_streaming();
     let status = (dest.enhanced && m.stats.streaming).then(|| m.stats.enhanced.clone()).flatten().map(|state| match state {
         EnhancedState::Preparing => {
             (tr("Pidiendo las calidades a Twitch…", "Requesting qualities from Twitch…").to_string(), theme.muted_foreground)
         }
         EnhancedState::Active { summary, warning } => (
             match warning {
-                Some(w) => trf!("En directo: {summary}. Aviso de Twitch: {w}", "Live: {summary}. Twitch warning: {w}"),
-                None => trf!("En directo: {summary}", "Live: {summary}"),
+                Some(w) => trf!("Calidades: {summary}. Aviso de Twitch: {w}", "Qualities: {summary}. Twitch warning: {w}"),
+                None => trf!("Calidades: {summary}", "Qualities: {summary}"),
             },
             palette::ok(),
         ),
         EnhancedState::Fallback(reason) => (
             trf!(
-                "No disponible ({reason}). Twitch recibe la emisión normal.",
-                "Unavailable ({reason}). Twitch gets the regular stream."
+                "No disponible ({reason}). Se usa la configuración estándar.",
+                "Unavailable ({reason}). Using standard stream settings."
             ),
             palette::warn(),
         ),
@@ -662,7 +697,7 @@ fn twitch_block(ix: usize, dest: &Destination, main: &Entity<MainView>, m: &Main
                 "Only works with Twitch on the main canvas; on the vertical one it streams as usual.",
             )))
         })
-        .when(dest.enhanced && m.engine.is_streaming() && status.is_none(), |el| {
+        .when(dest.enhanced && streaming && status.is_none(), |el| {
             el.child(hint(tr("Se aplicará en la próxima emisión.", "Applies from the next stream.")))
         })
         .when_some(status, |el, (text, color)| el.child(div().text_xs().text_color(color).child(text)))
@@ -675,15 +710,20 @@ fn twitch_block(ix: usize, dest: &Destination, main: &Entity<MainView>, m: &Main
                     Switch::new(("twitch-test", ix))
                         .small()
                         .checked(dest.bandwidth_test)
+                        .disabled(streaming)
                         .on_change(set_twitch(&main, id, TwitchOption::TestMode)),
                 ),
         )
-        .child(hint(tr(
-            "Twitch recibe la emisión pero no la publica ni avisa a tus seguidores (bandwidthtest). \
-             Sirve para probar la conexión y Enhanced Broadcasting.",
-            "Twitch receives the stream but doesn't publish it or notify your followers (bandwidthtest). \
-             Useful for testing the connection and Enhanced Broadcasting.",
-        )))
+        .child(hint(if streaming {
+            tr("Detén la transmisión para cambiar el modo prueba.", "Stop streaming to change test mode.")
+        } else {
+            tr(
+                "Twitch recibe la emisión pero no la publica ni avisa a tus seguidores (bandwidthtest). \
+                 Sirve para probar la conexión y Enhanced Broadcasting.",
+                "Twitch receives the stream but doesn't publish it or notify your followers (bandwidthtest). \
+                 Useful for testing the connection and Enhanced Broadcasting.",
+            )
+        }))
         .when(dest.bandwidth_test, |el| {
             el.child(
                 h_flex().child(
@@ -800,7 +840,7 @@ impl SettingsView {
                 cx.notify();
             }
         });
-        let remove = cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_dest(id, cx));
+        let remove = cx.listener(move |this, _: &ClickEvent, window, cx| this.remove_dest(id, window, cx));
         let cx: &App = cx;
         let main = self.main.clone();
         let m = main.read(cx);
@@ -937,14 +977,14 @@ impl SettingsView {
                 })
                 .when(named, |el| {
                     el.child(
-                        h_flex().justify_end().child(
+                        h_flex().justify_end().child(div().debug_selector(move || format!("remove-destination-{ix}")).child(
                             Button::new(("settings-dest-del", ix))
                                 .ghost()
                                 .small()
                                 .icon(IconName::Delete)
                                 .label(tr("Eliminar destino", "Remove destination"))
                                 .on_click(remove),
-                        ),
+                        )),
                     )
                 })
         });
@@ -1636,5 +1676,40 @@ impl Render for SettingsView {
                         .id(("settings-body", tab)),
                 ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TwitchOption, set_twitch};
+    use crate::config::Platform;
+    use crate::ui::{test_support, ui_tests};
+    use gpui_kit::{AppContext as _, TestAppContext};
+
+    #[gpui_kit::test]
+    fn twitch_test_mode_is_locked_for_the_whole_stream(cx: &mut TestAppContext) {
+        let (handle, main) = ui_tests::open(cx);
+        let id = main.update(cx, |m, _| {
+            let mut dest = test_support::local_dest();
+            dest.platform = Platform::Twitch;
+            let id = dest.id;
+            m.config.destinations = vec![dest];
+            id
+        });
+        let change = set_twitch(&main, id, TwitchOption::TestMode);
+        cx.update_window(handle, |_, window, cx| {
+            for initial in [false, true] {
+                change(&initial, window, cx);
+                main.update(cx, |m, _| m.engine.start_stream(&m.config).unwrap());
+                change(&!initial, window, cx);
+                main.update(cx, |m, _| {
+                    assert_eq!(m.config.destinations[0].test_mode(), initial);
+                    assert_eq!(m.engine.stats().dests[0].test_mode, initial);
+                    m.engine.stop_stream();
+                });
+            }
+        })
+        .unwrap();
+        main.update(cx, |m, _| m.engine.shutdown());
     }
 }

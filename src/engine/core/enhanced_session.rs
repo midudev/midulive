@@ -408,9 +408,7 @@ impl Engine {
             stats.dests.push(DestStats {
                 id,
                 state: Some(DestState::Connecting),
-                kbps: 0,
-                dropped_frames: 0,
-                total_frames: 0,
+                ..DestStats::default()
             });
         }
         stats.enhanced = self.inner.enhanced.state.lock().clone();

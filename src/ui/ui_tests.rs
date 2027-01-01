@@ -9,6 +9,7 @@ use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, TestAppContext};
 
 mod canvases;
 mod editing;
+mod outputs;
 mod bench;
 
 fn test_config() -> Config {
@@ -66,7 +67,7 @@ fn quit_can_be_cancelled_during_a_stream_and_recording(cx: &mut TestAppContext) 
     let main = shell.read_with(cx, |s, _| s.main().clone());
     let path = main.update(cx, |m, _| {
         m.engine.start_stream(&m.config).unwrap();
-        m.engine.start_record(&m.config).unwrap()
+        m.engine.start_record(&m.config).unwrap().path
     });
     cx.update_window(window, |_, window, cx| {
         main.update(cx, |m, cx| settings::open(m, window, cx));
@@ -543,10 +544,10 @@ mod countdown {
             m.edit_countdown(id, crate::config::Countdown::reset, cx);
             let before = m.source(id).unwrap().rect();
             // Sólo el color: la caja no cambia.
-            assert!(!m.edit_countdown(id, |c| c.style.rgb = 0xFF0000, cx));
+            m.edit_countdown(id, |c| c.style.rgb = 0xFF0000, cx);
             assert_eq!(m.source(id).unwrap().rect(), before);
             // Letra al doble: la caja crece alrededor de su centro.
-            assert!(m.edit_countdown(id, |c| c.style.size *= 2., cx));
+            m.edit_countdown(id, |c| c.style.size *= 2., cx);
             let after = m.source(id).unwrap().rect();
             assert!(after.2 > before.2 * 1.6 && after.3 > before.3 * 1.6, "{before:?} → {after:?}");
             let center = |r: (f32, f32, f32, f32)| (r.0 + r.2 / 2., r.1 + r.3 / 2.);
@@ -555,7 +556,7 @@ mod countdown {
             // Una caja escalada a mano conserva su escala al cambiar el texto.
             let source = m.source_mut(id).unwrap();
             (source.w, source.h) = (after.2 / 2., after.3 / 2.);
-            assert!(m.edit_countdown(id, |c| c.style.prefix = "Empezamos en".into(), cx));
+            m.edit_countdown(id, |c| c.style.prefix = "Empezamos en".into(), cx);
             let SourceKind::Countdown(c) = &m.source(id).unwrap().kind else { unreachable!() };
             let (w, _) = countdown_size(c).unwrap();
             let scaled = m.source(id).unwrap().w;
@@ -708,7 +709,7 @@ fn status_bar_fps_menu_changes_the_frame_rate(cx: &mut TestAppContext) {
         m.set_hide_notifications(false, cx);
         assert!(!m.config.hide_notifications);
         m.set_hide_notifications(true, cx);
-        let path = m.engine.start_record(&m.config).unwrap();
+        let path = m.engine.start_record(&m.config).unwrap().path;
         m.set_fps(24, cx);
         assert_eq!(m.config.video.fps, 60, "no cambia mientras se graba");
         path
@@ -764,10 +765,9 @@ fn resync_button_realigns_a_running_broadcast_twice(cx: &mut TestAppContext) {
     let mut cx = gpui_kit::VisualTestContext::from_window(handle, cx);
     cx.update(|window, cx| frame(window, cx));
     assert!(cx.debug_bounds("resync-stream").is_none());
-    let recording = main.update(&mut cx, |m, _| {
-        let path = m.engine.start_record(&m.config).unwrap();
+    main.update(&mut cx, |m, _| {
+        m.engine.start_record(&m.config).unwrap();
         m.engine.start_stream(&m.config).unwrap();
-        path
     });
     let deadline = Instant::now() + Duration::from_secs(10);
     let next = || received.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
@@ -802,7 +802,8 @@ fn resync_button_realigns_a_running_broadcast_twice(cx: &mut TestAppContext) {
     }
     main.update(&mut cx, |m, cx| {
         assert!(m.engine.is_streaming());
-        assert_eq!(m.engine.stop_record(), Some(recording));
+        m.engine.stop_record();
+        assert!(!m.engine.is_recording());
         m.engine.stop_stream();
         assert!(!m.engine.resync_stream());
         m.stats = m.engine.stats();

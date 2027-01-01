@@ -3,7 +3,9 @@
 
 use super::main_view::HOLD_TO_TOGGLE;
 use super::test_support::{frame, local_dest, open_shell, test_config};
-use crate::config::{Canvas, Config, Source, SourceKind};
+use crate::config::{Canvas, Config, Countdown, Scene, Source, SourceKind};
+use crate::engine::compositor::countdown_size;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::{
     AppContext as _, Bounds, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext, point, px, size,
 };
@@ -22,6 +24,22 @@ fn config_with_box() -> (Config, u64) {
 fn on_screen(rect: Bounds<Pixels>, canvas: (u32, u32), x: f32, y: f32) -> gpui_kit::Point<Pixels> {
     let k = f32::from(rect.size.width) / canvas.0 as f32;
     point(rect.origin.x + px(x * k), rect.origin.y + px(y * k))
+}
+
+/// Los dos clics de un doble clic, tal como los cuenta macOS.
+fn double_click(cx: &mut VisualTestContext, position: gpui_kit::Point<Pixels>) {
+    let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+    for click_count in 1..=2 {
+        cx.simulate_event(gpui_kit::MouseDownEvent { position, button, modifiers, click_count, first_mouse: false });
+        cx.simulate_event(gpui_kit::MouseUpEvent { position, button, modifiers, click_count });
+    }
+}
+
+/// Clic derecho, y el frame en el que aparece el menú contextual.
+fn right_click(cx: &mut VisualTestContext, position: gpui_kit::Point<Pixels>) {
+    cx.simulate_mouse_down(position, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(position, MouseButton::Right, Modifiers::default());
+    cx.update(|window, cx| frame(window, cx));
 }
 
 #[gpui_kit::test]
@@ -79,6 +97,112 @@ fn dragging_in_the_preview_selects_moves_and_resizes(cx: &mut TestAppContext) {
     // 4) Clic fuera de la caja: se deselecciona.
     cx.simulate_click(on_screen(rect, canvas, 1800., 1000.), none);
     main.read_with(&cx, |m, _| assert_eq!(m.selected, None));
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+/// El clic derecho en el preview selecciona la fuente que hay debajo y abre su
+/// menú, que la coloca en el lienzo que se ha pulsado.
+#[gpui_kit::test]
+fn right_clicking_a_source_in_the_preview_opens_its_menu(cx: &mut TestAppContext) {
+    let (mut config, id) = config_with_box();
+    config.vertical.enabled = true;
+    let canvas = |canvas| config.canvas_size(canvas);
+    let (main_size, vertical_size) = (canvas(Canvas::Main), canvas(Canvas::Vertical));
+    let (handle, shell) = open_shell(cx, config, Some(size(px(1320.), px(860.))));
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    for _ in 0..2 {
+        cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    }
+    let rect = |canvas| shell.read_with(cx, |shell, cx| shell.preview_canvas_rect(canvas, cx)).expect("lienzo visible");
+    let (horizontal, vertical) = (rect(Canvas::Main), rect(Canvas::Vertical));
+    let mut cx = VisualTestContext::from_window(handle, cx);
+    let layouts = |cx: &mut VisualTestContext| {
+        main.read_with(cx, |m, _| {
+            let source = &m.config.scenes[0].sources[0];
+            [Canvas::Main, Canvas::Vertical].map(|c| {
+                let l = source.layout(c);
+                (l.x, l.y, l.w, l.h)
+            })
+        })
+    };
+
+    // «Copiar fuente», «Ajustar al lienzo» y «Centrar»: «Pegar» se salta, no hay nada copiado.
+    right_click(&mut cx, on_screen(horizontal, main_size, 440., 335.));
+    main.read_with(&cx, |m, _| assert_eq!((m.selected, m.editing_canvas()), (Some(id), Canvas::Main)));
+    cx.simulate_keystrokes("down down down enter");
+    let centered = (720., 405., 480., 270.);
+    assert_eq!(layouts(&mut cx)[0], centered);
+
+    // En el vertical pasa a editarse ese lienzo, y la posición en el otro no cambia.
+    right_click(&mut cx, on_screen(vertical, vertical_size, 960., 540.));
+    main.read_with(&cx, |m, _| assert_eq!((m.selected, m.editing_canvas()), (Some(id), Canvas::Vertical)));
+    cx.simulate_keystrokes("down down enter");
+    let fitted = (0., 656., 1080., 608.);
+    assert_eq!(layouts(&mut cx), [centered, fitted]);
+
+    // Bloqueada no se mueve: tras «Copiar fuente» viene «Propiedades…».
+    main.update(&mut cx, |m, cx| {
+        m.change_source(id, cx, |s| {
+            s.locked = true;
+            true
+        })
+    });
+    right_click(&mut cx, on_screen(horizontal, main_size, 960., 540.));
+    cx.simulate_keystrokes("down down enter");
+    assert!(cx.update(|window, cx| window.has_active_dialog(cx)), "abre las propiedades");
+    assert_eq!(layouts(&mut cx), [centered, fitted]);
+    cx.update(|window, cx| {
+        window.close_dialog(cx);
+        main.update(cx, |m, cx| m.copy_source(id, window, cx));
+        frame(window, cx);
+    });
+
+    // En un hueco no queda nada seleccionado y sólo se puede pegar.
+    right_click(&mut cx, on_screen(horizontal, main_size, 100., 100.));
+    main.read_with(&cx, |m, _| assert_eq!(m.selected, None));
+    cx.simulate_keystrokes("down enter");
+    main.read_with(&cx, |m, _| assert_eq!(m.config.scenes[0].sources.len(), 2));
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
+/// La lista abre el mismo menú, que es como se recupera una fuente que no se
+/// puede pulsar en el preview (fuera del lienzo u oculta).
+#[gpui_kit::test]
+#[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
+fn the_source_list_opens_the_same_menu(cx: &mut TestAppContext) {
+    let (mut config, outside) = config_with_box();
+    let canvas = (config.video.width, config.video.height);
+    let mut camera = Source::new("Cámara", SourceKind::Camera { device_id: "no-existe".into() }, canvas);
+    camera.visible = false;
+    camera.crop.left = 40.;
+    let countdown = Source::new("Cuenta", SourceKind::Countdown(Countdown::default()), canvas);
+    let (cropped, scaled) = (camera.id, countdown.id);
+    config.scenes[0].sources[0].x = -5000.;
+    config.scenes[0].sources.extend([camera, countdown]);
+    let (handle, shell) = open_shell(cx, config, Some(size(px(1320.), px(860.))));
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    let mut cx = VisualTestContext::from_window(handle, cx);
+    cx.update(|window, cx| frame(window, cx));
+    // La lista empieza por la fuente de delante. Lo propio de cada una va tras
+    // «Copiar fuente», «Ajustar al lienzo» y «Centrar».
+    for (row, id, keys) in [
+        ("source-row-0", scaled, "down down down down enter"),
+        ("source-row-1", cropped, "down down down down enter"),
+        ("source-row-2", outside, "down down down enter"),
+    ] {
+        let row = cx.debug_bounds(row).expect("fila de la fuente").center();
+        right_click(&mut cx, row);
+        main.read_with(&cx, |m, _| assert_eq!(m.selected, Some(id)));
+        cx.simulate_keystrokes(keys);
+        cx.update(|window, cx| frame(window, cx));
+    }
+    main.read_with(&cx, |m, _| {
+        let source = m.source(scaled).unwrap();
+        let SourceKind::Countdown(c) = &source.kind else { unreachable!() };
+        assert_eq!((source.w, source.h), countdown_size(c).unwrap(), "«Tamaño real»");
+        assert!(m.source(cropped).unwrap().crop.is_empty(), "«Quitar recorte»");
+        assert_eq!(m.source(outside).unwrap().rect(), (720., 405., 480., 270.), "«Centrar»");
+    });
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 
@@ -210,6 +334,55 @@ fn choosing_the_microphone_from_the_mixer(cx: &mut TestAppContext) {
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
 
+/// Doble clic en una escena: pasa a ser la activa y se le cambia el nombre
+/// escribiendo directamente, sin tener que pulsar antes en el campo.
+#[gpui_kit::test]
+#[cfg_attr(not(debug_assertions), ignore = "los selectores de depuración sólo existen en debug")]
+fn double_clicking_a_scene_renames_it(cx: &mut TestAppContext) {
+    let (mut config, _) = config_with_box();
+    config.scenes.push(Scene::new("Pausa"));
+    let (first, second) = (config.scenes[0].id, config.scenes[1].id);
+    let (handle, shell) = open_shell(cx, config, Some(size(px(1320.), px(860.))));
+    let main = shell.read_with(cx, |shell, _| shell.main().clone());
+    let mut cx = VisualTestContext::from_window(handle, cx);
+    let draw = |cx: &mut VisualTestContext| cx.update(|window, cx| frame(window, cx));
+    let dialog_open = |cx: &mut VisualTestContext| cx.update(|window, cx| window.has_active_dialog(cx));
+    let names = |cx: &mut VisualTestContext| {
+        main.read_with(cx, |m, _| m.config.scenes.iter().map(|s| s.name.clone()).collect::<Vec<_>>())
+    };
+    draw(&mut cx);
+    let row = cx.debug_bounds("scene-row-1").expect("fila de la escena").center();
+
+    // Un clic sólo la activa.
+    cx.simulate_click(row, Modifiers::default());
+    assert!(!dialog_open(&mut cx), "un clic no abre nada");
+    main.update(&mut cx, |m, cx| {
+        assert_eq!(m.config.active_scene, second);
+        m.step_scene(1, cx);
+        assert_eq!(m.config.active_scene, first);
+    });
+
+    double_click(&mut cx, row);
+    draw(&mut cx);
+    assert!(dialog_open(&mut cx), "el doble clic abre el diálogo");
+    main.read_with(&cx, |m, _| assert_eq!(m.config.active_scene, second));
+    cx.simulate_input("Entrevista");
+    cx.simulate_keystrokes("enter");
+    draw(&mut cx);
+    assert!(!dialog_open(&mut cx), "Intro lo cierra");
+    assert_eq!(names(&mut cx), ["Escena", "Entrevista"], "lo escrito sustituye al nombre que tenía");
+
+    // Esc deja el nombre como estaba.
+    double_click(&mut cx, row);
+    draw(&mut cx);
+    cx.simulate_input("Otra");
+    cx.simulate_keystrokes("escape");
+    draw(&mut cx);
+    assert!(!dialog_open(&mut cx), "Esc lo cierra");
+    assert_eq!(names(&mut cx), ["Escena", "Entrevista"]);
+    main.update(&mut cx, |m, _| m.engine.shutdown());
+}
+
 #[gpui_kit::test]
 fn dragging_the_dock_edge_changes_its_height(cx: &mut TestAppContext) {
     let (config, _) = config_with_box();
@@ -245,11 +418,7 @@ fn dragging_the_dock_edge_changes_its_height(cx: &mut TestAppContext) {
     assert_eq!(height(&mut cx), window_h - 40. - 28. - 140.);
 
     // Doble clic: altura por defecto.
-    let edge = point(px(600.), px(140. + 40.));
-    cx.simulate_event(gpui_kit::MouseDownEvent { position: edge, button: MouseButton::Left, modifiers: none, click_count: 1, first_mouse: false });
-    cx.simulate_event(gpui_kit::MouseUpEvent { position: edge, button: MouseButton::Left, modifiers: none, click_count: 1 });
-    cx.simulate_event(gpui_kit::MouseDownEvent { position: edge, button: MouseButton::Left, modifiers: none, click_count: 2, first_mouse: false });
-    cx.simulate_event(gpui_kit::MouseUpEvent { position: edge, button: MouseButton::Left, modifiers: none, click_count: 2 });
+    double_click(&mut cx, point(px(600.), px(140. + 40.)));
     assert_eq!(height(&mut cx), 0.);
     main.update(&mut cx, |m, _| m.engine.shutdown());
 }
@@ -277,4 +446,14 @@ fn clicking_a_canvas_in_the_preview_edits_it(cx: &mut TestAppContext) {
     main.read_with(&cx, |m, _| assert_eq!(m.editing_canvas(), Canvas::Vertical));
     cx.simulate_click(horizontal.center(), Modifiers::default());
     main.read_with(&cx, |m, _| assert_eq!(m.editing_canvas(), Canvas::Main));
+}
+
+#[gpui_kit::test]
+fn top_bar_controls_stay_on_the_right(cx: &mut TestAppContext) {
+    let (config, _) = config_with_box();
+    let (handle, _shell) = open_shell(cx, config, Some(size(px(1320.), px(860.))));
+    let mut cx = VisualTestContext::from_window(handle, cx);
+    cx.update(|window, cx| frame(window, cx));
+    let controls = cx.debug_bounds("top-bar-controls").expect("controles de la barra superior");
+    assert!((f32::from(controls.right()) - 1320.).abs() < 1., "pegados al borde derecho: {controls:?}");
 }
