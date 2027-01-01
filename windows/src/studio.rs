@@ -446,6 +446,9 @@ fn run(
         }
         Ok(())
     })();
+    // Close camera, microphone and desktop immediately on stop or a lost
+    // source. Finishing queued media and network writes can take longer.
+    drop(sources);
     if let Some(s) = session.take() {
         report(events, s.finish());
     }

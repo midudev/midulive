@@ -84,6 +84,13 @@ pub struct Screen {
     size: SizeInt32,
 }
 
+struct FrameLease(Direct3D11CaptureFrame);
+impl Drop for FrameLease {
+    fn drop(&mut self) {
+        let _ = self.0.Close();
+    }
+}
+
 impl Screen {
     pub fn start(gpu: &Gpu, target: Target, cursor: bool) -> Result<Self> {
         ensure!(
@@ -118,8 +125,7 @@ impl Screen {
                 Ok(())
             },
         ))?;
-        session.StartCapture()?;
-        Ok(Self {
+        let capture = Self {
             session,
             pool,
             device,
@@ -127,7 +133,9 @@ impl Screen {
             token,
             closed,
             size,
-        })
+        };
+        capture.session.StartCapture()?;
+        Ok(capture)
     }
     pub fn update(&mut self, gpu: &Gpu, slot: &mut Option<Layer>) -> Result<bool> {
         ensure!(!self.closed.load(Ordering::Acquire), "Capture source closed");
@@ -135,29 +143,25 @@ impl Screen {
         for _ in 0..3 {
             match self.pool.TryGetNextFrame() {
                 Ok(frame) => {
-                    if let Some(old) = latest.replace(frame) {
-                        old.Close()?;
-                    }
+                    latest = Some(FrameLease(frame));
                 }
                 Err(e) if e.code() == E_POINTER || e.code() == windows::core::Error::empty().code() => break,
                 Err(e) => return Err(e.into()),
             }
         }
         let Some(frame) = latest else { return Ok(false) };
-        let size = frame.ContentSize()?;
+        let size = frame.0.ContentSize()?;
         if size.Width <= 0 || size.Height <= 0 {
-            frame.Close()?;
             return Ok(false);
         }
         if size != self.size {
-            frame.Close()?;
+            drop(frame);
             self.pool.Recreate(&self.device, PIXELS, 3, size)?;
             self.size = size;
             return Ok(false);
         }
-        let surface: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+        let surface: IDirect3DDxgiInterfaceAccess = frame.0.Surface()?.cast()?;
         gpu.screen(slot, &unsafe { surface.GetInterface()? })?;
-        frame.Close()?;
         Ok(true)
     }
 }
@@ -321,9 +325,20 @@ impl IMFSourceReaderCallback_Impl for Callback_Impl {
         Ok(())
     }
 }
+// One owner is responsible for shutdown even when driver negotiation
+// fails before Media Foundation can return a source reader.
+struct CameraSource(IMFMediaSource);
+impl Drop for CameraSource {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.0.Shutdown();
+        }
+    }
+}
+
 pub struct Camera {
-    source: IMFMediaSource,
     reader: IMFSourceReader,
+    _source: CameraSource,
     rx: crossbeam_channel::Receiver<Frame>,
     recycle: crossbeam_channel::Sender<Vec<u8>>,
     spare: crossbeam_channel::Receiver<Vec<u8>>,
@@ -343,7 +358,6 @@ impl Camera {
         unsafe {
             let attrs = video_attributes()?;
             attrs.SetString(&LINK, &HSTRING::from(link))?;
-            let source = MFCreateDeviceSource(&attrs)?;
             let (tx, rx) = crossbeam_channel::bounded(1);
             let (recycle, spare) = crossbeam_channel::bounded(2);
             let layout = Arc::new(std::sync::OnceLock::new());
@@ -354,13 +368,15 @@ impl Camera {
             }
             .into();
             let options = mf::attributes()?;
+            options.SetUINT32(&MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, 1)?;
             options.SetUnknown(&MF_SOURCE_READER_ASYNC_CALLBACK, &callback)?;
             options.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
             if let Some(manager) = manager {
                 options.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, manager)?;
                 options.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
             }
-            let reader = MFCreateSourceReaderFromMediaSource(&source, &options)?;
+            let source = CameraSource(MFCreateDeviceSource(&attrs)?);
+            let reader = MFCreateSourceReaderFromMediaSource(&source.0, &options)?;
             let rgb = mf::media_type(MFMediaType_Video, MFVideoFormat_RGB32)?;
             // Prefer a 720p source for PiP. Leave format negotiation to MF if not available.
             for i in 0..128 {
@@ -370,7 +386,7 @@ impl Camera {
                 if native.GetUINT64(&MF_MT_FRAME_SIZE).ok() == Some(mf::pack(1280, 720))
                     && native
                         .GetUINT64(&MF_MT_FRAME_RATE)
-                        .is_ok_and(|v| (v >> 32) >= 30 * (v as u32 as u64))
+                        .is_ok_and(|v| v as u32 != 0 && (v >> 32) >= 30 * (v as u32 as u64))
                     && reader.SetCurrentMediaType(STREAM, None, &native).is_ok()
                 {
                     break;
@@ -390,8 +406,8 @@ impl Camera {
                 .unwrap_or(-(size.0 as i32) * 4);
             let _ = layout.set(Layout { size, stride });
             let camera = Self {
-                source,
                 reader,
+                _source: source,
                 rx,
                 recycle,
                 spare,
@@ -437,7 +453,6 @@ impl Drop for Camera {
     fn drop(&mut self) {
         unsafe {
             let _ = self.reader.Flush(STREAM);
-            let _ = self.source.Shutdown();
         }
     }
 }
