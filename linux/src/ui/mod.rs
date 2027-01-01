@@ -1,12 +1,13 @@
 //! GTK runs on the main thread and only describes what it wants. Devices,
 //! encoding, network and files belong to the studio's own threads. Without
-//! sources nothing is captured and no timer runs.
+//! sources nothing is captured, and the only timer is that of the updates.
 mod canvas;
 mod chat;
 mod destinations;
 mod mixer;
 mod settings;
 mod sources;
+mod update;
 
 use crate::{
     config::Destination,
@@ -50,7 +51,8 @@ pub fn run() -> Result<()> {
         return Err(error);
     }
     ensure!(result == glib::ExitCode::SUCCESS, "GTK exited with {result:?}");
-    Ok(())
+    // Nothing is left open by now, so the new version can take its devices.
+    crate::update::restart_if_asked()
 }
 
 /// Widgets only refer back to the studio weakly, so something has to own it.
@@ -137,6 +139,7 @@ struct App {
     destinations: destinations::Panel,
     chat: chat::Panel,
     settings: settings::Panel,
+    update: update::Panel,
     status: gtk::Label,
     record: gtk::Button,
     live: gtk::Button,
@@ -180,10 +183,12 @@ impl App {
         spacer.set_hexpand(true);
         let recordings = button(tr("Grabaciones", "Recordings"));
         let settings = settings::Panel::new();
+        let update = update::Panel::new();
         for widget in [
             brand.upcast_ref::<gtk::Widget>(),
             alpha.upcast_ref(),
             spacer.upcast_ref(),
+            update.button.upcast_ref(),
             settings.button.upcast_ref(),
             recordings.upcast_ref(),
         ] {
@@ -244,6 +249,7 @@ impl App {
             destinations,
             chat,
             settings,
+            update,
             status,
             record,
             live,
@@ -262,6 +268,7 @@ impl App {
         destinations::connect(&this);
         settings::connect(&this);
         chat::connect(&this);
+        update::connect(&this);
         recordings.connect_clicked(this.on(|app| {
             if let Err(error) = open_recordings() {
                 app.say(&error.to_string());
@@ -504,6 +511,7 @@ impl App {
             mixer::refresh(&app);
             destinations::refresh(&app, &snapshot);
             settings::refresh(&app, &snapshot);
+            update::refresh(&app, snapshot.active());
         }
         let (live, recording) = (snapshot.live_since.is_some(), snapshot.recording_since.is_some());
         for (action, on, start, stop) in [

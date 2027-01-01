@@ -20,6 +20,10 @@ The **linux-x64-alpha-test** artifact of a successful run has packages for x86-6
 - **Screen capture** needs the portal of your desktop, such as `xdg-desktop-portal-gnome`, `-kde`, `-hyprland` or `-wlr`.
 - **Remembering keys** needs a keyring, such as GNOME Keyring or KWallet.
 
+### Updates
+
+The studio looks for a new version when it opens and every six hours. A button appears at the top when there is one. It downloads the package from the GitHub releases of this project and checks its SHA-256. The `.deb` and `.rpm` are installed by the system, which asks for your password. A copy extracted from the `.tar.gz` is replaced in its folder. Then it asks before restarting. It never starts an update during a recording or a stream. On Arch, on image-based systems and in folders that you cannot write to, the button opens the download page. Set `MIDULIVE_NO_UPDATE_CHECK=1` to turn the check off. The command line never looks for updates.
+
 ## Use it
 
 1. Add sources with **+**. Drag them on the canvas, resize them from a corner and right-click them to fit, center, reorder or hide them. Each scene keeps its own layout.
@@ -30,7 +34,7 @@ The **linux-x64-alpha-test** artifact of a successful run has packages for x86-6
 6. The bitrate goes down while every destination is congested, and recovers afterwards. You can turn this off next to the quality.
 7. **Twitch chat** shows the messages of any public channel. It is read only and needs no account.
 
-**Limits.** One canvas at a time, landscape or vertical, at 720p or 1080p and 30 or 60 fps. GPUs, cameras, audio interfaces and each desktop's portal still need checks on real hardware. Start with 720p30 on slower computers. This version has no platform login, web sources, background removal, simultaneous vertical canvas or automatic updates.
+**Limits.** One canvas at a time, landscape or vertical, at 720p or 1080p and 30 or 60 fps. GPUs, cameras, audio interfaces and each desktop's portal still need checks on real hardware. Start with 720p30 on slower computers. This version has no platform login, web sources, background removal or simultaneous vertical canvas.
 
 ## Command line
 
@@ -63,7 +67,7 @@ cargo test --locked --release -- --ignored sustained_multistream_and_recording -
 cargo test --locked --release -- --ignored compare_single_source_paths --nocapture
 ```
 
-Run `target/release/midulive` to open the studio. `./package.sh` turns that binary into `.deb`, `.rpm` and `.tar.gz` packages. Build on Debian 12 if they have to work on other distributions: a binary needs system libraries at least as new as those it was built with. `./check-devices.sh` and `./check-keyring.sh` run the tests that need a microphone, a display or a keyring against disposable ones. Use `cargo build --locked --release --no-default-features` for the CLI without GTK. Wayland capture still needs a desktop session. The multistream test records 90 seconds of synthetic 1080p60 while publishing to three loopback receivers. The last test compares identical offline 1080p60 workloads after a warm-up and prints both elapsed time and process CPU time. Regenerate Rust dependency notices with `./licenses.sh` and cargo-about when the lockfile changes.
+Run `target/release/midulive` to open the studio. `./package.sh` turns that binary into `.deb`, `.rpm` and `.tar.gz` packages. Build on Debian 12 if they have to work on other distributions: a binary needs system libraries at least as new as those it was built with. `./check-devices.sh` and `./check-keyring.sh` run the tests that need a microphone, a display or a keyring against disposable ones. `MIDULIVE_TEST_PACKAGE=package.deb cargo test -- --ignored installs_a_system_package` installs a package as an update does, only for disposable containers. Use `cargo build --locked --release --no-default-features` for the CLI without GTK. Wayland capture still needs a desktop session. The multistream test records 90 seconds of synthetic 1080p60 while publishing to three loopback receivers. The last test compares identical offline 1080p60 workloads after a warm-up and prints both elapsed time and process CPU time. Regenerate Rust dependency notices with `./licenses.sh` and cargo-about when the lockfile changes.
 
 ## Español
 
@@ -77,6 +81,8 @@ Run `target/release/midulive` to open the studio. `./package.sh` turns that bina
 
 Para capturar la pantalla hace falta el portal de tu escritorio (`xdg-desktop-portal-gnome`, `-kde`, `-hyprland` o `-wlr`). Para recordar las claves, un llavero como GNOME Keyring o KWallet.
 
+**Actualizaciones.** El estudio busca versiones nuevas al abrirse y cada seis horas. Cuando hay una, aparece un botón arriba. Descarga el paquete de las releases de GitHub de este proyecto y comprueba su SHA-256. El `.deb` y el `.rpm` los instala el sistema, que te pide la contraseña. Si usas el `.tar.gz`, se reemplaza el programa en su carpeta. Después pregunta antes de reiniciar. Nunca empieza a actualizar durante una emisión o una grabación. En Arch, en sistemas basados en imágenes y en carpetas donde no puedes escribir, el botón abre la página de descarga. Con `MIDULIVE_NO_UPDATE_CHECK=1` no busca nada. La línea de comandos nunca busca actualizaciones.
+
 1. Añade fuentes con **+**. Arrástralas en el lienzo, cambia su tamaño desde una esquina y usa el botón derecho para ajustarlas, centrarlas, ordenarlas u ocultarlas. Cada escena guarda su propia disposición.
 2. **Pantalla o ventana** pide permiso con el portal de tu escritorio, que puede recordarlo. **Escritorio X11** captura todo el escritorio y no funciona en Wayland.
 3. En **Audio** eliges el micrófono y la salida que se captura. Ambos empiezan apagados. Usa auriculares para evitar el eco.
@@ -85,4 +91,4 @@ Para capturar la pantalla hace falta el portal de tu escritorio (`xdg-desktop-po
 6. Si la red no da para más en ningún destino, el bitrate baja y después se recupera.
 7. **Chat de Twitch** muestra los mensajes de cualquier canal público, sin iniciar sesión y sólo para leer.
 
-**Límites.** Un lienzo cada vez, horizontal o vertical, a 720p o 1080p y 30 o 60 fps. Falta comprobar GPU, cámaras, interfaces de audio y los portales de cada escritorio con equipos reales. No incluye inicio de sesión con plataformas, fuentes web, eliminación del fondo, lienzo vertical simultáneo ni actualizaciones automáticas.
+**Límites.** Un lienzo cada vez, horizontal o vertical, a 720p o 1080p y 30 o 60 fps. Falta comprobar GPU, cámaras, interfaces de audio y los portales de cada escritorio con equipos reales. No incluye inicio de sesión con plataformas, fuentes web, eliminación del fondo ni lienzo vertical simultáneo.

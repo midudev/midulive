@@ -53,6 +53,15 @@ mod studio;
 mod twitch;
 #[cfg(feature = "desktop")]
 mod ui;
+#[cfg(feature = "desktop")]
+mod update;
+#[cfg(feature = "desktop")]
+#[path = "../../crates/portable/update.rs"]
+mod updates;
+#[cfg(feature = "desktop")]
+#[rustfmt::skip]
+#[path = "../../src/version.rs"]
+mod version;
 
 use anyhow::{Result, ensure};
 use std::sync::{Arc, atomic::AtomicBool};

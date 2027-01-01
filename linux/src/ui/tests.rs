@@ -1,6 +1,11 @@
 //! Real widgets on an isolated display, with synthetic sources.
 use super::*;
-use crate::{scene::Kind, settings::Encoder, twitch::chat::ChatEvent};
+use crate::{
+    scene::Kind,
+    settings::Encoder,
+    twitch::chat::ChatEvent,
+    updates::{Phase, Release},
+};
 
 fn advance(app: &App, what: &str, ready: &dyn Fn() -> bool) {
     let start = Instant::now();
@@ -68,10 +73,30 @@ fn gtk_preview_stop_and_close_recording() -> Result<()> {
     app.chat.apply(ChatEvent::Delete("3".into()));
     assert_eq!(app.chat.texts(), ["ana  hola"]);
 
+    // A new version waits until nothing is being recorded.
+    let offer = |phase| {
+        let mut updater = app.update.updater.borrow_mut();
+        updater.release = Some(Release::sample("9.0.0"));
+        updater.phase = phase;
+        drop(updater);
+        update::changed(&app);
+    };
+    assert!(!app.update.button.is_visible());
+    offer(Phase::Available);
+    assert!(app.update.button.is_visible());
+    assert!(app.update.button.label().unwrap().contains("9.0.0"));
+    offer(Phase::Failed("No space left".into()));
+    assert!(app.status.text().contains("No space left"));
+    crate::update::pretend_installable();
+    offer(Phase::Ready(()));
+    assert!(app.update.button.is_sensitive());
+
     app.studio(|s| s.record(dir.path().to_str().unwrap().to_owned()));
+    app.message.take();
     advance(&app, "the recording", &|| {
         app.status.text().contains(Encoder::Cpu.plugin())
     });
+    assert!(!app.update.button.is_sensitive());
     // Edit in the middle of a recording, then close the window.
     app.restructure(|c| {
         c.add_scene("Second");

@@ -21,6 +21,7 @@ on:
       - 'src/config/output.rs'
       - 'src/i18n.rs'
       - 'src/tls.rs'
+      - 'src/version.rs'
   pull_request:
     paths:
       - 'linux/**'
@@ -40,6 +41,7 @@ on:
       - 'src/config/output.rs'
       - 'src/i18n.rs'
       - 'src/tls.rs'
+      - 'src/version.rs'
 permissions:
   contents: read
 jobs:
@@ -156,6 +158,10 @@ jobs:
           dpkg-deb -x target/package/*.deb target/verify
           cmp target/release/midulive target/verify/usr/bin/midulive
           appstreamcli validate --no-net target/verify/usr/share/metainfo/*.xml
+      - name: Install the package as an in-app update does
+        run: |
+          MIDULIVE_TEST_PACKAGE=$(ls target/package/*.deb) \
+            cargo test --locked --release -- --ignored installs_a_system_package
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: linux-x64-alpha-test
