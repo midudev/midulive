@@ -380,6 +380,7 @@ impl Inner {
             composition: s.composition.clone(),
         }));
         let previous = std::mem::replace(&mut *self.render_session.lock(), next);
+        self.wake_compositor();
         // El último Arc puede drenar VideoToolbox al soltarse, fuera del cerrojo de render.
         drop(previous);
     }

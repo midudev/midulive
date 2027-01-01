@@ -9,7 +9,7 @@ use super::video_encoder::{KeyframeNeed, KeyframeRequester};
 use crate::config::Destination;
 use crate::i18n::tr;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, unbounded};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -202,11 +202,29 @@ impl BroadcastOptions {
     }
 }
 
+type DoneSignal = Arc<(Mutex<bool>, Condvar)>;
+
+struct SignalOnDrop(DoneSignal);
+
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        *self.0.0.lock() = true;
+        self.0.1.notify_all();
+    }
+}
+
+struct TrackedWorker {
+    handle: std::thread::JoinHandle<()>,
+    /// `None`: hay que esperarlo hasta el final (grabación); `Some`: señal de
+    /// fin para esperar con límite a un destino de red.
+    done: Option<DoneSignal>,
+}
+
 /// Conserva también los hilos de destinos o grabaciones recién detenidos.
 /// Cada uno, con si hay que esperarlo hasta el final (una grabación cerrando
 /// su MP4) o sólo `NETWORK_CLOSE_WAIT` (un destino cerrando su conexión).
 #[derive(Clone, Default)]
-pub struct OutputWorkers(Arc<Mutex<Vec<(std::thread::JoinHandle<()>, bool)>>>);
+pub struct OutputWorkers(Arc<Mutex<Vec<TrackedWorker>>>);
 
 /// Un destino detenido cierra en orden en unos 5 s como mucho (ver
 /// `RtmpClient::close`); uno que aún resolvía el servidor o conectaba puede
@@ -216,17 +234,17 @@ const NETWORK_CLOSE_WAIT: Duration = if cfg!(test) { Duration::from_secs(2) } el
 impl OutputWorkers {
     /// Un hilo que hay que esperar hasta que termine.
     pub fn track(&self, worker: std::thread::JoinHandle<()>) {
-        self.push(worker, true);
+        self.push(TrackedWorker { handle: worker, done: None });
     }
 
-    fn track_network(&self, worker: std::thread::JoinHandle<()>) {
-        self.push(worker, false);
+    fn track_network(&self, worker: std::thread::JoinHandle<()>, done: DoneSignal) {
+        self.push(TrackedWorker { handle: worker, done: Some(done) });
     }
 
-    fn push(&self, worker: std::thread::JoinHandle<()>, must_finish: bool) {
+    fn push(&self, worker: TrackedWorker) {
         let mut workers = self.0.lock();
-        workers.retain(|(w, _)| !w.is_finished());
-        workers.push((worker, must_finish));
+        workers.retain(|w| !w.handle.is_finished());
+        workers.push(worker);
     }
 
     /// Se llama después de detener todas las salidas, sin cerrojos de la sesión.
@@ -237,17 +255,20 @@ impl OutputWorkers {
     fn wait_network(&self, timeout: Duration) {
         let workers: Vec<_> = self.0.lock().drain(..).collect();
         let deadline = Instant::now() + timeout;
-        for (worker, must_finish) in workers {
-            if !must_finish {
-                while !worker.is_finished() && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(20));
+        for tracked in workers {
+            if let Some(done) = tracked.done {
+                let mut finished = done.0.lock();
+                while !*finished {
+                    if done.1.wait_until(&mut finished, deadline).timed_out() {
+                        break;
+                    }
                 }
-                if !worker.is_finished() {
+                if !*finished {
                     log::warn!("Un destino sigue cerrando su conexión; no se le espera más");
                     continue;
                 }
             }
-            if worker.join().is_err() {
+            if tracked.handle.join().is_err() {
                 log::warn!("Un hilo de salida terminó inesperadamente");
             }
         }
@@ -304,16 +325,19 @@ impl Broadcaster {
         };
         // Un nombre con un byte nulo haría un pánico al crear el hilo.
         let name = format!("midulive-rtmp-{}", dest.name).replace('\0', "");
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let signal = done.clone();
         let spawned = std::thread::Builder::new()
             .name(name)
             .spawn(move || {
+                let _signal = SignalOnDrop(signal);
                 // El envío en directo no debe quedarse detrás de trabajo de fondo.
                 #[cfg(target_os = "macos")]
                 platform::process::set_thread_qos(platform::process::ThreadQos::UserInitiated);
                 worker.run()
             });
         match spawned {
-            Ok(handle) => self.workers.track_network(handle),
+            Ok(handle) => self.workers.track_network(handle, done),
             // Sin hilos libres (el sistema al límite): el destino figura como fallido.
             Err(e) => {
                 log::error!("[{}] no se pudo crear su hilo de envío: {e}", dest.name);

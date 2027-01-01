@@ -10,6 +10,7 @@ use crate::engine::gpu::Renderer;
 use crate::engine::sys::PixelBuffer;
 use crate::engine::video_encoder::FrameTick;
 use objc2_core_video::{kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange};
+use parking_lot::{Condvar, Mutex};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
@@ -284,13 +285,27 @@ impl LiveActivity {
     }
 }
 
-pub(super) fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Sender<()>) {
+fn wait_wake(wake: &(Mutex<u64>, Condvar), seen: &mut u64, timeout: Duration) {
+    let mut seq = wake.0.lock();
+    if *seq == *seen {
+        wake.1.wait_for(&mut seq, timeout);
+    }
+    *seen = *seq;
+}
+
+pub(super) fn compositor_loop(
+    weak: Weak<Inner>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
+    adapt_tx: crossbeam_channel::Sender<()>,
+) {
     // Cada frame tiene plazo: sin QoS interactiva el `sleep` hasta el siguiente
     // tick despierta ~2 ms tarde por la holgura de temporizadores de macOS.
     platform::process::set_thread_qos(platform::process::ThreadQos::UserInteractive);
+    let mut wake_seen;
     // Prepara los pipelines una vez, antes de poner en marcha el reloj.
     // El vertical comparte Metal y sólo reserva sus buffers cuando se usa.
     let metal = loop {
+        wake_seen = *wake.0.lock();
         let Some(inner) = weak.upgrade() else { return };
         if !inner.running.load(Ordering::Relaxed) {
             return;
@@ -300,7 +315,7 @@ pub(super) fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Se
         }
         *inner.renderer.lock() = Renderer::Failed;
         drop(inner);
-        std::thread::sleep(Duration::from_millis(500));
+        wait_wake(&wake, &mut wake_seen, Duration::from_millis(500));
     };
     let mut comps = [Compositor::new(metal.clone()), Compositor::new(metal)];
     let [main_comp, vertical_comp] = &mut comps;
@@ -334,6 +349,7 @@ pub(super) fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Se
     let profile = crate::engine::frame_timings_enabled();
 
     loop {
+        wake_seen = *wake.0.lock();
         let Some(inner) = weak.upgrade() else { break };
         if !inner.running.load(Ordering::Relaxed) {
             break;
@@ -382,7 +398,7 @@ pub(super) fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Se
             was_preview = [false; 2];
             was_live = [false; 2];
             drop(inner);
-            std::thread::sleep(Duration::from_millis(100));
+            wait_wake(&wake, &mut wake_seen, Duration::from_millis(100));
             next = Instant::now();
             previous_tick = None;
             continue;
@@ -400,8 +416,8 @@ pub(super) fn compositor_loop(weak: Weak<Inner>, adapt_tx: crossbeam_channel::Se
         }
         last_started = started;
         if next > now {
-            drop(inner);
-            std::thread::sleep(next - now);
+            drop((inner, session));
+            wait_wake(&wake, &mut wake_seen, next - now);
             continue;
         }
         let (index, tick, following) = crate::engine::sys::video_ticks(now, fps);

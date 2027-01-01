@@ -59,36 +59,64 @@ fn new_pipeline(
     }
 }
 
+#[derive(Clone)]
+struct SharedMetal {
+    device: Device,
+    pipeline_y: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    pipeline_cbcr: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    reduce: [(MTLPixelFormat, Retained<ProtocolObject<dyn MTLRenderPipelineState>>); 3],
+    sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
+}
+
+static SHARED_METAL: parking_lot::Mutex<Option<SharedMetal>> = parking_lot::Mutex::new(None);
+
 impl MetalResources {
     pub fn prepare() -> Option<Self> {
-        let start = std::time::Instant::now();
-        let device = platform::metal::preferred_device()?;
-        let queue = device.newCommandQueue()?;
-        let library = match device
-            .newLibraryWithSource_options_error(&NSString::from_str(SHADERS), Some(&MTLCompileOptions::new()))
-        {
-            Ok(library) => library,
-            Err(e) => {
-                log::warn!("Metal: error compilando shaders: {}", e.localizedDescription());
-                return None;
+        let shared = {
+            let mut slot = SHARED_METAL.lock();
+            if let Some(shared) = slot.as_ref() {
+                shared.clone()
+            } else {
+                let start = std::time::Instant::now();
+                let device = platform::metal::preferred_device()?;
+                let library = match device
+                    .newLibraryWithSource_options_error(&NSString::from_str(SHADERS), Some(&MTLCompileOptions::new()))
+                {
+                    Ok(library) => library,
+                    Err(e) => {
+                        log::warn!("Metal: error compilando shaders: {}", e.localizedDescription());
+                        return None;
+                    }
+                };
+                let pipeline_y = build_pipeline(&device, &library, MTLPixelFormat::R8Unorm)?;
+                let pipeline_cbcr = build_pipeline(&device, &library, MTLPixelFormat::RG8Unorm)?;
+                let reduce = [MTLPixelFormat::BGRA8Unorm, MTLPixelFormat::R8Unorm, MTLPixelFormat::RG8Unorm]
+                    .map(|format| build_reduce_pipeline(&device, &library, format).map(|p| (format, p)));
+                let [Some(r0), Some(r1), Some(r2)] = reduce else { return None };
+                let reduce = [r0, r1, r2];
+                let sampler_desc = MTLSamplerDescriptor::new();
+                sampler_desc.setMinFilter(MTLSamplerMinMagFilter::Linear);
+                sampler_desc.setMagFilter(MTLSamplerMinMagFilter::Linear);
+                sampler_desc.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
+                sampler_desc.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
+                let sampler = device.newSamplerStateWithDescriptor(&sampler_desc)?;
+                if crate::engine::frame_timings_enabled() {
+                    log::info!("Preparación Metal: {:.2} ms", start.elapsed().as_secs_f64() * 1000.0);
+                }
+                let shared = SharedMetal { device, pipeline_y, pipeline_cbcr, reduce, sampler };
+                *slot = Some(shared.clone());
+                shared
             }
         };
-        let pipeline_y = build_pipeline(&device, &library, MTLPixelFormat::R8Unorm)?;
-        let pipeline_cbcr = build_pipeline(&device, &library, MTLPixelFormat::RG8Unorm)?;
-        let reduce = [MTLPixelFormat::BGRA8Unorm, MTLPixelFormat::R8Unorm, MTLPixelFormat::RG8Unorm]
-            .map(|format| build_reduce_pipeline(&device, &library, format).map(|p| (format, p)));
-        let [Some(r0), Some(r1), Some(r2)] = reduce else { return None };
-        let reduce = [r0, r1, r2];
-        let sampler_desc = MTLSamplerDescriptor::new();
-        sampler_desc.setMinFilter(MTLSamplerMinMagFilter::Linear);
-        sampler_desc.setMagFilter(MTLSamplerMinMagFilter::Linear);
-        sampler_desc.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
-        sampler_desc.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
-        let sampler = device.newSamplerStateWithDescriptor(&sampler_desc)?;
-        if crate::engine::frame_timings_enabled() {
-            log::info!("Preparación Metal: {:.2} ms", start.elapsed().as_secs_f64() * 1000.0);
-        }
-        Some(Self { device, queue, pipeline_y, pipeline_cbcr, reduce, sampler })
+        let queue = shared.device.newCommandQueue()?;
+        Some(Self {
+            device: shared.device,
+            queue,
+            pipeline_y: shared.pipeline_y,
+            pipeline_cbcr: shared.pipeline_cbcr,
+            reduce: shared.reduce,
+            sampler: shared.sampler,
+        })
     }
 }
 

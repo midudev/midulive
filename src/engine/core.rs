@@ -13,7 +13,7 @@ use super::media::VideoControl;
 use super::segment::Segmenter;
 use super::sys::PixelBuffer;
 use crate::config::{AudioSettings, Canvas, Config, Scene, Source, SourceKind, TransitionKind, TransitionSettings, VideoSettings};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -132,6 +132,22 @@ struct Inner {
     gpu: Mutex<GpuSampler>,
     /// Con qué compone el compositor (lo actualiza su hilo).
     renderer: Mutex<Renderer>,
+    /// Despierta al hilo de composición cuando cambia el estado (sesión, preview o cierre).
+    wake: Arc<(Mutex<u64>, Condvar)>,
+}
+
+impl Inner {
+    pub(super) fn wake_compositor(&self) {
+        let (lock, cv) = &*self.wake;
+        *lock.lock() += 1;
+        cv.notify_all();
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.wake_compositor();
+    }
 }
 
 #[derive(Default)]
@@ -342,12 +358,14 @@ impl Engine {
             cpu: Mutex::new(CpuSampler::default()),
             gpu: Mutex::new(GpuSampler::default()),
             renderer: Mutex::new(Renderer::Pending),
+            wake: Arc::new((Mutex::new(0), Condvar::new())),
         });
         let adapt_tx = outputs::start_controller(&inner);
         let weak = Arc::downgrade(&inner);
+        let wake = inner.wake.clone();
         std::thread::Builder::new()
             .name("midulive-compositor".into())
-            .spawn(move || compositor_loop(weak, adapt_tx))
+            .spawn(move || compositor_loop(weak, wake, adapt_tx))
             .expect("spawn compositor thread");
         let engine = Self { inner };
         engine.inner.sync_captures();
@@ -629,7 +647,11 @@ impl Engine {
 
     /// La UI lo llama cada vez que dibuja el preview.
     pub fn preview_seen(&self) {
-        self.inner.preview_seen_ns.store(super::sys::now_ns(), Ordering::Relaxed);
+        let now = super::sys::now_ns();
+        let prev = self.inner.preview_seen_ns.swap(now, Ordering::Relaxed);
+        if now.saturating_sub(prev) >= PREVIEW_STALE_NS {
+            self.inner.wake_compositor();
+        }
     }
 
     /// ¿Se está pintando el preview (ventana visible)?
@@ -650,6 +672,7 @@ impl Engine {
         // Impide que un arranque en cola se instale tras el cierre. stop_stream
         // espera al que ya tenga el cerrojo de instalación, también al grabador.
         self.inner.running.store(false, Ordering::Relaxed);
+        self.inner.wake_compositor();
         self.stop_stream();
         self.stop_record();
         self.inner.mixer.shutdown();
@@ -694,6 +717,7 @@ fn live_keeps_captures_of_other_scenes_open() {
     let mut cfg = Config::default();
     cfg.audio.mic_enabled = false;
     cfg.audio.system_enabled = false;
+    cfg.transition.duration_ms = 50;
     // Los id bajos pueden pertenecer a ventanas reales del sistema.
     const W1: u32 = u32::MAX - 2;
     const W2: u32 = u32::MAX - 1;
@@ -725,7 +749,7 @@ fn live_keeps_captures_of_other_scenes_open() {
     assert!(!standby(W2), "la nueva escena se acelera al entrar");
     engine.stop_stream();
     while engine.in_transition() {
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(2));
     }
     engine.inner.sync_captures();
     assert_eq!(open(), [CaptureKey::Window(W2)]);
