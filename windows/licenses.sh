@@ -11,5 +11,5 @@ trap 'rm -f "$template/windows.hbs"; rmdir "$template"' EXIT
   sed -n '/^## Rust crates/,$p' ../scripts/licenses.hbs
 } > "$template/windows.hbs"
 cargo about generate --locked --target x86_64-pc-windows-msvc -c ../about.toml -o THIRD_PARTY_LICENSES.md "$template/windows.hbs"
-sed -e 's/[[:space:]]*$//' -e '${/^$/d;u007d' THIRD_PARTY_LICENSES.md > "$template/trimmed"
+sed -e 's/[[:space:]]*$//' -e '${/^$/d;}' THIRD_PARTY_LICENSES.md > "$template/trimmed"
 mv "$template/trimmed" THIRD_PARTY_LICENSES.md

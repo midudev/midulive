@@ -37,6 +37,11 @@ jobs:
       - run: ./smoke.ps1
       - uses: actions/upload-artifact@v6
         with:
+          name: studio-preview
+          path: windows/studio.png
+          retention-days: 2
+      - uses: actions/upload-artifact@v6
+        with:
           name: windows-x64
           path: windows/target/release/Midulive.exe
           if-no-files-found: error

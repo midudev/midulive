@@ -71,7 +71,9 @@ pub fn enable(hwnd: HWND, value: bool) {
 }
 pub fn visible(hwnd: HWND, value: bool) {
     unsafe {
-        let _ = ShowWindow(hwnd, if value { SW_SHOWNA } else { SW_HIDE });
+        if (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0) != value {
+            let _ = ShowWindow(hwnd, if value { SW_SHOWNA } else { SW_HIDE });
+        }
     }
 }
 pub fn index(hwnd: HWND) -> usize {
@@ -163,7 +165,19 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
             }
             WM_GETMINMAXINFO => {
                 let p = &mut *(l.0 as *mut MINMAXINFO);
-                p.ptMinTrackSize = POINT { x: 880, y: 570 };
+                let scale = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as i32;
+                if scale > 0 {
+                    let mut r = RECT {
+                        right: 960 * scale / 1000,
+                        bottom: 562 * scale / 1000,
+                        ..Default::default()
+                    };
+                    let _ = AdjustWindowRectEx(&mut r, WS_OVERLAPPEDWINDOW, false, Default::default());
+                    p.ptMinTrackSize = POINT {
+                        x: r.right - r.left,
+                        y: r.bottom - r.top,
+                    };
+                }
                 LRESULT(0)
             }
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN => {
@@ -261,6 +275,7 @@ impl Window {
                 Some(instance),
                 None,
             )?;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (scale * 1000.).ceil() as isize);
             let dark = 1i32;
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), 4);
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
@@ -358,11 +373,16 @@ impl Window {
         Ok(())
     }
     pub fn button(&self, id: i32, value: &str) -> Result<()> {
+        let flags = if matches!(id, MIC_METER | SYSTEM_METER) {
+            WS_DISABLED
+        } else {
+            WS_TABSTOP
+        };
         self.create(
             id,
             w!("BUTTON"),
             value,
-            WINDOW_STYLE(BS_OWNERDRAW as _) | WS_TABSTOP,
+            WINDOW_STYLE(BS_OWNERDRAW as _) | flags,
             1,
         )?;
         Ok(())
