@@ -24,6 +24,7 @@ pub mod ci;
 pub mod cm;
 pub mod consts;
 pub mod cv;
+pub mod device_events;
 pub mod fs;
 pub mod input;
 pub mod iokit;

@@ -694,9 +694,18 @@ fn aac_encoder(rate: u32, bitrate_kbps: u32) -> Result<AacEncoder> {
 
 pub type AudioSinkFn = Box<dyn Fn(MediaPacket) + Send + Sync>;
 
+/// Una grabación ya sin vídeo espera los paquetes retenidos por el limitador
+/// y AudioToolbox. El mismo AAC puede seguir alimentando el directo.
+struct AudioTail {
+    end_ms: u32,
+    deadline: Instant,
+    sink: AudioSinkFn,
+}
+
 struct Encoding {
     encoder: AacEncoder,
     sink: AudioSinkFn,
+    tails: Vec<AudioTail>,
     started: Instant,
     /// Frecuencia del AAC. Las posiciones de abajo van en muestras a esta frecuencia.
     rate: u32,
@@ -716,7 +725,7 @@ impl Encoding {
     fn new(rate: u32, bitrate_kbps: u32, started: Instant, sink: AudioSinkFn) -> Result<Self> {
         Ok(Self {
             encoder: aac_encoder(rate, bitrate_kbps)?,
-            sink, started, rate, next_sample: None, resync_at: None, blocks: 0, packets: 0,
+            sink, tails: Vec::new(), started, rate, next_sample: None, resync_at: None, blocks: 0, packets: 0,
             // Sólo se emite la cabecera de 48 kHz; cada destino la adapta (`flv::header_at_rate`).
             sent_header: flv::audio_track(rate) != 0,
             bitrate_kbps, failures: 0,
@@ -741,6 +750,8 @@ impl Encoding {
     }
 
     fn encode(&mut self, mix: &[f32], block_time: Instant, discontinuity: bool) {
+        // También se suelta el archivo si el codificador deja de responder.
+        self.tails.retain(|tail| Instant::now() < tail.deadline);
         if block_time < self.started {
             return;
         }
@@ -775,7 +786,15 @@ impl Encoding {
                 self.failures = 0;
                 if next >= 0 {
                     let ts_ms = next as u64 * 1000 / u64::from(self.rate);
-                    (self.sink)(flv::audio_frame_track(aac, ts_ms as u32, flv::audio_track(self.rate)));
+                    let pkt = flv::audio_frame_track(aac, ts_ms as u32, flv::audio_track(self.rate));
+                    self.tails.retain(|tail| {
+                        let remaining = tail.end_ms.wrapping_sub(pkt.ts_ms) as i32;
+                        if remaining > 0 {
+                            (tail.sink)(pkt.clone());
+                        }
+                        remaining > (BLOCK_FRAMES as u32 * 1000 / self.rate) as i32
+                    });
+                    (self.sink)(pkt);
                 }
                 self.packets += 1;
                 self.next_sample = Some(next + BLOCK_FRAMES as i64);
@@ -802,6 +821,14 @@ impl Encoding {
     }
 }
 
+#[derive(Default)]
+struct Encodings {
+    active: Vec<Encoding>,
+    /// Sesiones anteriores que aún deben audio a un MP4, incluso si ya
+    /// empezó otra grabación con su propio reloj.
+    closing: Vec<Encoding>,
+}
+
 pub struct Mixer {
     pub mic: Arc<AudioInput>,
     pub system: Arc<AudioInput>,
@@ -809,7 +836,7 @@ pub struct Mixer {
     /// solas cuando su dueño desaparece.
     media: Mutex<Vec<Weak<AudioInput>>>,
     /// A 48 kHz (la primera) y, si algún destino lo pide, a otra frecuencia.
-    encodings: Mutex<Vec<Encoding>>,
+    encodings: Mutex<Encodings>,
     /// Limitador del máster (ver `voice::Limiter`); sólo lo usa el hilo de audio.
     limiter: Mutex<Limiter>,
     master_peak: PeakMeter,
@@ -847,7 +874,7 @@ impl Mixer {
                         std::thread::sleep(deadline - now);
                     }
                     let Some(mixer) = weak.upgrade() else { break };
-                    if !mixer.running.load(Ordering::Relaxed) {
+                    if !mixer.running.load(Ordering::Acquire) && mixer.encodings.lock().closing.is_empty() {
                         break;
                     }
                     let now = Instant::now();
@@ -894,9 +921,14 @@ impl Mixer {
             }
         }
         self.master_peak.raise(peak);
-        for encoding in self.encodings.lock().iter_mut() {
+        let mut encodings = self.encodings.lock();
+        for encoding in &mut encodings.active {
             encoding.encode(mix, block_time, discontinuity);
         }
+        encodings.closing.retain_mut(|encoding| {
+            encoding.encode(mix, block_time, discontinuity);
+            !encoding.tails.is_empty()
+        });
     }
 
     /// Añade una entrada a la mezcla mientras siga viva.
@@ -913,22 +945,21 @@ impl Mixer {
         // Crear el codificador lleva unos ms: el reloj empieza después.
         let started = Instant::now();
         encoding.started = started;
-        *self.encodings.lock() = vec![encoding];
+        self.encodings.lock().active = vec![encoding];
         Ok(started)
     }
 
-    /// Codifica el mismo audio también a `rate` Hz, con el mismo reloj, hasta
-    /// `stop_encoding`. No hace nada si ya se codifica a esa frecuencia.
+    /// Codifica el mismo audio también a `rate` Hz, con el mismo reloj.
     pub fn add_rate(&self, rate: u32, bitrate_kbps: u32, sink: AudioSinkFn) -> Result<()> {
         let started = {
-            let encodings = self.encodings.lock();
+            let encodings = &self.encodings.lock().active;
             match encodings.first() {
                 Some(first) if encodings.iter().all(|e| e.rate != rate) => first.started,
                 _ => return Ok(()),
             }
         };
         let encoding = Encoding::new(rate, bitrate_kbps, started, sink)?;
-        let mut encodings = self.encodings.lock();
+        let encodings = &mut self.encodings.lock().active;
         // Puede haber cambiado mientras se creaba el codificador.
         if encodings.first().is_some_and(|e| e.started == started) && encodings.iter().all(|e| e.rate != rate) {
             encodings.push(encoding);
@@ -936,20 +967,52 @@ impl Mixer {
         Ok(())
     }
 
+    pub(super) fn drop_secondary_audio(&self) {
+        // El primero comparte reloj y colas de cierre con las grabaciones.
+        let mut encodings = self.encodings.lock();
+        if encodings.active.len() > 1 {
+            let secondary = encodings.active.split_off(1);
+            drop(encodings);
+            drop(secondary);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_rates(&self) -> Vec<u32> {
+        self.encodings.lock().active.iter().map(|e| e.rate).collect()
+    }
+
     pub(super) fn resync(&self, at: Instant) {
-        for enc in self.encodings.lock().iter_mut() {
+        for enc in &mut self.encodings.lock().active {
             // mix_into descarta las muestras vencidas por su PTS. Las futuras
             // ya están alineadas y pueden cruzar la resincronización sin un corte.
             enc.resync_at = Some(at);
         }
     }
 
+    /// Desconecta el grabador y suscribe su tramo final entre dos bloques:
+    /// ningún paquete puede perderse o entregarse dos veces en el cambio.
+    pub(super) fn finish_recording(&self, detach: impl FnOnce() -> Option<(u32, AudioSinkFn)>) {
+        let mut encodings = self.encodings.lock();
+        if let Some((end_ms, sink)) = detach()
+            && let Some(primary) = encodings.active.first_mut()
+        {
+            primary.tails.push(AudioTail { end_ms, sink, deadline: Instant::now() + Duration::from_millis(500) });
+        }
+    }
+
     pub fn stop_encoding(&self) {
-        self.encodings.lock().clear();
+        let mut encodings = self.encodings.lock();
+        for mut encoding in std::mem::take(&mut encodings.active) {
+            if !encoding.tails.is_empty() {
+                encoding.sink = Box::new(drop);
+                encodings.closing.push(encoding);
+            }
+        }
     }
 
     pub fn shutdown(&self) {
-        self.running.store(false, Ordering::Relaxed);
+        self.running.store(false, Ordering::Release);
     }
 }
 
@@ -1031,7 +1094,7 @@ mod tests {
             let tx = tx2.clone();
             mixer.add_rate(44_100, 160, Box::new(move |pkt| tx.send(pkt).unwrap())).unwrap();
         }
-        assert_eq!(mixer.encodings.lock().len(), 2, "una sola vez por frecuencia");
+        assert_eq!(mixer.encodings.lock().active.len(), 2, "una sola vez por frecuencia");
         let mut mix = vec![0.; BLOCK_FRAMES * CHANNELS];
         for i in 0..60 * u64::from(SAMPLE_RATE) / BLOCK_FRAMES as u64 {
             mixer.process(&mut mix, epoch + sample_duration_u64(i * BLOCK_FRAMES as u64), false);
@@ -1045,6 +1108,44 @@ mod tests {
             *pts.last().unwrap()
         });
         assert!(last[0].abs_diff(last[1]) < 60, "{last:?}");
+    }
+
+    #[test]
+    fn pending_recording_audio_survives_stop_and_does_not_interrupt_a_shared_stream() {
+        for keep_streaming in [true, false] {
+            let mixer = Mixer {
+                mic: Arc::default(), system: Arc::default(), media: Mutex::default(),
+                encodings: Mutex::default(), limiter: Mutex::default(), master_peak: Default::default(), running: AtomicBool::new(false),
+            };
+            let (live, stream) = std::sync::mpsc::channel();
+            let epoch = mixer.start_encoding(160, Box::new(move |pkt| {
+                if !pkt.header { live.send(pkt.ts_ms).unwrap(); }
+            })).unwrap();
+            let mut mix = vec![0.; BLOCK_FRAMES * CHANNELS];
+            let mut process = |block| mixer.process(&mut mix, epoch + sample_duration_u64(block * BLOCK_FRAMES as u64), false);
+            (0..30).for_each(&mut process);
+            let last = stream.try_iter().last().unwrap();
+            let (tx, tail) = std::sync::mpsc::channel();
+            let end_ms = 640; // 30 bloques de 1024 muestras a 48 kHz
+            mixer.finish_recording(|| Some((end_ms, Box::new(move |pkt| tx.send(pkt.ts_ms).unwrap()))));
+            if !keep_streaming {
+                mixer.stop_encoding();
+                mixer.start_encoding(160, Box::new(drop)).unwrap();
+            }
+            (30..42).for_each(&mut process);
+            let pts: Vec<_> = tail.try_iter().collect();
+            assert!(!pts.is_empty());
+            assert!(matches!(tail.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+            assert!(std::iter::once(last).chain(pts.iter().copied()).zip(&pts).all(|(a, b)| matches!(b - a, 21 | 22)));
+            assert!((1..=21).contains(&(end_ms - pts.last().unwrap())));
+            let later: Vec<_> = stream.try_iter().collect();
+            if keep_streaming {
+                assert!(later.starts_with(&pts) && later.last().unwrap() > &end_ms);
+            } else {
+                assert!(later.is_empty());
+            }
+            assert!(mixer.encodings.lock().closing.is_empty());
+        }
     }
 
     #[test]

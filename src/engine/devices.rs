@@ -1005,6 +1005,8 @@ pub struct AvCapture {
     switching: Arc<Mutex<()>>,
     /// uniqueID pedido; None = predeterminado del sistema.
     wanted: Option<String>,
+    /// Un cambio durante el directo se aplica al volver a reposo.
+    pending_device_change: AtomicBool,
     video: bool,
 }
 
@@ -1128,7 +1130,7 @@ impl AvCapture {
                 }
             });
         });
-        Self { running, cancelled, seen, settled, paused, switching, wanted, video }
+        Self { running, cancelled, seen, settled, paused, switching, wanted, pending_device_change: AtomicBool::new(true), video }
     }
 
     /// Hay que reabrir la captura: no se pudo abrir y ya hay un dispositivo,
@@ -1137,18 +1139,20 @@ impl AvCapture {
     /// cambió el predeterminado del sistema. Con `follow_default` a `false` (en
     /// directo) no se cambia al nuevo predeterminado mientras el abierto
     /// funcione: unos AirPods que se conectan no se quedan con el micro.
-    pub fn needs_restart(&self, follow_default: bool) -> bool {
+    pub fn needs_restart(&self, follow_default: bool, refresh: bool) -> bool {
+        if refresh { self.pending_device_change.store(true, Ordering::Relaxed); }
         let now = super::sys::now_ns();
         let guard = self.running.lock();
         let Some(running) = guard.as_ref() else {
             // Aún arrancando o sin permiso: nada que reabrir. Si falló, se reintenta
             // (cada pocos segundos) cuando haya algún dispositivo que abrir.
             let settled = self.settled.load(Ordering::Relaxed);
-            let wanted = platform::capture::connected_device_id(self.video, self.wanted.as_deref()).is_some();
-            // Sin la cámara elegida no se abre otra: sólo cuenta que vuelva la suya.
-            let fallback = !(self.video && self.wanted.is_some())
-                && platform::capture::connected_device_id(self.video, None).is_some();
-            return settled != 0 && now.saturating_sub(settled) >= REOPEN_AFTER.as_nanos() as u64 && (wanted || fallback);
+            if settled == 0 || now.saturating_sub(settled) < REOPEN_AFTER.as_nanos() as u64 {
+                return false;
+            }
+            // Sólo el micro permite volver al predeterminado si falta el elegido.
+            return platform::capture::connected_device_id(self.video, self.wanted.as_deref()).is_some()
+                || (!self.video && self.wanted.is_some() && platform::capture::connected_device_id(false, None).is_some());
         };
         if !running.device_connected() {
             return true;
@@ -1159,9 +1163,11 @@ impl AvCapture {
                 return true;
             }
         }
+        // La vigilancia de bloqueos sigue activa sin tener que buscar otro dispositivo.
+        if self.wanted.is_none() && !follow_default { return false; }
+        if !self.pending_device_change.swap(false, Ordering::Relaxed) { return false; }
         let opened = running.device_id();
-        let switch = platform::capture::connected_device_id(self.video, self.wanted.as_deref()).is_some_and(|id| id != opened);
-        switch && (self.wanted.is_some() || follow_default)
+        platform::capture::connected_device_id(self.video, self.wanted.as_deref()).is_some_and(|id| id != opened)
     }
 
     pub fn is_camera(&self) -> bool {
