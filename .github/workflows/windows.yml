@@ -63,7 +63,12 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/perf-native'
       - run: cargo build --locked --release
       - run: ./smoke.ps1
-      - run: cargo test --locked --release -- --ignored hosted_display_frame
+      - name: Capture the display, leaving the process each time
+        run: |
+          for ($i = 0; $i -lt 20; $i++) {
+            cargo test --quiet --locked --release -- --ignored hosted_display_frame
+            if ($LASTEXITCODE -ne 0) { throw "Run $i failed" }
+          }
       - run: cargo test --locked --release -- --ignored studio_layout
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:

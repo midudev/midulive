@@ -16,6 +16,13 @@ use windows::{
 pub struct Apartment;
 impl Apartment {
     pub fn new() -> Result<Self> {
+        // A capture that has been closed can still be finishing in a thread of
+        // the system. Leaving the last apartment would unload that code while
+        // it runs and crash, so the process keeps one until it ends.
+        static KEEP: std::sync::Once = std::sync::Once::new();
+        KEEP.call_once(|| {
+            let _ = unsafe { CoIncrementMTAUsage() };
+        });
         unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
         Ok(Self)
     }
