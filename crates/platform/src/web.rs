@@ -53,6 +53,21 @@ fn is_local_file_url(url: &NSURL) -> bool {
     }
 }
 
+/// `file` con la consulta y el fragmento de `original` (`?canal=x#y`).
+fn with_query(file: &NSURL, original: &NSURL) -> Retained<NSURL> {
+    let mut url = match file.absoluteString() {
+        Some(url) => url.to_string(),
+        None => return objc2::Message::retain(file),
+    };
+    for (mark, part) in [('?', original.query()), ('#', original.fragment())] {
+        if let Some(part) = part {
+            url.push(mark);
+            url.push_str(&part.to_string());
+        }
+    }
+    NSURL::URLWithString(&NSString::from_str(&url)).unwrap_or_else(|| objc2::Message::retain(file))
+}
+
 fn canonical_or_clean(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -580,7 +595,9 @@ impl WebPage {
                     if let Ok(mut guard) = self.allowed_file_root.lock() {
                         *guard = Some(root);
                     }
-                    self.view.loadFileURL_allowingReadAccessToURL(&canon_file, &access_url);
+                    // Los overlays se configuran con su consulta y su fragmento.
+                    let page = with_query(&canon_file, &file);
+                    self.view.loadFileURL_allowingReadAccessToURL(&page, &access_url);
                     true
                 } else if let Some(nsurl) = NSURL::URLWithString(&NSString::from_str(url)) {
                     let Some(scheme) = nsurl.scheme().map(|s| s.to_string().to_ascii_lowercase()) else {
@@ -672,6 +689,18 @@ mod tests {
     use super::*;
     use objc2_core_video::kCVPixelFormatType_32BGRA;
     use objc2_quartz_core::{CABasicAnimation, CAGradientLayer, CAMediaTiming, CAShapeLayer, CATransformLayer};
+
+    #[test]
+    fn local_overlays_keep_their_query_and_fragment() {
+        let url = |text: &str| NSURL::URLWithString(&NSString::from_str(text)).unwrap();
+        let file = NSURL::fileURLWithPath_isDirectory(&NSString::from_str("/tmp/mi overlay.html"), false);
+        let loaded = |original: &str| with_query(&file, &url(original)).absoluteString().unwrap().to_string();
+        assert_eq!(loaded("file:///tmp/mi%20overlay.html"), "file:///tmp/mi%20overlay.html");
+        assert_eq!(
+            loaded("file:///tmp/mi%20overlay.html?canal=midu%26dev&n=1#chat"),
+            "file:///tmp/mi%20overlay.html?canal=midu%26dev&n=1#chat"
+        );
+    }
 
     fn walk(layer: &CALayer) -> Option<Walk> {
         let mut walk = Walk::new();
