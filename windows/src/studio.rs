@@ -379,7 +379,7 @@ fn run(
                 let elapsed = s.started.elapsed().as_nanos();
                 let index = (elapsed * u128::from(format.fps) / 1_000_000_000) as u64;
                 if index >= next {
-                    let index = crate::session::scheduled_tick(index, next);
+                    let index = crate::session::scheduled_tick(index, next, format.fps);
                     retry = !s.video_ready()?;
                     if !retry {
                         sources.update(&gpu, dirty)?;

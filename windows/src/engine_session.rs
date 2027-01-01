@@ -26,21 +26,50 @@ pub fn timestamp(n: u64, rate: u32) -> i64 {
     (n as i64 * TICKS) / i64::from(rate)
 }
 
-/// A short driver stall need not punch a hole in the output timeline. Allow
-/// one overdue frame, then return to the wall clock on sustained overload.
-/// The regular capture, composition and encoder path still runs for each tick.
-pub fn scheduled_tick(now: u64, next: u64) -> u64 {
-    if now.saturating_sub(next) == 1 { next } else { now }
+/// Keep the same catch-up budget at both frame rates. Presentation times
+/// may trail the current tick by at most 1/30 s. Longer stalls immediately
+/// resync to the clock. Each accepted tick still goes through capture and
+/// encoding, with no extra frame queue.
+pub fn scheduled_tick(now: u64, next: u64, fps: u32) -> u64 {
+    let budget = u64::from((fps / 30).min(2));
+    if now.saturating_sub(next) <= budget {
+        now.min(next)
+    } else {
+        now
+    }
 }
 
 #[test]
-fn clock_recovers_one_overdue_frame_without_accumulating_delay() {
-    let mut next = 0;
-    for (now, expected) in [(0, 0), (2, 1), (2, 2), (3, 3), (6, 6), (7, 7), (36000, 36000)] {
-        let tick = scheduled_tick(now, next);
-        assert_eq!(tick, expected);
-        assert!(tick >= next && now - tick <= 1);
-        next = tick + 1;
+fn clock_recovers_brief_stalls_without_early_or_duplicate_submissions() {
+    for (fps, expected) in [
+        (30, &[0, 1, 2, 5, 6, 10, 36000][..]),
+        (60, &[0, 1, 2, 3, 4, 5, 6, 10, 36000][..]),
+    ] {
+        let mut next = 0;
+        let mut submitted = Vec::new();
+        for now in [0, 0, 2, 2, 5, 5, 5, 5, 6, 10, 36000] {
+            let tick = scheduled_tick(now, next, fps);
+            assert!(tick <= now && (now - tick) * 30 <= u64::from(fps));
+            if tick >= next {
+                submitted.push(tick);
+                next = tick + 1;
+            }
+        }
+        assert_eq!(submitted, expected);
+    }
+}
+
+#[test]
+fn clock_does_not_accumulate_debt_during_sustained_overload() {
+    for fps in [30, 60] {
+        let mut next = 0;
+        for now in (0..36000).step_by(2) {
+            let tick = scheduled_tick(now, next, fps);
+            assert!(tick >= next && tick <= now);
+            assert!((now - tick) * 30 <= u64::from(fps));
+            next = tick + 1;
+        }
+        assert_eq!(scheduled_tick(3600000, next, fps), 3600000);
     }
 }
 /// Return to the OS until the earliest audio or video deadline. A hardware

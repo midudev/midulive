@@ -46,8 +46,8 @@ pub fn run(software: bool) -> Result<()> {
             break;
         }
         let due = (now * 60 / 1_000_000_000) as u64;
-        let tick = crate::session::scheduled_tick(due, next);
-        if tick >= next {
+        let tick = crate::session::scheduled_tick(due, next, format.fps);
+        if tick >= next && session.video_ready()? {
             let deadline = u128::from(next) * 1_000_000_000 / 60;
             for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let x = i % 320;
