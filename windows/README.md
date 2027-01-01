@@ -24,7 +24,7 @@ From the extracted folder in PowerShell, run
 Start-Process .\Midulive.exe -ArgumentList '--selftest' -Wait
 ```
 
-This renders two synthetic layers for ten seconds at a target of 1080p60. It writes an MP4 and a text report under Videos → Midulive → Diagnostics. It uses no camera, microphone, desktop capture or network. Look for encoded frames out of 600, skipped intervals, recording drops and the actual encoder. Add `--software` to the argument list to test the CPU encoder. Real capture and upload can change these results.
+This renders two synthetic layers for ten seconds at a target of 1080p60. It writes an MP4 and a text report under Videos → Midulive → Diagnostics. It uses no camera, microphone, desktop capture or network. Check the adapter, the encoder, the number of frames encoded out of 600, skipped intervals and recording drops. The report explains why a software encoder was used. Add `--software` to the argument list to test the CPU encoder. Real capture and upload can change these results.
 
 ### Scope
 
@@ -38,13 +38,14 @@ Install stable Rust for x64 MSVC, Visual Studio Build Tools with **Desktop devel
 cd windows
 cargo run --locked --profile iterate
 cargo test --locked --release -- --test-threads=1
+cargo test --locked --release -- --ignored repeated_recordings_release_windows_handles --nocapture
 cargo test --locked --release -- --ignored capture_window_resize_preview_and_record
 cargo build --locked --release
 ./smoke.ps1
 ./package.ps1
 ```
 
-The capture test requires a desktop and opens its own temporary window. The package is in `target/package`. Regenerate this build's notices using `windows/licenses.sh` with cargo-about after dependency changes.
+The capture test requires a desktop and opens its own temporary window. The separate monitor test only runs on a disposable GitHub runner. The package is in `target/package`. Regenerate this build's notices using `windows/licenses.sh` with cargo-about after dependency changes.
 
 Win32 owns the native controls and DXGI preview. Windows Graphics Capture feeds D3D11 textures. The camera reader accepts DXGI samples or falls back to RGB32 upload. HLSL renders the composition and converts it to BT.709 NV12. The adapter-matched hardware encoder uses a Media Foundation sample pool. The software path reads back the two planes. WASAPI microphone and loopback feed a common 48 kHz clock. The Windows workspace imports the repository's FLV, RTMP, TLS, output, MP4 and voice code directly.
 
@@ -56,6 +57,6 @@ Win32 owns the native controls and DXGI preview. Windows Graphics Capture feeds 
 2. Elige la resolución, los fps y el bitrate. El micrófono y el audio del sistema empiezan apagados. Ajusta el volumen de cada uno en el mezclador. Se usan los dispositivos predeterminados de Windows. Comprueba los permisos de cámara y micrófono en **Configuración → Privacidad y seguridad**.
 3. Pulsa **Vista previa** e **Iniciar grabación**. Detén la grabación y espera al aviso de guardado. Abre **Grabaciones** para revisar imagen, sonido y sincronización. El MP4 queda en Vídeos → Midulive.
 4. Para emitir, marca hasta tres destinos y escribe por separado el servidor y la clave. Confirma los servidores al pulsar **Iniciar emisión**. Usa RTMPS siempre que esté disponible. **Guardar claves** almacena el servidor y la clave en el Administrador de credenciales de Windows. Borra la clave y vuelve a guardar para eliminarla. No compartas claves al informar de un error.
-5. Si hay saltos, prueba **720p a 30 fps**. Si falla el codificador de la GPU, cierra la vista previa y activa **Forzar CPU**. Para medir 1080p60, ejecuta el comando de PowerShell de la sección *Performance test*. El vídeo sintético y el informe quedan en Vídeos → Midulive → Diagnostics. El resultado depende del equipo y no incluye captura ni red.
+5. Si hay saltos, prueba **720p a 30 fps**. Si falla el codificador de la GPU, cierra la vista previa y activa **Forzar CPU**. Para medir 1080p60, ejecuta el comando de PowerShell de la sección *Performance test*. El vídeo sintético y el informe quedan en Vídeos → Midulive → Diagnostics. El informe indica el adaptador, el codificador, el motivo si se usó la CPU y cuántos de los 600 fotogramas se codificaron. La prueba no incluye captura ni red.
 
 La beta tiene un lienzo horizontal. Quedan fuera el editor completo de escenas, el formato vertical, las fuentes web, el chat, el inicio de sesión con plataformas, la eliminación de fondo, Enhanced Broadcasting, el bitrate adaptativo y las actualizaciones automáticas. Descarga las nuevas betas manualmente.

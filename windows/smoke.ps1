@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 public class StudioWindow {
     [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr hwnd, int id);
     [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd, uint message, IntPtr w, IntPtr l);
 }
 '@
 $app = Start-Process -FilePath "$PSScriptRoot\target\release\Midulive.exe" -PassThru
@@ -30,6 +31,25 @@ try {
         }
     }
     Write-Output "Window opened: $($app.MainWindowTitle)"
+    # Exercise the actual child HWND and DXGI swap chain on an ephemeral
+    # desktop only. No stream and no recording of the desktop.
+    if ($env:RUNNER_ENVIRONMENT -eq 'github-hosted') {
+        $preview = [StudioWindow]::GetDlgItem($hwnd, 12)
+        $record = [StudioWindow]::GetDlgItem($hwnd, 11)
+        $stream = [StudioWindow]::GetDlgItem($hwnd, 10)
+        foreach ($expected in $true, $false) {
+            if (-not [StudioWindow]::PostMessageW($preview, 0xF5, 0, 0)) { throw 'Preview click failed' }
+            for ($n = 0; $n -lt 150; $n++) {
+                if ($app.HasExited) { throw 'Unexpected exit during preview' }
+                if ([StudioWindow]::IsWindowEnabled($record) -eq $expected -and
+                    [StudioWindow]::IsWindowEnabled($stream) -eq $expected -and
+                    [StudioWindow]::IsWindowEnabled($preview)) { break }
+                Start-Sleep -Milliseconds 100
+            }
+            if ($n -eq 150) { throw "Preview did not reach expected state ($expected)" }
+            Write-Output "Preview ready: $expected"
+        }
+    }
     if (-not $app.CloseMainWindow() -or -not $app.WaitForExit(10000)) {
         throw 'Studio did not close normally'
     }

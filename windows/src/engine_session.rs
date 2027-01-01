@@ -173,6 +173,10 @@ impl Session {
         self.video.accelerated()
     }
 
+    pub fn fallback_reason(&self) -> Option<&str> {
+        self.video.fallback_reason.as_deref()
+    }
+
     fn video_output(&mut self, finish: bool) -> Result<()> {
         let mut emit = |sample: IMFSample| -> Result<()> {
             let time = unsafe { sample.GetSampleTime()? }.max(0);

@@ -124,19 +124,42 @@ fn draw(item: &DRAWITEMSTRUCT) {
             0x4535a3
         } else if value != 0 && matches!(id, REC | LIVE) {
             ACTIVE
-        } else if id == LIVE {
+        } else if id == LIVE || (id == PREVIEW && value == 0) {
             ACCENT
         } else if id == PREVIEW && value != 0 {
             0x3e356c
         } else {
             0x2a2d3b
         };
-        FillRect(dc, &r, brush(dc, BG));
-        let pen = SelectObject(dc, GetStockObject(NULL_PEN));
-        let old = SelectObject(dc, HGDIOBJ(brush(dc, color).0));
-        let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, 10, 10);
-        SelectObject(dc, old);
-        SelectObject(dc, pen);
+        if id == EMPTY {
+            FillRect(
+                dc,
+                &r,
+                brush(
+                    dc,
+                    if item.itemState.0 & ODS_SELECTED.0 != 0 {
+                        FIELD
+                    } else {
+                        0x08090e
+                    },
+                ),
+            );
+            if let Ok(parent) = GetParent(item.hwndItem) {
+                let icon = HICON(GetClassLongPtrW(parent, GCLP_HICON) as _);
+                let size = (GetWindowLongPtrW(parent, GWLP_USERDATA) * 84 / 1000) as i32;
+                let y = (r.bottom - size) / 2 - size / 4;
+                if DrawIconEx(dc, (r.right - size) / 2, y, icon, size, size, 0, None, DI_NORMAL).is_ok() {
+                    r.top += size;
+                }
+            }
+        } else {
+            FillRect(dc, &r, brush(dc, BG));
+            let pen = SelectObject(dc, GetStockObject(NULL_PEN));
+            let old = SelectObject(dc, HGDIOBJ(brush(dc, color).0));
+            let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, 10, 10);
+            SelectObject(dc, old);
+            SelectObject(dc, pen);
+        }
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, rgb(if disabled { 0x787f95 } else { INK }));
         let mut buf: Vec<_> = text(item.hwndItem).encode_utf16().collect();
@@ -147,7 +170,7 @@ fn draw(item: &DRAWITEMSTRUCT) {
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
         );
         if item.itemState.0 & ODS_FOCUS.0 != 0 {
-            let _ = DrawFocusRect(dc, &r);
+            let _ = DrawFocusRect(dc, &item.rcItem);
         }
     }
 }
@@ -185,15 +208,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                 let id = GetDlgCtrlID(HWND(l.0 as _));
                 let bg = if matches!(message, WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX) {
                     FIELD
-                } else if id == EMPTY {
-                    0x08090e
                 } else {
                     BG
                 };
                 let fg = match id {
                     BADGE => 0xb7a7ff,
                     STATUS => 0x65e3b8,
-                    200..=299 => MUTED,
+                    201..=299 => MUTED,
                     _ => INK,
                 };
                 SetTextColor(dc, rgb(fg));
@@ -363,13 +384,7 @@ impl Window {
     }
     pub fn label(&self, id: i32, value: &str, font: usize) -> Result<()> {
         // SS_CENTERIMAGE | SS_NOPREFIX | SS_ENDELLIPSIS
-        self.create(
-            id,
-            w!("STATIC"),
-            value,
-            WINDOW_STYLE(0x4280 | u32::from(id == EMPTY)),
-            font,
-        )?;
+        self.create(id, w!("STATIC"), value, WINDOW_STYLE(0x4280), font)?;
         Ok(())
     }
     pub fn button(&self, id: i32, value: &str) -> Result<()> {

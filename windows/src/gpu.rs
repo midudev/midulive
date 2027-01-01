@@ -185,7 +185,9 @@ impl Gpu {
                 .GetAdapter()?
                 .cast::<IDXGIAdapter1>()?
                 .GetDesc1()?;
-            let warp = warp || desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+            let warp = warp
+                || desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+                || (desc.VendorId, desc.DeviceId) == (0x1414, 0x008c);
             let name = desc.Description.split(|ch| *ch == 0).next().unwrap_or_default();
             let adapter = format!(
                 "{} ({:04x}:{:04x})",
@@ -445,6 +447,7 @@ impl Plane {
 
 pub struct Video {
     pub codec: Transform,
+    pub fallback_reason: Option<String>,
     path: Input,
 }
 enum Input {
@@ -454,17 +457,22 @@ enum Input {
 
 impl Video {
     pub fn new(gpu: &Gpu, software: bool) -> Result<Self> {
-        if !software
-            && !gpu.warp
-            && let Ok(hw) = Self::hardware(gpu)
-        {
-            return Ok(hw);
-        }
+        let reason = if software {
+            "CPU encoder explicitly requested".to_owned()
+        } else if gpu.warp {
+            "Software D3D11 adapter".to_owned()
+        } else {
+            match Self::hardware(gpu) {
+                Ok(hw) => return Ok(hw),
+                Err(e) => format!("{e:#}"),
+            }
+        };
         let (w, h) = (gpu.format.width, gpu.format.height);
         let y = Plane::new(&gpu.device, (w, h), DXGI_FORMAT_R8_UNORM)?;
         let uv = Plane::new(&gpu.device, (w / 2, h / 2), DXGI_FORMAT_R8G8_UNORM)?;
         Ok(Self {
             codec: Transform::h264(gpu.format, None)?,
+            fallback_reason: Some(reason),
             path: Input::Software(y, uv),
         })
     }
@@ -513,15 +521,23 @@ impl Video {
             let path = Input::Hardware(pool, manager.clone());
             // Fail over before publishing if either NV12 plane cannot be rendered.
             drop(path.hardware_sample(gpu)?);
+            let mut last_error = None;
             for encoder in encoders {
                 match Transform::h264(gpu.format, Some((&encoder, &manager))) {
-                    Ok(codec) => return Ok(Self { codec, path }),
-                    Err(_) => {
+                    Ok(codec) => {
+                        return Ok(Self {
+                            codec,
+                            path,
+                            fallback_reason: None,
+                        });
+                    }
+                    Err(error) => {
+                        last_error = Some(error);
                         let _ = encoder.ShutdownObject();
                     }
                 }
             }
-            anyhow::bail!("D3D11 encoder negotiation failed")
+            Err(last_error.context("No hardware encoder")?).context("D3D11 encoder negotiation failed")
         }
     }
     pub fn frame(&mut self, gpu: &Gpu, time: i64, duration: i64) -> Result<()> {

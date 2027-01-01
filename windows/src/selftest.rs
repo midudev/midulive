@@ -28,6 +28,7 @@ pub fn run(software: bool) -> Result<()> {
     let mut pixels = vec![0u8; 320 * 180 * 4];
     gpu.upload(&mut camera, (1, 1), &[196, 220, 70, 255])?;
     let mut session = Session::new(&gpu, software)?;
+    let fallback_reason = session.fallback_reason().map(str::to_owned);
     session.outputs.record(folder.to_str().context("Output path")?)?;
     let encoder = if session.accelerated() {
         "hardware"
@@ -88,6 +89,9 @@ pub fn run(software: bool) -> Result<()> {
         "D3D11: {}  H.264: {encoder}",
         if gpu.warp { "WARP" } else { "GPU" }
     )?;
+    if let Some(reason) = fallback_reason {
+        writeln!(report, "CPU encoder reason: {reason}")?;
+    }
     writeln!(
         report,
         "Submitted: {frames}/600 in {elapsed:.3}s ({:.2} fps)",

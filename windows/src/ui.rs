@@ -64,13 +64,9 @@ impl App {
         win.label(200, "Midulive", 2)?;
         win.label(BADGE, "WINDOWS   BETA", 1)?;
         win.label(SUMMARY, "", 0)?;
-        win.label(
+        win.button(
             EMPTY,
-            tr(
-                "Elige una fuente y pulsa Vista previa",
-                "Pick a source and click Preview",
-            ),
-            2,
+            tr("Haz clic para iniciar la vista previa", "Click to start preview"),
         )?;
         win.label(STATUS, "", 0)?;
         win.label(201, tr("FUENTES", "SOURCES"), 1)?;
@@ -448,7 +444,8 @@ impl App {
                     ),
                 );
             }
-            PREVIEW if notification == 0 && !self.pending => {
+            EMPTY if self.studio.is_some() => return Ok(()),
+            PREVIEW | EMPTY if notification == 0 && !self.pending => {
                 if let Some(worker) = &self.studio {
                     if !self.status.rec && !self.status.live {
                         self.pending = true;
@@ -493,7 +490,15 @@ impl App {
                     );
                     let names = destinations
                         .iter()
-                        .map(|d| Ok(format!("{}  ·  {}", d.name, rtmp::parse_url(&d.server)?.host)))
+                        .map(|d| {
+                            let url = rtmp::parse_url(&d.server)?;
+                            let protocol = if url.tls {
+                                "RTMPS"
+                            } else {
+                                tr("RTMP sin cifrar", "Unencrypted RTMP")
+                            };
+                            Ok(format!("{}  ·  {}:{}  ·  {protocol}", d.name, url.host, url.port))
+                        })
                         .collect::<Result<Vec<_>>>()?
                         .join("\n");
                     if !self.confirm(&format!(
