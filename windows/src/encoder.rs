@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use std::thread::JoinHandle;
-use windows::{Win32::Media::MediaFoundation::IMFSample, core::AgileReference};
+use windows::Win32::Media::MediaFoundation::IMFSample;
 
 pub struct H264 {
     codec: Transform,
@@ -54,8 +54,13 @@ pub struct Timing {
 }
 
 enum Job {
-    Frame(AgileReference<IMFSample>, Timing),
+    Frame(Option<mf::SystemBuffer>, Timing),
     Finish,
+}
+
+pub enum Sample {
+    Texture(IMFSample),
+    Pixels(Option<mf::SystemBuffer>),
 }
 
 pub enum Codec {
@@ -69,11 +74,6 @@ impl Codec {
     }
 
     pub fn software(format: Format) -> Result<Self> {
-        // Keep synchronous encoding available on systems without an agile
-        // marshaler for MF samples. Never transfer raw COM pointers.
-        if AgileReference::new(&mf::sample(&[0])?).is_err() {
-            return Ok(Self::Inline(H264::new(Transform::h264(format, None)?)?));
-        }
         Ok(Self::Threaded(Worker::new(format)?))
     }
 
@@ -84,10 +84,11 @@ impl Codec {
         }
     }
 
-    pub fn input(&mut self, sample: &IMFSample, timing: Timing) -> Result<()> {
-        match self {
-            Self::Inline(encoder) => encoder.input(sample, timing),
-            Self::Threaded(worker) => worker.submit(Job::Frame(AgileReference::new(sample)?, timing)),
+    pub fn input(&mut self, sample: Sample, timing: Timing) -> Result<()> {
+        match (self, sample) {
+            (Self::Inline(encoder), Sample::Texture(sample)) => encoder.input(&sample, timing),
+            (Self::Threaded(worker), Sample::Pixels(buffer)) => worker.submit(Job::Frame(buffer, timing)),
+            _ => anyhow::bail!("Incorrect H.264 sample type"),
         }
     }
 
@@ -129,11 +130,17 @@ impl Worker {
                     if output.send(Ok(Vec::new())).is_err() {
                         return Ok(());
                     }
+                    let mut pixels = None;
                     for job in input {
                         let mut packets = Vec::new();
                         let finish = matches!(job, Job::Finish);
                         if let Job::Frame(frame, timing) = job {
-                            encoder.input(&frame.resolve()?, timing)?;
+                            if frame.is_some() {
+                                pixels = frame;
+                            }
+                            // Never mutate timestamps on a previously submitted sample.
+                            let sample = pixels.as_ref().context("Missing NV12 pixels")?.sample()?;
+                            encoder.input(&sample, timing)?;
                         }
                         encoder.drain(finish, |packet| packets.push(packet))?;
                         if output.send(Ok(packets)).is_err() || finish {

@@ -21,6 +21,7 @@ fn warp_to_two_rtmp_receivers_and_mp4() -> Result<()> {
     let gpu = Gpu::new(format, None, true)?;
     let dir = tempfile::tempdir()?;
     let mut session = Session::new(&gpu, true)?;
+    assert!(session.threaded(), "CPU H.264 must be pipelined on this path");
     let (mut receivers, mut dests) = (Vec::new(), Vec::new());
     for i in 0..2 {
         let (port, rx) = fake_server();

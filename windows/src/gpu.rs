@@ -1,7 +1,7 @@
 //! One immediate context. Screen, composed canvas and preview stay on the GPU.
 //! Only the software encoder uses staging textures.
 use crate::{
-    encoder::Codec,
+    encoder::{Codec, Sample},
     mf::{self, Format, Transform},
 };
 use anyhow::{Context, Result, ensure};
@@ -553,14 +553,14 @@ pub struct Video {
 }
 enum Input {
     Hardware(IMFVideoSampleAllocatorEx, IMFDXGIDeviceManager, Vec<Views>),
-    Software(Readback, Option<(u64, IMFMediaBuffer)>),
+    Software(Readback, Option<u64>),
 }
 enum Readback {
     Shaders(Plane, Plane),
     Warp(ID3D11Texture2D),
 }
 impl Readback {
-    fn sample(&self, gpu: &Gpu) -> Result<IMFSample> {
+    fn sample(&self, gpu: &Gpu) -> Result<mf::SystemBuffer> {
         let (width, height) = gpu.canvas.size;
         let pixels = (width * height) as usize;
         match self {
@@ -570,7 +570,7 @@ impl Readback {
                     gpu.context.CopyResource(&y.cpu, &y.gpu);
                     gpu.context.CopyResource(&uv.cpu, &uv.gpu);
                 }
-                mf::sample_with(pixels * 3 / 2, |data| {
+                mf::system_buffer(pixels * 3 / 2, |data| {
                     let (luma, chroma) = data.split_at_mut(pixels);
                     y.read(&gpu.context, width as usize, luma)?;
                     uv.read(&gpu.context, width as usize, chroma)
@@ -586,7 +586,7 @@ impl Readback {
                 unsafe { gpu.context.CopyResource(staging, &source.texture) };
                 let map = ReadMap::new(&gpu.context, staging)?;
                 let (bgra, stride) = map.rows(width as usize * 4, height as usize)?;
-                mf::sample_with(pixels * 3 / 2, |data| {
+                mf::system_buffer(pixels * 3 / 2, |data| {
                     data.fill(std::mem::MaybeUninit::new(0));
                     // The converter requires initialised output slices.
                     let (y, uv) = unsafe { data.assume_init_mut() }.split_at_mut(pixels);
@@ -709,26 +709,19 @@ impl Video {
             Err(last_error.context("No hardware encoder")?).context("D3D11 encoder negotiation failed")
         }
     }
-    pub fn sample(&mut self, gpu: &Gpu) -> Result<IMFSample> {
-        let sample = match &mut self.path {
-            Input::Hardware(..) => self.path.hardware_sample(gpu)?,
+    pub fn sample(&mut self, gpu: &Gpu) -> Result<Sample> {
+        match &mut self.path {
+            Input::Hardware(..) => Ok(Sample::Texture(self.path.hardware_sample(gpu)?)),
             Input::Software(readback, cached) => {
-                // Every timestamp gets a separate sample. The immutable
-                // NV12 payload can be shared until the composition changes.
                 let generation = gpu.generation.get();
-                if let Some((id, buffer)) = cached
-                    && *id == generation
-                {
-                    let sample = unsafe { MFCreateSample()? };
-                    unsafe { sample.AddBuffer(&*buffer)? };
-                    return Ok(sample);
+                if *cached == Some(generation) {
+                    return Ok(Sample::Pixels(None));
                 }
-                let sample = readback.sample(gpu)?;
-                *cached = Some((generation, unsafe { sample.GetBufferByIndex(0)? }));
-                sample
+                let buffer = readback.sample(gpu)?;
+                *cached = Some(generation);
+                Ok(Sample::Pixels(Some(buffer)))
             }
-        };
-        Ok(sample)
+        }
     }
 }
 impl Input {
@@ -837,7 +830,7 @@ fn nv12_planes_match_bt709_studio_range() -> Result<()> {
             gpu.upload(&mut layer, (size, size), &bgra.repeat((size * size) as usize))?;
             gpu.compose(layer.as_ref(), None, 0)?;
             for path in &paths {
-                let data = mf::bytes(&path.sample(&gpu)?)?;
+                let data = mf::bytes(&path.sample(&gpu)?.sample()?)?;
                 assert_eq!(data.len(), 24);
                 for (i, value) in data.into_iter().enumerate() {
                     let channel = if i < 16 { 0 } else { 1 + i % 2 };

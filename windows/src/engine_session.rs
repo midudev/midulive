@@ -143,7 +143,7 @@ impl Session {
         if !self.accelerated() {
             self.flush_submitted()?;
         }
-        self.video.codec.input(&sample, timing)?;
+        self.video.codec.input(sample, timing)?;
         self.frames += 1;
         // Deliver the first keyframe before the first block of audio.
         self.video_output(self.frames == 1, false)?;

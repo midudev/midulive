@@ -97,29 +97,57 @@ pub fn bytes(sample: &IMFSample) -> Result<Vec<u8>> {
 }
 
 pub fn sample(data: &[u8]) -> Result<IMFSample> {
-    sample_with(data.len(), |out| {
+    system_buffer(data.len(), |out| {
         out.write_copy_of_slice(data);
         Ok(())
-    })
+    })?
+    .sample()
+}
+
+/// Owned system memory only. Neither a graphics surface nor a driver object
+/// can be wrapped here. Construction ends the write lock before transfer.
+pub struct SystemBuffer(IMFMediaBuffer);
+
+// SAFETY: MFCreateMemoryBuffer is an in-process Media Foundation allocator.
+// The capture and encoder threads both run in the same COM MTA (Apartment).
+// Ownership moves once, with no pointer or mapping retained by the producer.
+// All subsequent sample creation and reuse happen on the encoder thread.
+// https://learn.microsoft.com/windows/win32/medfound/media-foundation-and-com
+unsafe impl Send for SystemBuffer {}
+
+impl SystemBuffer {
+    pub fn sample(&self) -> Result<IMFSample> {
+        unsafe {
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&self.0)?;
+            Ok(sample)
+        }
+    }
 }
 
 /// Fill the MFT's buffer directly. Never publish a partially written sample.
-pub fn sample_with(
+pub fn system_buffer(
     size: usize,
     fill: impl FnOnce(&mut [MaybeUninit<u8>]) -> Result<()>,
-) -> Result<IMFSample> {
+) -> Result<SystemBuffer> {
+    ensure!(
+        size > 0 && size <= isize::MAX as usize,
+        "Invalid system buffer size"
+    );
     unsafe {
         let len = size.try_into()?;
         let buf = MFCreateMemoryBuffer(len)?;
         let mut dest = ptr::null_mut();
         buf.Lock(&mut dest, None, None)?;
-        let filled = fill(std::slice::from_raw_parts_mut(dest.cast(), size));
+        let filled = if dest.is_null() {
+            Err(anyhow::anyhow!("Missing system buffer"))
+        } else {
+            fill(std::slice::from_raw_parts_mut(dest.cast(), size))
+        };
         buf.Unlock()?;
         filled?;
         buf.SetCurrentLength(len)?;
-        let sample = MFCreateSample()?;
-        sample.AddBuffer(&buf)?;
-        Ok(sample)
+        Ok(SystemBuffer(buf))
     }
 }
 
