@@ -7,7 +7,8 @@ tag=$(sed -n 's/^_tag=//p' linux/packaging/PKGBUILD)
 work=$(mktemp -d)
 tar -czf "$work/midulive-$tag.tar.gz" --exclude=target --exclude=.git --transform "s|^\.|midulive-$tag|" \
   ./linux ./crates ./src ./docs/icon.png ./LICENSE ./NOTICE.md ./TRADEMARKS.md
-cp linux/packaging/PKGBUILD "$work/"
+# This tree is not the published archive, so its checksum does not apply.
+sed "s/^sha256sums=.*/sha256sums=(SKIP)/" linux/packaging/PKGBUILD >"$work/PKGBUILD"
 depends=() makedepends=()
 # shellcheck source=/dev/null
 source linux/packaging/PKGBUILD

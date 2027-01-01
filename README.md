@@ -12,9 +12,9 @@
 <p align="center">
   <a href="https://github.com/midudev/midulive/releases/latest"><b>Download for macOS</b></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/midudev/midulive/releases/tag/windows-v0.7.0-beta.1"><b>Windows 11 x64 BETA</b></a>
+  <a href="https://github.com/midudev/midulive/releases/tag/windows-v0.7.0-beta.2"><b>Windows 11 x64 BETA</b></a>
   &nbsp;·&nbsp;
-  <a href="linux/README.md"><b>Linux ALPHA</b></a>
+  <a href="https://github.com/midudev/midulive/releases/tag/linux-v0.7.0-alpha.1"><b>Linux ALPHA</b></a>
   &nbsp;·&nbsp;
   <a href="docs/GUIDE.md">Guide</a>
   &nbsp;·&nbsp;

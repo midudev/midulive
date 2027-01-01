@@ -17,7 +17,7 @@ optdepends=('gst-plugin-va: AMD and Intel encoding'
             'xdg-desktop-portal-wlr: screen capture on Sway and other wlroots desktops')
 options=(!lto !debug)
 source=("$pkgname-$_tag.tar.gz::$url/archive/refs/tags/$_tag.tar.gz")
-sha256sums=('SKIP') # Replaced with the checksum of the tag when it is published.
+sha256sums=('b32a41cdb308f79fbd5f97259a915feb822437d51688d3cee3ca004f23feaff2')
 
 prepare() {
   cd "$pkgname-$_tag/linux"

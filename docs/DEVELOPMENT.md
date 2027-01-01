@@ -83,6 +83,8 @@ gh release create windows-v0.7.0-beta.2 --target <commit> --prerelease --latest=
 gh release create linux-v0.7.0-alpha.1 --target <commit> --prerelease --latest=false midulive* SHA256SUMS
 ```
 
+4. Point the links in `README.md`, the platform guide and `web/` at the new tag. For Linux, set `sha256sums` in `packaging/PKGBUILD` to the SHA-256 of `https://github.com/midudev/midulive/archive/refs/tags/<tag>.tar.gz`.
+
 **Always use `--prerelease --latest=false`.** The macOS app up to 0.7.0 only reads the latest release, and would stop finding its own updates. A release without its checksum is ignored until the upload ends. A beta or an alpha offers later prereleases and final versions; a final version only offers final versions.
 
 `MIDULIVE_UPDATE_FROM=0.0.1-beta.1` rehearses an update on both, and `MIDULIVE_NO_UPDATE_CHECK=1` turns the check off. Windows CI runs the whole update against the published beta with `windows/check-update.ps1`. Linux CI installs its own `.deb` the way the updater does.

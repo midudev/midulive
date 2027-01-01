@@ -2,7 +2,7 @@
 
 > Free, open-source multistreaming app for macOS, Windows (beta) and Linux. A lightweight alternative to OBS Studio written in Rust.
 
-Midulive lets creators stream to multiple destinations and record MP4 video on all three platforms. Windows and Linux support up to three RTMP or RTMPS destinations on a single horizontal canvas.
+Midulive lets creators stream to multiple destinations and record MP4 video on all three platforms. Windows and Linux support up to three RTMP or RTMPS destinations on a single canvas.
 
 ## Pages
 
@@ -29,8 +29,8 @@ Midulive lets creators stream to multiple destinations and record MP4 video on a
 ## Requirements & Installation
 
 - [macOS](https://github.com/midudev/midulive/releases/latest) requires macOS 15 (Sequoia) or later on Apple Silicon or Intel (beta). Install with Homebrew using `brew install --cask midudev/tap/midulive`.
-- [Windows beta](https://github.com/midudev/midulive/releases/tag/windows-v0.7.0-beta.1) requires Windows 11 x64.
-- [Linux installation guide](https://github.com/midudev/midulive/blob/main/linux/README.md) covers the experimental alpha for Ubuntu 24.04 x64.
+- [Windows beta](https://github.com/midudev/midulive/releases/tag/windows-v0.7.0-beta.2) requires Windows 11 x64.
+- [Linux alpha](https://github.com/midudev/midulive/releases/tag/linux-v0.7.0-alpha.1) has x64 packages for Debian, Ubuntu, Fedora and openSUSE. See the [installation guide](https://github.com/midudev/midulive/blob/main/linux/README.md), which also covers Arch.
 - **License**: GNU GPL-3.0 (free and open source)
 - **Author**: Miguel Ángel Durán ([midudev](https://midu.dev))
 
