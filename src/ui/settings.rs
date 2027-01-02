@@ -1170,9 +1170,7 @@ impl SettingsView {
                 tr("Resolución", "Resolution"),
                 None,
                 choice("vertical-resolution", main, vertical_resolutions, (vertical.width, vertical.height), live, |m, (w, h), cx| {
-                    m.config.vertical.width = w;
-                    m.config.vertical.height = h;
-                    m.vertical_changed(cx);
+                    m.resize_canvas(Canvas::Vertical, (w, h), cx);
                 }),
                 cx,
             ));
@@ -1207,9 +1205,7 @@ impl SettingsView {
                             "It's also the output resolution. For TikTok or Instagram at the same time, turn on the vertical canvas.",
                         )),
                         choice("resolution", main, resolutions, (video.width, video.height), live, |m, (w, h), cx| {
-                            m.config.video.width = w;
-                            m.config.video.height = h;
-                            m.video_changed(cx);
+                            m.resize_canvas(Canvas::Main, (w, h), cx);
                         }),
                         cx,
                     ),

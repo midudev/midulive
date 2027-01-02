@@ -281,6 +281,25 @@ impl Config {
         }
     }
 
+    /// Cambia el tamaño de un lienzo y adapta todas las escenas. Devuelve el
+    /// cambio, para aplicarlo a lo que se guarde fuera de ellas.
+    pub fn resize_canvas(&mut self, canvas: Canvas, (width, height): (u32, u32)) -> Option<CanvasResize> {
+        let old = self.canvas_size(canvas);
+        if old == (width, height) {
+            return None;
+        }
+        let layouts = self.scenes.iter().flat_map(|scene| &scene.sources).map(|source| source.layout(canvas));
+        let resize = CanvasResize::new(canvas, old, (width, height), layouts);
+        for source in self.scenes.iter_mut().flat_map(|scene| &mut scene.sources) {
+            resize.apply(source);
+        }
+        match canvas {
+            Canvas::Main => (self.video.width, self.video.height) = (width, height),
+            Canvas::Vertical => (self.vertical.width, self.vertical.height) = (width, height),
+        }
+        Some(resize)
+    }
+
     /// Destino principal de una plataforma, al que se vincula su cuenta: el
     /// primero en horizontal o, si no hay, el primero.
     pub fn primary_destination(&self, platform: Platform) -> Option<&Destination> {

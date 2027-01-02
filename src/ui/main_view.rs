@@ -622,6 +622,32 @@ impl MainView {
         cx.notify();
     }
 
+    /// Cambia la resolución de un lienzo con todo lo que hay en él. No es una
+    /// edición: deshacer vuelve a los pasos anteriores, ya con el tamaño nuevo.
+    /// Como los fps, no mientras se emite o se graba.
+    pub fn resize_canvas(&mut self, canvas: Canvas, size: (u32, u32), cx: &mut Context<Self>) {
+        if self.is_live() {
+            return;
+        }
+        let Some(resize) = self.config.resize_canvas(canvas, size) else { return };
+        self.drag = None;
+        self.history.patch(|source| resize.apply(source));
+        if let Some(clip) = &mut self.clipboard {
+            clip.sources_mut().iter_mut().for_each(|source| {
+                resize.apply(source);
+            });
+        }
+        self.engine.set_scenes(&self.config.scenes);
+        self.engine.set_scene(self.config.active_scene());
+        match canvas {
+            Canvas::Main => {
+                self.refresh_chat_feed(cx);
+                self.video_changed(cx);
+            }
+            Canvas::Vertical => self.vertical_changed(cx),
+        }
+    }
+
     /// Cambia los fps del lienzo. Como en Ajustes → Vídeo, no mientras se
     /// emite o se graba: el motor no los aplicaría y la configuración mentiría.
     pub fn set_fps(&mut self, fps: u32, cx: &mut Context<Self>) {

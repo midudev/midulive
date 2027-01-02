@@ -55,6 +55,34 @@ fn vertical_canvas_has_its_own_positions(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn undo_keeps_working_after_resizing_a_canvas(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    cx.update_window(handle, |_, window, cx| {
+        main.update(cx, |m, cx| {
+            let id = m.add_source("Color".into(), SourceKind::Color { rgb: 0x112233 }, cx);
+            m.test_drag((500., 500.), (500., 590.), true, cx);
+            assert_eq!(m.source(id).unwrap().rect(), (0., 90., 1920., 1080.));
+            m.copy_source(id, window, cx);
+            m.resize_canvas(Canvas::Main, (1280, 720), cx);
+            assert_eq!(m.canvas(), (1280, 720));
+            assert_eq!(m.source(id).unwrap().rect(), (0., 60., 1280., 720.));
+            // Los pasos de antes y lo copiado también son del lienzo nuevo.
+            m.undo(cx);
+            assert_eq!(m.source(id).unwrap().rect(), (0., 0., 1280., 720.));
+            m.redo(cx);
+            assert_eq!(m.source(id).unwrap().rect(), (0., 60., 1280., 720.));
+            m.undo(cx);
+            m.paste(cx);
+            let pasted = m.selected.unwrap();
+            assert_eq!(m.source(pasted).unwrap().rect(), (0., 60., 1280., 720.));
+        });
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| frame(window, cx)).unwrap();
+    main.update(cx, |m, _| m.engine.shutdown());
+}
+
+#[gpui_kit::test]
 fn media_source_editors_render(cx: &mut TestAppContext) {
     let mut config = test_config();
     let sources = [

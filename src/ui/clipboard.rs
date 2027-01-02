@@ -18,6 +18,13 @@ impl Clip {
             Clip::Source(source) => trf!("Fuente «{}»", "Source “{}”", source.name),
         }
     }
+
+    pub fn sources_mut(&mut self) -> &mut [Source] {
+        match self {
+            Clip::Scene(scene) => &mut scene.sources,
+            Clip::Source(source) => std::slice::from_mut(source),
+        }
+    }
 }
 
 /// Desplazamiento de cada pegado sobre una posición ya ocupada, para que la copia se vea.

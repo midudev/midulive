@@ -177,6 +177,85 @@ impl Layout {
     }
 }
 
+/// Cambio de tamaño de un lienzo: lo que hay en él mantiene su sitio y su
+/// proporción, sin deformarse. Las medidas de las fuentes van en píxeles de
+/// lienzo, así que sin esto se saldrían de uno menor y no llenarían uno mayor.
+#[derive(Clone, Copy, Debug)]
+pub struct CanvasResize {
+    canvas: Canvas,
+    to: (f32, f32),
+    offset: (f32, f32),
+    scale: f32,
+}
+
+impl CanvasResize {
+    /// Con otra forma, el lienzo anterior cabe entero en el nuevo. Si lo que hay
+    /// en él (`layouts`) sólo ocupa la franja con la forma del nuevo, la llena:
+    /// así, ir a vertical y volver deja cada fuente como estaba.
+    pub fn new(canvas: Canvas, from: (u32, u32), to: (u32, u32), mut layouts: impl Iterator<Item = Layout>) -> Self {
+        let size = |(w, h): (u32, u32)| (w.max(1) as f32, h.max(1) as f32);
+        let (from, to) = (size(from), size(to));
+        let whole = (0.0, 0.0, from.0, from.1);
+        let (band, _) = contain(whole, to);
+        let inside = |start: f32, side: f32, at: f32, room: f32| {
+            at < 1.0 || (start >= at - 1.0 && start + side <= at + room + 1.0)
+        };
+        let fits = layouts.all(|l| inside(l.x, l.w, band.0, band.2) && inside(l.y, l.h, band.1, band.3));
+        let used = if fits { band } else { whole };
+        let ((x, y, _, _), scale) = contain((0.0, 0.0, to.0, to.1), (used.2, used.3));
+        Self { canvas, to, offset: (x - used.0 * scale, y - used.1 * scale), scale }
+    }
+
+    fn layout(&self, layout: Layout) -> Layout {
+        // Un borde que tocaba el del lienzo lo sigue tocando a pesar del redondeo.
+        let near = self.scale.max(1.0) * 1.01;
+        let side = |start: f32, side: f32, offset: f32, room: f32| {
+            let edge = |at: f32| {
+                let at = offset + at * self.scale;
+                [0.0, room].into_iter().find(|edge| (at - edge).abs() <= near).unwrap_or(at.round())
+            };
+            let first = edge(start);
+            (first, (edge(start + side) - first).max(1.0))
+        };
+        let (x, w) = side(layout.x, layout.w, self.offset.0, self.to.0);
+        let (y, h) = side(layout.y, layout.h, self.offset.1, self.to.1);
+        Layout { x, y, w, h, ..layout }
+    }
+
+    /// Devuelve si la fuente está en ese lienzo.
+    pub fn apply(&self, source: &mut Source) -> bool {
+        if self.canvas == Canvas::Vertical {
+            // Los tamaños de letra y los bordes son comunes a los dos: manda el principal.
+            return source.vertical.as_mut().map(|layout| *layout = self.layout(*layout)).is_some();
+        }
+        source.set_layout(Canvas::Main, self.layout(source.layout(Canvas::Main)));
+        let scale = |values: &mut [&mut f32]| values.iter_mut().for_each(|value| **value *= self.scale);
+        if !source.effects.is_default() {
+            scale(&mut [&mut source.effects.radius, &mut source.effects.border_width]);
+        }
+        match &mut source.kind {
+            SourceKind::Text { size, .. } => scale(&mut [size]),
+            SourceKind::Ticker(ticker) => {
+                scale(&mut [&mut ticker.size]);
+                // La que avanza píxeles enteros lo sigue haciendo (ver `Ticker::default`).
+                let step = if ticker.speed % 60.0 == 0.0 { 60.0 } else { 1.0 };
+                let (slowest, fastest) = (Ticker::SPEEDS.start(), Ticker::SPEEDS.end());
+                let speed = (ticker.speed * self.scale / step).round().max(1.0) * step;
+                ticker.speed = speed.clamp(*slowest, *fastest);
+            }
+            SourceKind::Countdown(countdown) => {
+                let style = &mut countdown.style;
+                scale(&mut [&mut style.size, &mut style.bg_radius, &mut style.bg_padding]);
+            }
+            SourceKind::Chat(style) => scale(&mut [&mut style.size]),
+            SourceKind::ChatFeed(feed) => scale(&mut [&mut feed.size, &mut feed.bg_radius, &mut feed.gap]),
+            SourceKind::TwitchAlerts(style) => scale(&mut [&mut style.size]),
+            _ => {}
+        }
+        true
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChatOverlayStyle {
