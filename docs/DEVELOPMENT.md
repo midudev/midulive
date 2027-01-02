@@ -80,7 +80,7 @@ Their updaters look through the releases of this repository for the newest tag o
 
 ```sh
 gh release create windows-v0.7.0-beta.2 --target <commit> --prerelease --latest=false Midulive-0.7.0-beta.2-windows-x64.zip*
-gh release create linux-v0.7.0-alpha.2 --target <commit> --prerelease --latest=false midulive* SHA256SUMS
+gh release create linux-v0.7.0-alpha.3 --target <commit> --prerelease --latest=false midulive* SHA256SUMS
 ```
 
 4. Point the links in `README.md`, the platform guide and `web/` at the new tag. For Linux, set `sha256sums` in `packaging/PKGBUILD` to the SHA-256 of `https://github.com/midudev/midulive/archive/refs/tags/<tag>.tar.gz`.

@@ -1,12 +1,12 @@
 # Midulive for Linux · ALPHA
 
-[Español](#español) · [Download the alpha](https://github.com/midudev/midulive/releases/tag/linux-v0.7.0-alpha.2) · [Report a problem](https://github.com/midudev/midulive/issues)
+[Español](#español) · [Download the alpha](https://github.com/midudev/midulive/releases/tag/linux-v0.7.0-alpha.3) · [Report a problem](https://github.com/midudev/midulive/issues)
 
 A native GTK 4 studio with a command-line mode. It uses GStreamer and the same Rust RTMP, FLV and MP4 code as the other platforms. The separate Cargo workspace leaves the Mac and Windows build graphs independent.
 
 ## Install
 
-The [release](https://github.com/midudev/midulive/releases/tag/linux-v0.7.0-alpha.2) has packages for x86-64. They are unsigned: download `SHA256SUMS` too and run `sha256sum --ignore-missing -c SHA256SUMS` first. To try later changes, a successful [test run](https://github.com/midudev/midulive/actions/workflows/linux.yml?query=branch%3Amain) keeps its packages in **linux-x64-alpha-test** for seven days.
+The [release](https://github.com/midudev/midulive/releases/tag/linux-v0.7.0-alpha.3) has packages for x86-64. They are unsigned: download `SHA256SUMS` too and run `sha256sum --ignore-missing -c SHA256SUMS` first. To try later changes, a successful [test run](https://github.com/midudev/midulive/actions/workflows/linux.yml?query=branch%3Amain) keeps its packages in **linux-x64-alpha-test** for seven days.
 
 | Distribution | Install |
 | --- | --- |
@@ -73,7 +73,7 @@ Run `target/release/midulive` to open the studio. `./package.sh` turns that bina
 
 ## Español
 
-**Versión alfa para Linux.** La [release](https://github.com/midudev/midulive/releases/tag/linux-v0.7.0-alpha.2) trae los paquetes para x86-64. No están firmados: descarga también `SHA256SUMS` y comprueba antes `sha256sum --ignore-missing -c SHA256SUMS`. Para probar cambios posteriores, una [ejecución correcta](https://github.com/midudev/midulive/actions/workflows/linux.yml?query=branch%3Amain) guarda sus paquetes en **linux-x64-alpha-test** durante siete días.
+**Versión alfa para Linux.** La [release](https://github.com/midudev/midulive/releases/tag/linux-v0.7.0-alpha.3) trae los paquetes para x86-64. No están firmados: descarga también `SHA256SUMS` y comprueba antes `sha256sum --ignore-missing -c SHA256SUMS`. Para probar cambios posteriores, una [ejecución correcta](https://github.com/midudev/midulive/actions/workflows/linux.yml?query=branch%3Amain) guarda sus paquetes en **linux-x64-alpha-test** durante siete días.
 
 - **Debian 12, Ubuntu 24.04 o posterior, y derivadas:** `sudo apt install ./midulive_*_amd64.deb`
 - **Fedora 43 o posterior:** `sudo dnf install ./midulive-*.x86_64.rpm`. Trae OpenH264. Con `gstreamer1-plugins-ugly`, de RPM Fusion, se usa x264, que da más calidad con el mismo bitrate.
