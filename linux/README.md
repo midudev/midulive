@@ -14,15 +14,17 @@ The [release](https://github.com/midudev/midulive/releases/tag/linux-v0.7.0-alph
 | Fedora 43 or later | `sudo dnf install ./midulive-*.x86_64.rpm` |
 | openSUSE Leap 16 or Tumbleweed | `sudo zypper install --allow-unsigned-rpm ./midulive-*.x86_64.rpm` |
 | Arch, Omarchy and derivatives | `makepkg -si` with [this PKGBUILD](packaging/PKGBUILD) |
+| Any other with Flatpak, such as Ubuntu 22.04 | `flatpak install --user ./midulive-*.flatpak` |
 | Others with glibc 2.34, GTK 4.8 and GStreamer 1.22 or later | Extract the `.tar.gz`, install the GStreamer plugins and run `./midulive` |
 
 - **Encoding.** NVIDIA (NVENC) and AMD or Intel (VA-API) are used when they work, and the CPU otherwise. Arch needs `gst-plugin-va` for VA-API. Fedora and openSUSE ship OpenH264 for the CPU. In Fedora, `gstreamer1-plugins-ugly` from RPM Fusion adds x264, with better quality at the same bitrate.
+- **The Flatpak** gets GTK, GStreamer and x264 from the GNOME runtime. The first install downloads it from Flathub, and it takes about 2.5 GB if no other app uses it. It can reach your cameras, GPU and sound, the files that you pick and the Midulive folder under Videos, but not the rest of your files.
 - **Screen capture** needs the portal of your desktop, such as `xdg-desktop-portal-gnome`, `-kde`, `-hyprland` or `-wlr`.
 - **Remembering keys** needs a keyring, such as GNOME Keyring or KWallet.
 
 ### Updates
 
-The studio looks for a new version when it opens and every six hours. A button appears at the top when there is one. It downloads the package from the GitHub releases of this project and checks its SHA-256. The `.deb` and `.rpm` are installed by the system, which asks for your password. A copy extracted from the `.tar.gz` is replaced in its folder. Then it asks before restarting. It never starts an update during a recording or a stream. On Arch, on image-based systems and in folders that you cannot write to, the button opens the download page. Set `MIDULIVE_NO_UPDATE_CHECK=1` to turn the check off. The command line never looks for updates.
+The studio looks for a new version when it opens and every six hours. A button appears at the top when there is one. It downloads the package from the GitHub releases of this project and checks its SHA-256. The `.deb` and `.rpm` are installed by the system, which asks for your password. A copy extracted from the `.tar.gz` is replaced in its folder. Then it asks before restarting. It never starts an update during a recording or a stream. On Arch, in the Flatpak, on image-based systems and in folders that you cannot write to, the button opens the download page. A newer `.flatpak` replaces the installed one with the same command. Set `MIDULIVE_NO_UPDATE_CHECK=1` to turn the check off. The command line never looks for updates.
 
 ## Use it
 
@@ -67,7 +69,7 @@ cargo test --locked --release -- --ignored sustained_multistream_and_recording -
 cargo test --locked --release -- --ignored compare_single_source_paths --nocapture
 ```
 
-Run `target/release/midulive` to open the studio. `./package.sh` turns that binary into `.deb`, `.rpm` and `.tar.gz` packages. Build on Debian 12 if they have to work on other distributions: a binary needs system libraries at least as new as those it was built with. `./check-devices.sh` and `./check-keyring.sh` run the tests that need a microphone, a display or a keyring against disposable ones. `MIDULIVE_TEST_PACKAGE=package.deb cargo test -- --ignored installs_a_system_package` installs a package as an update does, only for disposable containers. Use `cargo build --locked --release --no-default-features` for the CLI without GTK. Wayland capture still needs a desktop session. The multistream test records 90 seconds of synthetic 1080p60 while publishing to three loopback receivers. The last test compares identical offline 1080p60 workloads after a warm-up and prints both elapsed time and process CPU time. Regenerate Rust dependency notices with `./licenses.sh` and cargo-about when the lockfile changes.
+Run `target/release/midulive` to open the studio. `./package.sh` turns that binary into `.deb`, `.rpm`, `.tar.gz` and, with Flatpak installed, `.flatpak` packages. Build on Debian 12 if they have to work on other distributions: a binary needs system libraries at least as new as those it was built with. `./check-devices.sh` and `./check-keyring.sh` run the tests that need a microphone, a display or a keyring against disposable ones. `./check-flatpak.sh midulive.flatpak` installs it for your user and records inside its sandbox. `MIDULIVE_TEST_PACKAGE=package.deb cargo test -- --ignored installs_a_system_package` installs a package as an update does, only for disposable containers. Use `cargo build --locked --release --no-default-features` for the CLI without GTK. Wayland capture still needs a desktop session. The multistream test records 90 seconds of synthetic 1080p60 while publishing to three loopback receivers. The last test compares identical offline 1080p60 workloads after a warm-up and prints both elapsed time and process CPU time. Regenerate Rust dependency notices with `./licenses.sh` and cargo-about when the lockfile changes.
 
 ## Español
 
@@ -77,11 +79,12 @@ Run `target/release/midulive` to open the studio. `./package.sh` turns that bina
 - **Fedora 43 o posterior:** `sudo dnf install ./midulive-*.x86_64.rpm`. Trae OpenH264. Con `gstreamer1-plugins-ugly`, de RPM Fusion, se usa x264, que da más calidad con el mismo bitrate.
 - **openSUSE Leap 16 o Tumbleweed:** `sudo zypper install --allow-unsigned-rpm ./midulive-*.x86_64.rpm`
 - **Arch, Omarchy y derivadas:** `makepkg -si` con [este PKGBUILD](packaging/PKGBUILD). Para codificar con AMD o Intel, instala `gst-plugin-va`.
+- **Cualquier otra con Flatpak, como Ubuntu 22.04:** `flatpak install --user ./midulive-*.flatpak`. La primera vez descarga de Flathub el runtime de GNOME, que trae GTK, GStreamer y x264 y ocupa unos 2,5 GB si no lo usa otra app. Accede a las cámaras, la GPU, el sonido, los archivos que elijas y la carpeta Midulive de Vídeos, pero no al resto de tus archivos.
 - **Otras con glibc 2.34, GTK 4.8 y GStreamer 1.22 o posterior:** extrae el `.tar.gz`, instala los complementos de GStreamer y ejecuta `./midulive`.
 
 Para capturar la pantalla hace falta el portal de tu escritorio (`xdg-desktop-portal-gnome`, `-kde`, `-hyprland` o `-wlr`). Para recordar las claves, un llavero como GNOME Keyring o KWallet.
 
-**Actualizaciones.** El estudio busca versiones nuevas al abrirse y cada seis horas. Cuando hay una, aparece un botón arriba. Descarga el paquete de las releases de GitHub de este proyecto y comprueba su SHA-256. El `.deb` y el `.rpm` los instala el sistema, que te pide la contraseña. Si usas el `.tar.gz`, se reemplaza el programa en su carpeta. Después pregunta antes de reiniciar. Nunca empieza a actualizar durante una emisión o una grabación. En Arch, en sistemas basados en imágenes y en carpetas donde no puedes escribir, el botón abre la página de descarga. Con `MIDULIVE_NO_UPDATE_CHECK=1` no busca nada. La línea de comandos nunca busca actualizaciones.
+**Actualizaciones.** El estudio busca versiones nuevas al abrirse y cada seis horas. Cuando hay una, aparece un botón arriba. Descarga el paquete de las releases de GitHub de este proyecto y comprueba su SHA-256. El `.deb` y el `.rpm` los instala el sistema, que te pide la contraseña. Si usas el `.tar.gz`, se reemplaza el programa en su carpeta. Después pregunta antes de reiniciar. Nunca empieza a actualizar durante una emisión o una grabación. En Arch, con Flatpak, en sistemas basados en imágenes y en carpetas donde no puedes escribir, el botón abre la página de descarga. Un `.flatpak` más nuevo reemplaza al instalado con el mismo comando. Con `MIDULIVE_NO_UPDATE_CHECK=1` no busca nada. La línea de comandos nunca busca actualizaciones.
 
 1. Añade fuentes con **+**. Arrástralas en el lienzo, cambia su tamaño desde una esquina y usa el botón derecho para ajustarlas, centrarlas, ordenarlas u ocultarlas. Cada escena guarda su propia disposición.
 2. **Pantalla o ventana** pide permiso con el portal de tu escritorio, que puede recordarlo. **Escritorio X11** captura todo el escritorio y no funciona en Wayland.

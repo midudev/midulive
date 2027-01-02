@@ -1,5 +1,5 @@
 #!/bin/bash
-# Package a release build as .deb, .rpm and .tar.gz in target/package.
+# Package a release build as .deb, .rpm, .tar.gz and .flatpak in target/package.
 # Build on the oldest supported distribution, Debian 12: glibc only works forwards.
 # Usage: package.sh [BINARY]
 set -euo pipefail
@@ -67,6 +67,12 @@ cp "$binary" README.md THIRD_PARTY_LICENSES.md ../LICENSE ../NOTICE.md ../TRADEM
 echo "https://github.com/midudev/midulive/tree/$commit" > "$work/$name/SOURCE.txt"
 tar -C "$work" --owner=0 --group=0 --sort=name --mtime="@$SOURCE_DATE_EPOCH" -czf "$out/$name.tar.gz" "$name"
 
+if command -v flatpak >/dev/null; then
+  packaging/flatpak.sh "$binary" "$out/$name.flatpak"
+else
+  echo "flatpak not found: no .flatpak" >&2
+fi
+
 cd "$out"
-sha256sum -- *"$named"*.deb *"$named"*.rpm "$name.tar.gz" 2>/dev/null > SHA256SUMS || true
+sha256sum -- *"$named"*.deb *"$named"*.rpm "$name.tar.gz" "$name.flatpak" 2>/dev/null > SHA256SUMS || true
 cat SHA256SUMS
