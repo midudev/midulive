@@ -1,7 +1,7 @@
 # Arch package, built from a tagged release.
 pkgname=midulive
-_tag=linux-v0.7.0-alpha.1
-pkgver=0.7.0alpha1
+_tag=linux-v0.7.0-alpha.2
+pkgver=0.7.0alpha2
 pkgrel=1
 pkgdesc='Stream and record your screen, camera and microphone (alpha)'
 arch=(x86_64 aarch64)
@@ -17,7 +17,7 @@ optdepends=('gst-plugin-va: AMD and Intel encoding'
             'xdg-desktop-portal-wlr: screen capture on Sway and other wlroots desktops')
 options=(!lto !debug)
 source=("$pkgname-$_tag.tar.gz::$url/archive/refs/tags/$_tag.tar.gz")
-sha256sums=('b32a41cdb308f79fbd5f97259a915feb822437d51688d3cee3ca004f23feaff2')
+sha256sums=('2af1b6c7c27ca3cec899d7fb6d80b695ee50e7f5a794751b1f4e23b272e7fa25')
 
 prepare() {
   cd "$pkgname-$_tag/linux"

@@ -30,7 +30,7 @@ Midulive lets creators stream to multiple destinations and record MP4 video on a
 
 - [macOS](https://github.com/midudev/midulive/releases/latest) requires macOS 15 (Sequoia) or later on Apple Silicon or Intel (beta). Install with Homebrew using `brew install --cask midudev/tap/midulive`.
 - [Windows beta](https://github.com/midudev/midulive/releases/tag/windows-v0.7.0-beta.2) requires Windows 11 x64.
-- [Linux alpha](https://github.com/midudev/midulive/releases/tag/linux-v0.7.0-alpha.1) has x64 packages for Debian, Ubuntu, Fedora and openSUSE. See the [installation guide](https://github.com/midudev/midulive/blob/main/linux/README.md), which also covers Arch.
+- [Linux alpha](https://github.com/midudev/midulive/releases/tag/linux-v0.7.0-alpha.2) has x64 packages for Debian, Ubuntu, Fedora and openSUSE. See the [installation guide](https://github.com/midudev/midulive/blob/main/linux/README.md), which also covers Arch.
 - **License**: GNU GPL-3.0 (free and open source)
 - **Author**: Miguel Ángel Durán ([midudev](https://midu.dev))
 
