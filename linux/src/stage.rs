@@ -341,9 +341,11 @@ impl Stage {
         let (w, h) = video.size();
         let (pw, ph) = preview_size(video);
         let fps = video.fps;
+        // The preview is made smaller before it turns into RGB: converting a whole
+        // frame first takes three times the CPU.
         let pipeline = parse(&format!(
             "compositor name=mix background=black force-live=true ignore-inactive-pads=true ! video/x-raw,format=NV12,width={w},height={h},framerate={fps}/1,pixel-aspect-ratio=1/1 ! overlaycomposition name=overlay ! tee name=split \
-             split. ! {LATEST} ! valve name=gate drop-mode=transform-to-gap ! videorate drop-only=true ! video/x-raw,framerate=30/1 ! videoconvertscale ! video/x-raw,format=RGBA,width={pw},height={ph},pixel-aspect-ratio=1/1 ! appsink name=preview sync=false async=false enable-last-sample=false max-buffers=1 drop=true wait-on-eos=false \
+             split. ! {LATEST} ! valve name=gate drop-mode=transform-to-gap ! videorate drop-only=true ! video/x-raw,framerate=30/1 ! videoscale ! video/x-raw,format=NV12,width={pw},height={ph},pixel-aspect-ratio=1/1 ! videoconvert ! video/x-raw,format=RGBA ! appsink name=preview sync=false async=false enable-last-sample=false max-buffers=1 drop=true wait-on-eos=false \
              split. ! queue max-size-buffers=3 max-size-time=0 max-size-bytes=0 ! appsink name=video sync=false async=false enable-last-sample=false max-buffers=2 wait-on-eos=false \
              audiomixer name=sound force-live=true ignore-inactive-pads=true latency={} ! audio/x-raw,format=F32LE,rate={SAMPLE_RATE},channels=2,layout=interleaved ! identity name=master ! audioconvert ! audio/x-raw,format=S16LE ! appsink name=audio sync=false async=false enable-last-sample=false max-buffers=32 wait-on-eos=false",
             AUDIO_LATENCY.nseconds()

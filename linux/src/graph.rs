@@ -9,12 +9,21 @@ use anyhow::{Context, Result, bail, ensure};
 use gst::prelude::*;
 use gst_app::AppSink;
 use std::sync::{
-    Arc,
+    Arc, LazyLock,
     atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 pub const LATEST: &str = "queue max-size-buffers=2 max-size-time=0 max-size-bytes=0 leaky=downstream";
 pub const NEXT: &str = "queue max-size-buffers=1 max-size-time=0 max-size-bytes=0";
+
+/// Captured pixels to the format of the canvas. A 1440p or 4K screen costs several
+/// times more than a 1080p one, and a frame that takes too long is lost. Half of
+/// the processor is left for the encoder and everything else.
+pub static CONVERT: LazyLock<String> = LazyLock::new(|| {
+    let cores = std::thread::available_parallelism().map_or(4, usize::from);
+    format!("videoconvertscale n-threads={}", (cores / 2).clamp(2, 4))
+});
+
 // The same compressed ends serve a one-shot session and the studio. `async`
 // depends on whether the producers wait for PLAYING.
 pub const H264_END: &str = "h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! appsink name=video sync=false enable-last-sample=false max-buffers=8 wait-on-eos=false";
@@ -186,9 +195,10 @@ fn video(s: &Settings) -> String {
     let caps =
         format!("video/x-raw,format={format},width={w},height={h},pixel-aspect-ratio=1/1,framerate={fps}/1");
     let camera = "v4l2src name=camera do-timestamp=true ! video/x-raw";
+    let convert = CONVERT.as_str();
     let variable_rate = |source: &str| {
         format!(
-            "{source} ! {LATEST} ! videorate drop-only=true max-rate={fps} ! videoconvertscale n-threads=2 ! video/x-raw,format={format},width={w},height={h},pixel-aspect-ratio=1/1 ! videorate skip-to-first=true max-duplication-time=1000000000 ! {caps}"
+            "{source} ! {LATEST} ! videorate drop-only=true max-rate={fps} ! {convert} ! video/x-raw,format={format},width={w},height={h},pixel-aspect-ratio=1/1 ! videorate skip-to-first=true max-duplication-time=1000000000 ! {caps}"
         )
     };
     let main = match s.source {
@@ -210,7 +220,7 @@ fn video(s: &Settings) -> String {
             format!("{source} ! {caps}")
         }
         Source::X11 => format!(
-            "ximagesrc name=screen use-damage=true ! video/x-raw,framerate={fps}/1 ! {LATEST} ! videoconvertscale name=desktop_convert n-threads=2 ! {caps}"
+            "ximagesrc name=screen use-damage=true ! video/x-raw,framerate={fps}/1 ! {LATEST} ! {convert} name=desktop_convert ! {caps}"
         ),
         // Duplicate already-converted buffers when a camera has a lower rate.
         Source::Camera => variable_rate(camera),
@@ -218,7 +228,7 @@ fn video(s: &Settings) -> String {
         // A sparse keepalive also wakes pipewiresrc to notice a lost node
         // if a portal backend crashes without sending Session.Closed.
         Source::Portal => format!(
-            "pipewiresrc name=screen keepalive-time=500 ! {LATEST} ! videoconvertscale n-threads=2 ! video/x-raw,format={format},width={w},height={h},pixel-aspect-ratio=1/1 ! imagefreeze is-live=true allow-replace=true ! {caps}"
+            "pipewiresrc name=screen keepalive-time=500 ! {LATEST} ! {convert} ! video/x-raw,format={format},width={w},height={h},pixel-aspect-ratio=1/1 ! imagefreeze is-live=true allow-replace=true ! {caps}"
         ),
     };
     // Avoid a second full-frame pass entirely when there is no overlay.

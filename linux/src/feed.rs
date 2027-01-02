@@ -3,7 +3,7 @@
 use crate::{
     desktop_cache, devices,
     engine::voice::VoiceChain,
-    graph::LATEST,
+    graph::{CONVERT, LATEST},
     i18n::tr,
     portal::Grant,
     scene::{Input, Kind, Source, Video},
@@ -252,6 +252,7 @@ impl Job {
         let fit = "capsfilter name=fit ! appsink name=out sync=false async=false enable-last-sample=false max-buffers=1 drop=true wait-on-eos=false";
         let shape = *self.shape.lock();
         let fps = shape.fps;
+        let convert = CONVERT.as_str();
         let mut grant = None;
         let mut rate = None;
         let mut cache = None;
@@ -262,7 +263,7 @@ impl Job {
                 let (granted, next) = Grant::request(&self.stop, Some(token.as_deref()))?;
                 *self.token.lock() = next;
                 let pipeline = parse(&format!(
-                    "pipewiresrc name=screen keepalive-time=500 ! {LATEST} ! videoconvertscale n-threads=2 ! {fit}"
+                    "pipewiresrc name=screen keepalive-time=500 ! {LATEST} ! {convert} ! {fit}"
                 ))?;
                 let paced = Arc::new(AtomicU32::new(fps));
                 granted.configure(
@@ -275,7 +276,7 @@ impl Job {
             }
             Kind::X11 => {
                 let pipeline = parse(&format!(
-                    "ximagesrc name=screen use-damage=true ! video/x-raw,framerate={fps}/1 ! {LATEST} ! videoconvertscale name=desktop_convert n-threads=2 ! {fit}"
+                    "ximagesrc name=screen use-damage=true ! video/x-raw,framerate={fps}/1 ! {LATEST} ! {convert} name=desktop_convert ! {fit}"
                 ))?;
                 cache = Some(desktop_cache::install(&pipeline)?);
                 pipeline
@@ -359,8 +360,9 @@ impl Job {
         } else {
             ""
         };
+        let convert = CONVERT.as_str();
         let pipeline = parse(&format!(
-            "v4l2src name=camera ! capsfilter name=mode ! {LATEST} ! {decode} videoconvertscale n-threads=2 ! {fit}"
+            "v4l2src name=camera ! capsfilter name=mode ! {LATEST} ! {decode} {convert} ! {fit}"
         ))?;
         let caps = mode.map_or_else(|| gst::Caps::new_empty_simple("video/x-raw"), |m| m.caps());
         log::info!("Camera mode: {caps}");
